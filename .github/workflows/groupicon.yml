@@ -1,0 +1,33 @@
+name: Build GroupIcon macOS App
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "GroupIcon/**"
+      - ".github/workflows/groupicon.yml"
+  workflow_dispatch:
+
+jobs:
+  test-and-package:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: GroupIcon
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Build and sign Universal GroupIcon.app
+        run: bash scripts/package.sh
+
+      - name: Upload GroupIcon.app.zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GroupIcon-macOS-App
+          path: GroupIcon/build/GroupIcon.app.zip
+          retention-days: 30
