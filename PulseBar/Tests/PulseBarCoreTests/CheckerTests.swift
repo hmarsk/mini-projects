@@ -73,17 +73,17 @@ final class CheckerTests: XCTestCase {
 
         let bindRes = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
         XCTAssertEqual(bindRes, 0)
-        XCTAssertEqual(listen(fd, 4), 0)
+        XCTAssertEqual(Darwin.listen(fd, 4), 0)
 
         var boundAddr = sockaddr_in()
         var len = socklen_t(MemoryLayout<sockaddr_in>.size)
         _ = withUnsafeMutablePointer(to: &boundAddr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                getsockname(fd, $0, &len)
+                Darwin.getsockname(fd, $0, &len)
             }
         }
         let port = UInt16(bigEndian: boundAddr.sin_port)
@@ -92,7 +92,7 @@ final class CheckerTests: XCTestCase {
         let openOutcome = Checker.checkLocalPort(port, timeoutMs: 500)
         XCTAssertEqual(openOutcome.state, .ok)
 
-        close(fd)
+        Darwin.close(fd)
 
         let closedOutcome = Checker.checkLocalPort(port, timeoutMs: 200)
         XCTAssertEqual(closedOutcome.state, .failed)
