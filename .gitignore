@@ -1,0 +1,26 @@
+# OS
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Editors & IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Node / Web
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+
+# macOS / Swift / Xcode
+.build/
+DerivedData/
+xcuserdata/
+*.xcworkspace/xcuserdata/
+
+# Rust / Tauri
+target/
