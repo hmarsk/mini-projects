@@ -15,9 +15,10 @@
 在仓库 Actions 的 `Build PulseBar macOS App` 最新成功任务中下载 `PulseBar.app.zip`，解压后拖入 `/Applications` 打开即可。
 > 若首次打开提示未公证，可在终端执行一次：`xattr -cr /Applications/PulseBar.app`
 
-### 方式二：在 Mac 本地编译
+### 方式二：在 Mac 本地编译打包
 ```bash
 cd PulseBar
 swift test
-swift build -c release
+bash scripts/package.sh
+open build/PulseBar.app
 ```

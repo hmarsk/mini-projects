@@ -10,7 +10,7 @@ on:
 
 jobs:
   test-and-package:
-    runs-on: macos-14
+    runs-on: macos-latest
     defaults:
       run:
         working-directory: PulseBar
@@ -22,25 +22,8 @@ jobs:
       - name: Run unit tests
         run: swift test -v
 
-      - name: Build Universal Release binary (arm64 + x86_64)
-        run: swift build -c release --arch arm64 --arch x86_64
-
-      - name: Assemble signed PulseBar.app bundle
-        run: |
-          BIN_PATH=$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)
-          APP_DIR="build/PulseBar.app"
-          rm -rf build
-          mkdir -p "$APP_DIR/Contents/MacOS"
-          cp "$BIN_PATH/PulseBar" "$APP_DIR/Contents/MacOS/PulseBar"
-          chmod +x "$APP_DIR/Contents/MacOS/PulseBar"
-          cp Info.plist "$APP_DIR/Contents/Info.plist"
-          printf "APPL????" > "$APP_DIR/Contents/PkgInfo"
-
-          codesign --force --deep --sign - "$APP_DIR"
-          codesign --verify --verbose "$APP_DIR"
-
-          ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" build/PulseBar.app.zip
-          ls -lh build/PulseBar.app.zip
+      - name: Build and sign Universal PulseBar.app
+        run: bash scripts/package.sh
 
       - name: Upload PulseBar.app.zip artifact
         uses: actions/upload-artifact@v4
