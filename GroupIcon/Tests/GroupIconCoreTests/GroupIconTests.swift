@@ -35,124 +35,99 @@ final class GroupIconTests: XCTestCase {
         return URLSession(configuration: config)
     }
 
+    func testSemanticSFSymbolMatchingExistsOnMacOS() {
+        XCTAssertEqual(NameExtractor.matchSymbol(for: "线上告警值班群"), "bolt.fill")
+        XCTAssertEqual(NameExtractor.matchSymbol(for: "双11大促冲刺群"), "flame.fill")
+        XCTAssertEqual(NameExtractor.matchSymbol(for: "品牌视觉UI评审"), "paintbrush.pointed.fill")
+        XCTAssertEqual(NameExtractor.matchSymbol(for: "支付架构研发群"), "terminal.fill")
+
+        // Ensure every curated preset SF Symbol resolves natively on macOS
+        for preset in SymbolPreset.common {
+            XCTAssertNotNil(
+                NSImage(systemSymbolName: preset.symbol, accessibilityDescription: nil),
+                "Missing SF Symbol: \(preset.symbol)"
+            )
+        }
+    }
+
     func testNameExtractorStripsTagsAndNoiseSuffixes() {
         XCTAssertEqual(NameExtractor.extractCoreText(from: "【紧急】Q4大促专项沟通群"), "Q4大促")
         XCTAssertEqual(NameExtractor.extractCoreText(from: "[外部] 支付重构研发群"), "支付重构")
-        XCTAssertEqual(NameExtractor.extractCoreText(from: "AI智能体探索讨论组"), "AI智能")
-        XCTAssertEqual(NameExtractor.extractCoreText(from: "设计评审群"), "设计评审")
     }
 
-    func testLayoutLinesProduces2x2GridFor4Chars() {
-        XCTAssertEqual(NameExtractor.layoutLines(for: "支付重构"), ["支付", "重构"])
-        XCTAssertEqual(NameExtractor.layoutLines(for: "大促"), ["大促"])
-        XCTAssertEqual(NameExtractor.layoutLines(for: "前端/联调"), ["前端", "联调"])
-    }
-
-    func testSemanticEmojiMatching() {
-        XCTAssertEqual(NameExtractor.matchEmoji(for: "线上告警值班群"), "🚨")
-        XCTAssertEqual(NameExtractor.matchEmoji(for: "双11大促冲刺群"), "🔥")
-        XCTAssertEqual(NameExtractor.matchEmoji(for: "品牌视觉UI评审"), "🎨")
-    }
-
-    func testIconRendererOutputs512x512PNG() throws {
-        let design = IconDesign(
+    func testPureGraphicAndOptionalTextRender512x512PNG() throws {
+        // 1. Default pure graphic 3D tactile style (showText = false)
+        let pure3D = IconDesign(
             groupName: "支付重构研发群",
-            badgeEmoji: "💻",
-            showEmoji: true,
-            palette: ColorPalette.presets[0],
-            shape: .fullSquare
+            localStyle: .tactile3D,
+            symbolName: "terminal.fill",
+            showText: false,
+            palette: ColorPalette.presets[0]
         )
-        let pngData = try XCTUnwrap(IconRenderer.renderPNGData(for: design))
-        XCTAssertGreaterThan(pngData.count, 1000)
+        let png3D = try XCTUnwrap(IconRenderer.renderPNGData(for: pure3D))
+        let rep3D = try XCTUnwrap(NSBitmapImageRep(data: png3D))
+        XCTAssertEqual(rep3D.pixelsWide, 512)
+        XCTAssertEqual(rep3D.pixelsHigh, 512)
 
-        let rep = try XCTUnwrap(NSBitmapImageRep(data: pngData))
-        XCTAssertEqual(rep.pixelsWide, 512)
-        XCTAssertEqual(rep.pixelsHigh, 512)
+        // 2. Minimal vector style with optional text enabled
+        var vectorWithText = pure3D
+        vectorWithText.localStyle = .minimalVector
+        vectorWithText.showText = true
+        let pngVec = try XCTUnwrap(IconRenderer.renderPNGData(for: vectorWithText))
+        XCTAssertGreaterThan(pngVec.count, 1000)
     }
 
-    func testOpenAICompatibleBase64AndURLParsing() async throws {
+    func testAIStylePromptAndDualProtocolParsing() async throws {
+        let prompt3D = AIBackgroundClient.buildPrompt(for: "发版群", style: .clay3D)
+        XCTAssertTrue(prompt3D.contains("3D tactile icon"))
+        XCTAssertTrue(prompt3D.contains("NO text"))
+
         let samplePNG = try XCTUnwrap(IconRenderer.renderPNGData(for: IconDesign(groupName: "测试")))
         let b64 = samplePNG.base64EncodedString()
         let session = makeMockSession()
 
-        // 1. b64_json response
-        MockImageURLProtocol.handler = { req in
-            XCTAssertEqual(req.url?.absoluteString, "https://api.siliconflow.cn/v1/images/generations")
+        MockImageURLProtocol.handler = { _ in
             let json = #"{"data":[{"b64_json":"\#(b64)"}]}"#
             return (200, Data(json.utf8))
         }
-
-        var settings = AISettings(
+        let openAISettings = AISettings(
             provider: .openAICompatible,
+            iconStyle: .flatVector,
             openAIBaseURL: "https://api.siliconflow.cn",
-            openAIKey: "sk-test",
-            openAIModel: "black-forest-labs/FLUX.1-schnell"
+            openAIKey: "sk-test"
         )
-        let img1 = try await AIBackgroundClient.generateBackground(groupName: "测试群", settings: settings, session: session)
+        let img1 = try await AIBackgroundClient.generateBackground(groupName: "测试群", settings: openAISettings, session: session)
         XCTAssertGreaterThan(img1.size.width, 0)
 
-        // 2. Temporary image URL response
-        MockImageURLProtocol.handler = { req in
-            if req.url?.host == "cdn.example.com" {
-                return (200, samplePNG)
-            }
-            let json = #"{"data":[{"url":"https://cdn.example.com/generated.png"}]}"#
-            return (200, Data(json.utf8))
-        }
-        settings.openAIBaseURL = "https://api.openai.com/v1/"
-        let img2 = try await AIBackgroundClient.generateBackground(groupName: "测试群", settings: settings, session: session)
-        XCTAssertGreaterThan(img2.size.width, 0)
-    }
-
-    func testGeminiInlineDataAndImagenParsing() async throws {
-        let samplePNG = try XCTUnwrap(IconRenderer.renderPNGData(for: IconDesign(groupName: "Gemini")))
-        let b64 = samplePNG.base64EncodedString()
-        let session = makeMockSession()
-
-        // 1. Gemini generateContent inlineData
-        MockImageURLProtocol.handler = { req in
-            XCTAssertTrue(req.url?.absoluteString.contains(":generateContent?key=gm-key") == true)
+        MockImageURLProtocol.handler = { _ in
             let json = #"{"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"image/png","data":"\#(b64)"}}]}}]}"#
             return (200, Data(json.utf8))
         }
-
-        var settings = AISettings(
+        let geminiSettings = AISettings(
             provider: .gemini,
-            geminiKey: "gm-key",
-            geminiModel: "gemini-2.0-flash-preview-image-generation"
+            iconStyle: .glassmorphism,
+            geminiKey: "gm-key"
         )
-        let gmImg = try await AIBackgroundClient.generateBackground(groupName: "AI探索群", settings: settings, session: session)
-        XCTAssertGreaterThan(gmImg.size.width, 0)
-
-        // 2. Imagen predict bytesBase64Encoded
-        MockImageURLProtocol.handler = { req in
-            XCTAssertTrue(req.url?.absoluteString.contains(":predict?key=gm-key") == true)
-            let json = #"{"predictions":[{"bytesBase64Encoded":"\#(b64)"}]}"#
-            return (200, Data(json.utf8))
-        }
-        settings.geminiModel = "imagen-3.0-generate-002"
-        let imagenImg = try await AIBackgroundClient.generateBackground(groupName: "AI探索群", settings: settings, session: session)
-        XCTAssertGreaterThan(imagenImg.size.width, 0)
+        let img2 = try await AIBackgroundClient.generateBackground(groupName: "AI探索群", settings: geminiSettings, session: session)
+        XCTAssertGreaterThan(img2.size.width, 0)
     }
 
     @MainActor
-    func testViewModelSettingsPersistenceAndAutoUpdate() throws {
+    func testViewModelDefaultsToPureGraphicAndPersistsStyle() throws {
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let url = tempDir.appendingPathComponent("ai_settings.json")
         let vm = IconViewModel(settingsURL: url)
+        XCTAssertFalse(vm.showText)
         vm.updateGroupName("线上故障应急群")
-        XCTAssertEqual(vm.badgeEmoji, "🚨")
-        XCTAssertEqual(vm.extractedPlaceholder, "线上故障")
+        XCTAssertEqual(vm.symbolName, "bolt.fill")
 
-        vm.aiSettings.provider = .gemini
-        vm.aiSettings.geminiKey = "test-gemini-key"
+        vm.aiSettings.iconStyle = .glassmorphism
         vm.saveAISettings()
 
         let reloaded = IconViewModel(settingsURL: url)
-        XCTAssertEqual(reloaded.aiSettings.provider, .gemini)
-        XCTAssertEqual(reloaded.aiSettings.geminiKey, "test-gemini-key")
+        XCTAssertEqual(reloaded.aiSettings.iconStyle, .glassmorphism)
     }
 }

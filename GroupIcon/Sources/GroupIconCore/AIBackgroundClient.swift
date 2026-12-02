@@ -25,9 +25,18 @@ public enum AIBackgroundError: LocalizedError, Equatable {
 }
 
 public enum AIBackgroundClient {
-    public static func buildPrompt(for groupName: String) -> String {
+    public static func buildPrompt(for groupName: String, style: AIIconStyle = .clay3D) -> String {
         let subject = groupName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "team collaboration" : groupName
-        return "Minimalist modern flat app icon background illustration representing the theme '\(subject)', rich harmonious colors, soft depth lighting, centered abstract geometric motif, strictly NO text, NO letters, NO words, NO numbers, NO watermarks."
+        let stylePrompt: String
+        switch style {
+        case .clay3D:
+            stylePrompt = "macOS Big Sur style 3D tactile icon, single cute glossy 3D object centered on a smooth vibrant gradient backdrop, soft studio lighting, C4D Octane render aesthetic, high contrast silhouette"
+        case .flatVector:
+            stylePrompt = "Minimalist geometric flat vector app icon, single bold clean symbol centered on a solid vibrant background, Apple Shortcuts icon aesthetic, crisp edges, high contrast"
+        case .glassmorphism:
+            stylePrompt = "Modern frosted glassmorphism app icon, translucent colorful 3D glass emblem centered on a rich gradient background, soft refraction highlights"
+        }
+        return "\(stylePrompt), representing the concept of '\(subject)'. Full-bleed square icon composition, strictly NO text, NO letters, NO characters, NO numbers, NO watermarks."
     }
 
     public static func generateBackground(
@@ -36,7 +45,7 @@ public enum AIBackgroundClient {
         session: URLSession? = nil
     ) async throws -> NSImage {
         let activeSession = session ?? defaultSession
-        let prompt = buildPrompt(for: groupName)
+        let prompt = buildPrompt(for: groupName, style: settings.iconStyle)
 
         let imageData: Data
         switch settings.provider {

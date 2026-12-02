@@ -13,7 +13,7 @@ struct GroupIconApp: App {
     var body: some Scene {
         MenuBarExtra {
             MainContentView(vm: vm)
-                .frame(width: 372)
+                .frame(width: 380)
         } label: {
             Image(systemName: "person.2.crop.square.stack.fill")
         }
@@ -47,7 +47,7 @@ private struct MainContentView: View {
                     .foregroundStyle(.tint)
                 Text("GroupIcon")
                     .font(.headline)
-                Text("群头像生成")
+                Text("纯图形 / AI 群图标")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -57,7 +57,7 @@ private struct MainContentView: View {
                 showAISettings.toggle()
             } label: {
                 HStack(spacing: 3) {
-                    Image(systemName: showAISettings ? "chevron.left" : "sparkles")
+                    Image(systemName: showAISettings ? "chevron.left" : "gearshape")
                     Text(showAISettings ? "返回" : "AI 配置")
                 }
                 .font(.caption)
@@ -70,68 +70,28 @@ private struct MainContentView: View {
     }
 
     private var editorBody: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 11) {
             // 1. Group Name Input
-            VStack(alignment: .leading, spacing: 4) {
-                Text("群聊名称")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-                TextField(
-                    "输入群名，如：【紧急】Q4大促专项沟通群",
-                    text: Binding(
-                        get: { vm.groupName },
-                        set: { vm.updateGroupName($0) }
-                    )
+            TextField(
+                "输入群聊名称，自动匹配图形与配色...",
+                text: Binding(
+                    get: { vm.groupName },
+                    set: { vm.updateGroupName($0) }
                 )
-                .textFieldStyle(.roundedBorder)
-            }
+            )
+            .textFieldStyle(.roundedBorder)
 
-            // 2. Live Preview (128px draggable + 40px chat list simulations)
+            // 2. Live Preview (116px draggable + 38px chat list simulations)
             previewSection
 
-            // 3. Quick Customization (Core text override + Emoji)
-            HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("图标大字（用 / 可手动分行）")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    TextField("自动提炼：\(vm.extractedPlaceholder)", text: $vm.customDisplayText)
-                        .textFieldStyle(.roundedBorder)
-                }
+            // 3. Local Style & Symbol Picker (when not using AI image, or switch back anytime)
+            localStyleAndSymbolSection
 
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 4) {
-                        Text("角标")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                        Toggle("", isOn: $vm.showEmoji)
-                            .labelsHidden()
-                            .controlSize(.mini)
-                    }
-                    TextField(
-                        "💬",
-                        text: Binding(
-                            get: { vm.badgeEmoji },
-                            set: { vm.updateEmoji($0) }
-                        )
-                    )
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 58)
-                    .disabled(!vm.showEmoji)
-                }
-            }
-
-            // 4. Palette & AI Background Row
+            // 4. Palette & AI Generation Row
             paletteAndAISection
 
-            // 5. Shape Picker
-            Picker("形状", selection: $vm.shape) {
-                ForEach(IconShape.allCases) { item in
-                    Text(item.title).tag(item)
-                }
-            }
-            .pickerStyle(.segmented)
-            .controlSize(.small)
+            // 5. Optional Text Toggle & Shape
+            optionalTextAndShapeSection
 
             if let err = vm.errorMessage {
                 Text(err)
@@ -148,14 +108,14 @@ private struct MainContentView: View {
 
     private var previewSection: some View {
         let rendered = vm.previewImage
-        return HStack(spacing: 16) {
+        return HStack(spacing: 14) {
             VStack(spacing: 4) {
                 Image(nsImage: rendered)
                     .resizable()
                     .interpolation(.high)
-                    .frame(width: 116, height: 116)
-                    .clipShape(RoundedRectangle(cornerRadius: 14))
-                    .shadow(color: .black.opacity(0.14), radius: 6, y: 2)
+                    .frame(width: 112, height: 112)
+                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                    .shadow(color: .black.opacity(0.15), radius: 6, y: 2)
                     .onDrag {
                         vm.makeDragItemProvider()
                     }
@@ -164,7 +124,7 @@ private struct MainContentView: View {
                     .foregroundStyle(.tertiary)
             }
 
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 9) {
                 Text("会话列表实际效果")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -173,13 +133,13 @@ private struct MainContentView: View {
                     Image(nsImage: rendered)
                         .resizable()
                         .frame(width: 38, height: 38)
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .clipShape(RoundedRectangle(cornerRadius: 7))
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(vm.groupName.isEmpty ? "示例项目沟通群" : vm.groupName)
+                        Text(vm.groupName.isEmpty ? "示例项目群" : vm.groupName)
                             .font(.caption.weight(.medium))
                             .lineLimit(1)
-                        Text("[文件] 刚刚更新了群头像")
+                        Text("刚刚换上了新群头像")
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                     }
@@ -190,7 +150,7 @@ private struct MainContentView: View {
                         .resizable()
                         .frame(width: 36, height: 36)
                         .clipShape(Circle())
-                    Text("圆形裁剪预览 (飞书/钉钉)")
+                    Text("圆形裁剪预览")
                         .font(.system(size: 10))
                         .foregroundStyle(.tertiary)
                 }
@@ -202,70 +162,147 @@ private struct MainContentView: View {
         .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 
-    private var paletteAndAISection: some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private var localStyleAndSymbolSection: some View {
+        VStack(alignment: .leading, spacing: 7) {
             HStack {
-                HStack(spacing: 7) {
-                    ForEach(ColorPalette.presets) { item in
-                        Circle()
-                            .fill(
-                                LinearGradient(
-                                    colors: [hexColor(item.startHex), hexColor(item.endHex)],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                )
-                            )
-                            .frame(width: 20, height: 20)
-                            .overlay(
-                                Circle()
-                                    .strokeBorder(
-                                        Color.primary.opacity(vm.backgroundImage == nil && vm.palette == item ? 0.9 : 0.0),
-                                        lineWidth: 2
-                                    )
-                            )
-                            .onTapGesture {
-                                vm.selectPalette(item)
-                            }
-                            .help(item.name)
+                Picker("本地质感", selection: $vm.localStyle) {
+                    ForEach(LocalVisualStyle.allCases) { s in
+                        Text(s.title).tag(s)
                     }
                 }
-
-                Spacer()
-
-                Button {
-                    if vm.aiSettings.activeKey.isEmpty {
-                        showAISettings = true
-                    } else {
-                        Task { _ = await vm.generateAIBackground() }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        if vm.isGeneratingAI {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Image(systemName: "wand.and.stars")
-                        }
-                        Text(vm.isGeneratingAI ? "生成中" : "AI 底图")
-                    }
-                    .font(.caption)
-                }
+                .pickerStyle(.segmented)
                 .controlSize(.small)
-                .buttonStyle(.bordered)
-                .disabled(vm.isGeneratingAI)
-            }
 
-            if vm.backgroundImage != nil {
-                HStack(spacing: 8) {
-                    Text("文字衬底暗度")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Slider(value: $vm.overlayOpacity, in: 0.05...0.75)
-                        .controlSize(.mini)
-                    Button("清除底图") {
+                if vm.backgroundImage != nil {
+                    Button("恢复矢量图标") {
                         vm.clearAIBackground()
                     }
                     .font(.caption2)
-                    .buttonStyle(.borderless)
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            }
+
+            // 12 Curated SF Symbols quick selector
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 6), spacing: 6) {
+                ForEach(SymbolPreset.common) { item in
+                    let isSelected = (vm.backgroundImage == nil && vm.symbolName == item.symbol)
+                    Button {
+                        vm.selectSymbol(item.symbol)
+                    } label: {
+                        Image(systemName: item.symbol)
+                            .font(.system(size: 13, weight: .semibold))
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 26)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .fill(isSelected ? Color.accentColor.opacity(0.20) : Color.secondary.opacity(0.10))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .strokeBorder(isSelected ? Color.accentColor : Color.clear, lineWidth: 1.2)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help(item.label)
+                }
+            }
+        }
+    }
+
+    private var paletteAndAISection: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                ForEach(ColorPalette.presets) { item in
+                    Circle()
+                        .fill(
+                            LinearGradient(
+                                colors: [hexColor(item.startHex), hexColor(item.endHex)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .frame(width: 18, height: 18)
+                        .overlay(
+                            Circle()
+                                .strokeBorder(
+                                    Color.primary.opacity(vm.backgroundImage == nil && vm.palette == item ? 0.9 : 0.0),
+                                    lineWidth: 2
+                                )
+                        )
+                        .onTapGesture {
+                            vm.selectPalette(item)
+                        }
+                        .help(item.name)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            Picker("", selection: $vm.aiSettings.iconStyle) {
+                ForEach(AIIconStyle.allCases) { st in
+                    Text(st.title).tag(st)
+                }
+            }
+            .labelsHidden()
+            .controlSize(.small)
+            .frame(width: 82)
+
+            Button {
+                if vm.aiSettings.activeKey.isEmpty {
+                    showAISettings = true
+                } else {
+                    Task { _ = await vm.generateAIBackground() }
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    if vm.isGeneratingAI {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: "sparkles")
+                    }
+                    Text(vm.isGeneratingAI ? "生成中" : "AI 生成")
+                }
+                .font(.caption)
+            }
+            .controlSize(.small)
+            .buttonStyle(.bordered)
+            .disabled(vm.isGeneratingAI)
+        }
+    }
+
+    private var optionalTextAndShapeSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Toggle("显示文字标签", isOn: $vm.showText)
+                    .font(.caption)
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+
+                Spacer()
+
+                Picker("", selection: $vm.shape) {
+                    Text("满幅方形").tag(IconShape.fullSquare)
+                    Text("圆角透明").tag(IconShape.rounded)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .controlSize(.mini)
+                .frame(width: 136)
+            }
+
+            if vm.showText {
+                HStack(spacing: 8) {
+                    TextField("可选文字（默认提炼：\(vm.extractedPlaceholder)）", text: $vm.customDisplayText)
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.small)
+
+                    if vm.backgroundImage != nil {
+                        Slider(value: $vm.overlayOpacity, in: 0.0...0.70)
+                            .controlSize(.mini)
+                            .frame(width: 80)
+                            .help("文字衬底暗度")
+                    }
                 }
             }
         }
@@ -283,7 +320,6 @@ private struct MainContentView: View {
                 .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
-            .controlSize(.regular)
 
             Button {
                 vm.savePNGViaDialog()
@@ -294,7 +330,6 @@ private struct MainContentView: View {
                 }
             }
             .buttonStyle(.bordered)
-            .controlSize(.regular)
 
             Button {
                 NSApplication.shared.terminate(nil)

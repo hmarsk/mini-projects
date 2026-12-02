@@ -5,20 +5,21 @@ import UniformTypeIdentifiers
 @MainActor
 public final class IconViewModel: ObservableObject {
     @Published public var groupName: String = "Q4大促增长专项沟通群"
+    @Published public var localStyle: LocalVisualStyle = .tactile3D
+    @Published public var symbolName: String = "flame.fill"
+    @Published public var showText: Bool = false
     @Published public var customDisplayText: String = ""
-    @Published public var badgeEmoji: String = "🔥"
-    @Published public var showEmoji: Bool = true
     @Published public var palette: ColorPalette = ColorPalette.presets[1]
     @Published public var shape: IconShape = .fullSquare
     @Published public var backgroundImage: NSImage?
-    @Published public var overlayOpacity: Double = 0.38
+    @Published public var overlayOpacity: Double = 0.35
 
     @Published public var aiSettings: AISettings
     @Published public private(set) var isGeneratingAI: Bool = false
     @Published public var errorMessage: String?
     @Published public private(set) var copiedFeedback: Bool = false
 
-    private var hasManualEmoji = false
+    private var hasManualSymbol = false
     private var hasManualPalette = false
     private let settingsURL: URL
 
@@ -43,9 +44,10 @@ public final class IconViewModel: ObservableObject {
     public var currentDesign: IconDesign {
         IconDesign(
             groupName: groupName,
+            localStyle: localStyle,
+            symbolName: symbolName,
+            showText: showText,
             customDisplayText: customDisplayText,
-            badgeEmoji: badgeEmoji,
-            showEmoji: showEmoji,
             palette: palette,
             shape: shape,
             backgroundImage: backgroundImage,
@@ -63,23 +65,24 @@ public final class IconViewModel: ObservableObject {
 
     public func updateGroupName(_ newValue: String) {
         groupName = newValue
-        if !hasManualEmoji {
-            badgeEmoji = NameExtractor.matchEmoji(for: newValue)
+        if !hasManualSymbol {
+            symbolName = NameExtractor.matchSymbol(for: newValue)
         }
         if !hasManualPalette {
             palette = NameExtractor.suggestedPalette(for: newValue)
         }
     }
 
+    public func selectSymbol(_ symbol: String) {
+        hasManualSymbol = true
+        symbolName = symbol
+        backgroundImage = nil
+    }
+
     public func selectPalette(_ newPalette: ColorPalette) {
         hasManualPalette = true
         palette = newPalette
         backgroundImage = nil
-    }
-
-    public func updateEmoji(_ newEmoji: String) {
-        hasManualEmoji = true
-        badgeEmoji = String(newEmoji.prefix(2))
     }
 
     public func saveAISettings() {
