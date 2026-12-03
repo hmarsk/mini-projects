@@ -1,0 +1,11 @@
+{
+  "name": "ticket-pulse",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Millisecond-precision ticket countdown with NTP-style time sync, 5s audio metronome, and PiP floating window",
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "dev": "npx wrangler dev"
+  }
+}

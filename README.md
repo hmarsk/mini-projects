@@ -8,3 +8,4 @@
 | :--- | :--- | :--- |
 | [PulseBar](./PulseBar) | macOS 13+ (Swift / SwiftUI) | 顶部菜单栏常驻监控小工具：监控本机软件/进程/端口存活，以及网页关键字校验与内容变化提醒 |
 | [GroupIcon](./GroupIcon) | macOS 13+ (Swift / SwiftUI) | 顶部菜单栏群聊头像生成插件：群名核心词智能提炼排版 + 可选 OpenAI/Gemini AI 底图叠加，支持拖拽/复制导出 |
+| [TicketPulse](./TicketPulse) | Web / Cloudflare Workers | 毫秒级网络授时抢票卡点辅助器：支持桌面/手机画中画置顶悬浮窗与最后 5 秒音频节拍器 |

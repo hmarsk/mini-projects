@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#090d16" />
+  <title>TicketPulse · 毫秒级抢票对时与音频卡点仪</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23090d16'/%3E%3Cpath d='M36 8L16 36h15l-3 20 20-28H33l3-20z' fill='%2322d3ee'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body data-phase="ready">
+  <div class="ambient-glow" aria-hidden="true"></div>
+
+  <div class="app-shell">
+    <!-- 1. 顶部网络授时状态栏 -->
+    <header class="topbar" aria-label="网络授时状态栏">
+      <div class="brand">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <div>
+          <h1 class="brand-title">TicketPulse</h1>
+          <p class="brand-sub">毫秒级抢票卡点仪</p>
+        </div>
+      </div>
+
+      <div class="sync-cluster">
+        <div class="clock-readout" title="校准后标准时间">
+          <span class="clock-label">标准时间</span>
+          <time id="standard-clock" class="tabular-nums">00:00:00.000</time>
+        </div>
+        <span id="sync-badge" class="sync-badge syncing" role="status" aria-live="polite">
+          正在校准网络时间...
+        </span>
+        <button id="btn-resync" type="button" class="btn btn-ghost btn-sm">
+          重新校准
+        </button>
+      </div>
+    </header>
+
+    <!-- 2. 核心超大号毫秒级倒计时主视窗 -->
+    <main class="dashboard">
+      <section id="hero-stage" class="hero-stage" aria-label="毫秒级倒计时主视窗">
+        <div class="hero-header">
+          <span id="stage-phase-pill" class="phase-pill">备战待命</span>
+          <span id="target-summary" class="target-summary tabular-nums">目标开票 --:--:--</span>
+        </div>
+
+        <div class="countdown-wrap" role="timer" aria-live="off">
+          <span id="cd-hms" class="cd-hms tabular-nums">00:00:00</span><span id="cd-ms" class="cd-ms tabular-nums">.000</span>
+        </div>
+
+        <!-- GO 阶段全屏感强提示横幅 -->
+        <div id="go-banner" class="go-banner" aria-live="assertive">
+          🚀 立即点击购买！
+        </div>
+
+        <!-- 最后 5 秒节拍脉冲指示器 -->
+        <div id="beat-strip" class="beat-strip" aria-label="最后5秒节拍脉冲指示">
+          <div class="beat-node" data-beat="5">
+            <span class="beat-num tabular-nums">5</span>
+            <span class="beat-tag">预备</span>
+          </div>
+          <div class="beat-node" data-beat="4">
+            <span class="beat-num tabular-nums">4</span>
+            <span class="beat-tag">稳住</span>
+          </div>
+          <div class="beat-node" data-beat="3">
+            <span class="beat-num tabular-nums">3</span>
+            <span class="beat-tag">聚焦</span>
+          </div>
+          <div class="beat-node" data-beat="2">
+            <span class="beat-num tabular-nums">2</span>
+            <span class="beat-tag">蓄力</span>
+          </div>
+          <div class="beat-node beat-urgent" data-beat="1">
+            <span class="beat-num tabular-nums">1</span>
+            <span class="beat-tag">双拍预警</span>
+          </div>
+          <div class="beat-node beat-go" data-beat="0">
+            <span class="beat-num">GO</span>
+            <span class="beat-tag">立即点</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- 控制面板网格 -->
+      <div class="controls-grid">
+        <!-- 3. 目标开票时间与实战演练区 -->
+        <section class="card" aria-labelledby="heading-target">
+          <div class="card-head">
+            <h2 id="heading-target" class="card-title">🎯 目标开票时间 &amp; 实战演练</h2>
+            <span id="preset-hint" class="card-hint">精确到秒</span>
+          </div>
+
+          <div class="target-input-row">
+            <label for="target-datetime" class="sr-only">目标开票日期与时间</label>
+            <input
+              id="target-datetime"
+              type="datetime-local"
+              step="1"
+              class="datetime-input tabular-nums"
+            />
+          </div>
+
+          <div class="drill-actions">
+            <button id="btn-drill-8s" type="button" class="btn btn-accent btn-drill">
+              ⚡ 8秒后实战演练
+            </button>
+          </div>
+
+          <div class="preset-row" role="group" aria-label="快捷开票时间预设">
+            <button id="btn-plus-1m" type="button" class="chip-btn">+1分钟</button>
+            <button type="button" class="chip-btn preset-clock-btn" data-clock="10:00:00">今日 10:00:00</button>
+            <button type="button" class="chip-btn preset-clock-btn" data-clock="12:00:00">今日 12:00:00</button>
+            <button type="button" class="chip-btn preset-clock-btn" data-clock="20:00:00">今日 20:00:00</button>
+          </div>
+        </section>
+
+        <!-- 4. 提前量微调（手速与传输补偿） -->
+        <section class="card" aria-labelledby="heading-lead">
+          <div class="card-head">
+            <h2 id="heading-lead" class="card-title">⚡ 提前量微调（手速与传输补偿）</h2>
+            <output id="lead-value-badge" for="lead-slider" class="value-badge tabular-nums">0 ms</output>
+          </div>
+
+          <div class="capsule-group" role="group" aria-label="提前量快捷预设">
+            <button type="button" class="capsule-btn active" data-lead="0">0ms</button>
+            <button type="button" class="capsule-btn" data-lead="50">+50ms</button>
+            <button type="button" class="capsule-btn" data-lead="80">+80ms</button>
+            <button type="button" class="capsule-btn" data-lead="120">+120ms</button>
+          </div>
+
+          <div class="slider-wrap">
+            <span class="slider-bound tabular-nums">-200ms</span>
+            <input
+              id="lead-slider"
+              type="range"
+              min="-200"
+              max="300"
+              step="5"
+              value="0"
+              aria-label="提前量毫秒滑块"
+            />
+            <span class="slider-bound tabular-nums">+300ms</span>
+          </div>
+
+          <p class="helper-note">
+            例如设为 <strong>+80ms</strong> 会提前 80 毫秒发出整点点击信号（在 <code>59.920s</code> 触发 GO），抵消人眼识别、手指按下与网络传输延迟。设置会自动保存。
+          </p>
+        </section>
+
+        <!-- 5. 置顶悬浮窗 & 5 秒音频节拍器控制卡 -->
+        <section class="card card-span-full" aria-labelledby="heading-assist">
+          <div class="assist-split">
+            <!-- 置顶悬浮窗 -->
+            <div class="assist-pane">
+              <div class="card-head">
+                <h2 id="heading-assist" class="card-title">📌 跨端置顶悬浮窗</h2>
+                <span id="pip-status-tag" class="card-hint">画中画置顶</span>
+              </div>
+
+              <button id="btn-pip-toggle" type="button" class="btn btn-primary btn-block">
+                📌 开启置顶悬浮窗（画中画）
+              </button>
+
+              <p id="pip-helper-text" class="helper-note">
+                支持电脑桌面置顶小窗 &amp; 手机画中画悬浮在大麦、猫眼、纷玩岛等抢票 App 上方，无需切屏即可紧盯毫秒跳动。
+              </p>
+            </div>
+
+            <div class="pane-divider" aria-hidden="true"></div>
+
+            <!-- 5 秒音频节拍器 -->
+            <div class="assist-pane">
+              <div class="card-head">
+                <h2 class="card-title">🔔 最后 5 秒音频节拍器</h2>
+                <label class="switch-label" for="toggle-metronome">
+                  <input id="toggle-metronome" type="checkbox" checked />
+                  <span class="switch-track" aria-hidden="true"></span>
+                  <span id="metronome-state-text" class="switch-text">已开启</span>
+                </label>
+              </div>
+
+              <div class="audio-controls-row">
+                <div class="volume-box">
+                  <label for="volume-slider" class="volume-label">音量</label>
+                  <input
+                    id="volume-slider"
+                    type="range"
+                    min="0"
+                    max="100"
+                    step="1"
+                    value="85"
+                    aria-label="节拍器音量"
+                  />
+                  <output id="volume-value" for="volume-slider" class="volume-num tabular-nums">85%</output>
+                </div>
+
+                <button id="btn-preview-audio" type="button" class="btn btn-ghost">
+                  🔊 试听节拍
+                </button>
+              </div>
+
+              <p class="helper-note">
+                倒数 <code>5·4·3·2</code> 单拍稳速、最后 <code>1</code> 秒双拍加密预警、<code>0.000</code> 高频冲击音提示盲点抢票。
+              </p>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <script type="module" src="./app.mjs"></script>
+</body>
+</html>

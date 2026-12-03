@@ -1,0 +1,10 @@
+{
+  // Cloudflare Workers + Static Assets configuration for TicketPulse
+  "name": "ticket-pulse",
+  "main": "src/worker.mjs",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS"
+  }
+}
