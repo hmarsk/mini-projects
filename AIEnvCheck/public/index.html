@@ -96,6 +96,7 @@
       <div style="display:flex;gap:8px;">
         <button id="btn-copy" type="button" disabled>复制脱敏报告</button>
         <button id="btn-run" class="primary" type="button">重新全量体检</button>
+        <button id="btn-shutdown" type="button" title="优雅停止本地后台服务">退出服务</button>
       </div>
     </header>
 
@@ -404,6 +405,14 @@
       await navigator.clipboard.writeText(JSON.stringify(latestReport, null, 2));
       btnCopy.textContent = "已复制 JSON";
       setTimeout(() => (btnCopy.textContent = "复制脱敏报告"), 1500);
+    });
+
+    document.getElementById("btn-shutdown").addEventListener("click", async () => {
+      try {
+        await fetch("/api/shutdown", { method: "POST" });
+      } catch {}
+      document.getElementById("score-grade").textContent = "本地服务已安全关闭，你可以直接关闭此标签页。";
+      btnRun.disabled = true;
     });
 
     // 多节点横评

@@ -1,0 +1,43 @@
+name: Build AIEnvCheck macOS Standalone App
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "AIEnvCheck/**"
+      - ".github/workflows/aienvcheck.yml"
+  workflow_dispatch:
+
+jobs:
+  test-and-package:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: AIEnvCheck
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js for unit tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Package standalone AIEnvCheck.app (Apple Silicon arm64)
+        run: bash scripts/package-mac.sh arm64
+
+      - name: Package standalone AIEnvCheck.app (Intel x64)
+        run: bash scripts/package-mac.sh x64
+
+      - name: Upload macOS Standalone App artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: AIEnvCheck-macOS-Standalone-Apps
+          path: |
+            AIEnvCheck/build/AIEnvCheck-macOS-arm64.app.zip
+            AIEnvCheck/build/AIEnvCheck-macOS-x64.app.zip
+          retention-days: 30

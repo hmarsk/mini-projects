@@ -13,8 +13,9 @@
 
 ## 启动方式（Win / Mac 通用）
 
+- **macOS 免装任何环境（推荐）**：直接在 GitHub Actions 的 `Build AIEnvCheck macOS Standalone App` 最新任务底部下载 **AIEnvCheck-macOS-Standalone-Apps**（M 芯片选 `arm64`，Intel 选 `x64`），解压得到 `AIEnvCheck.app` 拖入 `/Applications` 双击即开（首次打开若提示未公证，终端执行一次 `xattr -cr /Applications/AIEnvCheck.app`）。
 - **Windows**：直接双击 [打开体检仪.bat](./打开体检仪.bat)
-- **macOS**：直接双击 [打开体检仪.command](./打开体检仪.command)（首次若提示无执行权限，在终端跑一次 `chmod +x 打开体检仪.command` 即可）
+- **macOS（已装 Node.js）**：直接双击 [打开体检仪.command](./打开体检仪.command)（首次若提示无执行权限，在终端跑一次 `chmod +x 打开体检仪.command` 即可）
 - **命令行模式**：
   ```bash
   cd AIEnvCheck

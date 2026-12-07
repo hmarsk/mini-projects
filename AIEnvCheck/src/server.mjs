@@ -89,6 +89,12 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (req.method === "POST" && url.pathname === "/api/shutdown") {
+    sendJson(res, 200, { ok: true, message: "服务正在关闭..." });
+    setTimeout(() => process.exit(0), 150);
+    return;
+  }
+
   if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
     const html = fs.readFileSync(path.join(PUBLIC_DIR, "index.html"), "utf8");
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
