@@ -3,12 +3,12 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AIEnvCheck · Google AI / Codex / Claude 账号与环境体检仪</title>
+  <title>AIEnvCheck v0.2 · Google AI / Codex / Claude 深度账号环境体检仪</title>
   <style>
     :root {
       --bg: #0b1120;
       --surface: #111827;
-      --surface2: #172033;
+      --surface2: #182235;
       --border: rgba(148, 163, 184, 0.16);
       --text: #f8fafc;
       --muted: #94a3b8;
@@ -23,39 +23,43 @@
       background: var(--bg);
       color: var(--text);
       font-family: "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      padding: 20px 16px 48px;
+      padding: 18px 16px 56px;
     }
-    .wrap { max-width: 960px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+    .wrap { max-width: 1060px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
     .topbar {
       display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;
       background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 16px 20px;
     }
     .title { margin: 0; font-size: 20px; font-weight: 800; }
     .sub { margin: 4px 0 0; font-size: 12px; color: var(--muted); }
-    .actions { display: flex; gap: 10px; }
+    .proxy-bar {
+      display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+      background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 12px 16px;
+    }
+    input, select, textarea {
+      background: #0b1324; color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 8px 11px; font-size: 13px; font-family: inherit;
+    }
+    input:focus, select:focus, textarea:focus { outline: 1.5px solid var(--accent); border-color: var(--accent); }
     button {
-      border: 1px solid var(--border); border-radius: 10px; padding: 9px 16px; font-size: 13px;
+      border: 1px solid var(--border); border-radius: 9px; padding: 8px 14px; font-size: 13px;
       font-weight: 700; cursor: pointer; background: var(--surface2); color: var(--text);
     }
     button.primary { background: linear-gradient(135deg, #0284c7, #2563eb); border-color: transparent; }
-    button:disabled { opacity: 0.6; cursor: not-allowed; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 14px; }
-    .card {
-      background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 18px;
-    }
-    .card h2 { margin: 0 0 12px; font-size: 15px; color: var(--accent); display: flex; justify-content: space-between; }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); gap: 14px; }
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 18px; }
+    .card h2 { margin: 0 0 12px; font-size: 15px; color: var(--accent); display: flex; justify-content: space-between; align-items: center; gap: 8px; }
     .score-hero {
       display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
-      background: linear-gradient(135deg, #111c33, #0f172a); border: 1px solid rgba(56, 189, 248, 0.25);
-      border-radius: 16px; padding: 20px;
+      background: linear-gradient(135deg, #111c33, #0f172a); border: 1px solid rgba(56, 189, 248, 0.28);
+      border-radius: 16px; padding: 18px 22px;
     }
-    .score-num { font-size: 46px; font-weight: 900; font-variant-numeric: tabular-nums; line-height: 1; }
+    .score-num { font-size: 48px; font-weight: 900; font-variant-numeric: tabular-nums; line-height: 1; }
     .score-pass { color: var(--pass); }
     .score-warn { color: var(--warn); }
     .score-fail { color: var(--fail); }
-    .pill {
-      display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 700;
-    }
+    .pill { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; }
     .pill.pass { background: rgba(16, 185, 129, 0.16); color: #34d399; }
     .pill.warn { background: rgba(245, 158, 11, 0.16); color: #fbbf24; }
     .pill.fail { background: rgba(239, 68, 68, 0.16); color: #f87171; }
@@ -67,55 +71,173 @@
     .muted { color: var(--muted); font-size: 12px; }
     .mono { font-family: ui-monospace, Consolas, monospace; }
     .advice-list { margin: 8px 0 0; padding-left: 18px; color: #fde68a; font-size: 13px; line-height: 1.65; }
+    .tag-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+    .model-chip { background: rgba(56, 189, 248, 0.12); color: #7dd3fc; font-size: 11px; padding: 3px 8px; border-radius: 6px; font-family: ui-monospace, Consolas, monospace; }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; margin-top: 10px; }
+    th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid rgba(148, 163, 184, 0.1); }
+    th { color: var(--muted); font-weight: 600; }
   </style>
 </head>
 <body>
   <div class="wrap">
     <header class="topbar">
       <div>
-        <h1 class="title">AIEnvCheck · 账号与网络环境体检仪</h1>
-        <p class="sub">100% 本地运行 · 实测 Google AI / OpenAI Codex / Anthropic Claude 连通性、IP 纯净度与 CLI 状态</p>
+        <h1 class="title">AIEnvCheck v0.2 · 深度账号与网络环境体检仪</h1>
+        <p class="sub">IPv4/IPv6 双栈防泄露 · 威胁情报纯净度 · WebRTC/时区指纹 · 多节点横评 · API Key 实时探活（100% 本地运行）</p>
       </div>
-      <div class="actions">
+      <div style="display:flex;gap:8px;">
         <button id="btn-copy" type="button" disabled>复制脱敏报告</button>
         <button id="btn-run" class="primary" type="button">重新全量体检</button>
       </div>
     </header>
 
-    <section id="score-box" class="score-hero">
-      <div>
-        <div class="muted">综合健康评分</div>
-        <div id="score-grade" style="font-size:17px;font-weight:700;margin-top:6px;">正在启动本地环境检测...</div>
+    <!-- 自定义代理指定栏 -->
+    <section class="proxy-bar">
+      <span style="font-size:13px;font-weight:700;">检测代理出口：</span>
+      <input id="custom-proxy" type="text" style="flex:1;min-width:220px;" placeholder="留空走默认网络，或填 http://127.0.0.1:10808 / 7890" />
+      <button id="btn-use-sys" type="button" style="display:none;">填入本机系统代理</button>
+      <button id="btn-clear-proxy" type="button">测直连</button>
+    </section>
+
+    <!-- 综合评分卡 -->
+    <section class="score-hero">
+      <div style="flex:1;min-width:260px;">
+        <div class="muted">综合防风控健康评分</div>
+        <div id="score-grade" style="font-size:17px;font-weight:700;margin-top:6px;">正在启动深度环境体检...</div>
         <ul id="advice-list" class="advice-list"></ul>
       </div>
       <div id="score-num" class="score-num">--</div>
     </section>
 
+    <!-- 核心三列卡片 -->
     <div class="grid">
       <section class="card">
-        <h2><span>1. 公网出口 IP 与纯净度</span><span id="ip-source" class="muted"></span></h2>
+        <h2><span>1. 双栈出口 IP 与纯净度</span><span id="ip-source" class="muted"></span></h2>
         <div id="ip-body" class="muted">检测中...</div>
       </section>
 
       <section class="card">
-        <h2><span>2. 本机代理与 CLI 状态</span><span id="os-info" class="muted"></span></h2>
+        <h2><span>2. 浏览器指纹与 WebRTC 泄露</span><span class="muted">前端实时检测</span></h2>
+        <div id="fp-body" class="muted">检测中...</div>
+      </section>
+
+      <section class="card">
+        <h2><span>3. 本机代理与 CLI 状态</span><span id="os-info" class="muted"></span></h2>
         <div id="local-body" class="muted">检测中...</div>
       </section>
     </div>
 
+    <!-- 三大平台连通性 -->
     <section class="card">
-      <h2><span>3. 三大 AI 平台服务端连通与延迟</span><span id="probe-summary" class="muted"></span></h2>
+      <h2><span>4. 三大 AI 平台服务端可达性与延迟</span><span id="probe-summary" class="muted"></span></h2>
       <div id="probes-body" class="muted">检测中...</div>
     </section>
+
+    <!-- 多节点横评 & API Key 探活双栏 -->
+    <div class="grid">
+      <section class="card">
+        <h2><span>5. 多节点代理横评对比</span><span class="muted">每行一个代理，或写“直连”</span></h2>
+        <textarea id="compare-input" rows="3" style="width:100%;" placeholder="直连&#10;http://127.0.0.1:10808&#10;http://127.0.0.1:7890"></textarea>
+        <div style="margin-top:8px;display:flex;justify-content:flex-end;">
+          <button id="btn-compare" class="primary" type="button">一键并发横评</button>
+        </div>
+        <div id="compare-result"></div>
+      </section>
+
+      <section class="card">
+        <h2><span>6. API Key 真实探活与可用模型</span><span class="muted">仅存内存，绝不落盘</span></h2>
+        <div style="display:flex;flex-direction:column;gap:8px;">
+          <select id="key-provider">
+            <option value="google">Google AI (Gemini)</option>
+            <option value="openai">OpenAI / Codex</option>
+            <option value="claude">Anthropic Claude</option>
+          </select>
+          <input id="key-secret" type="password" placeholder="临时粘贴 API Key (AIza... / sk-...)" />
+          <input id="key-base" type="text" placeholder="自定义 Base URL（官方直连请留空）" />
+          <button id="btn-probe-key" class="primary" type="button">立即探活并拉取模型</button>
+        </div>
+        <div id="key-result" style="margin-top:10px;"></div>
+      </section>
+    </div>
   </div>
 
   <script>
     let latestReport = null;
+    let detectedSysProxy = "";
     const btnRun = document.getElementById("btn-run");
     const btnCopy = document.getElementById("btn-copy");
+    const customProxyInput = document.getElementById("custom-proxy");
 
     function pill(level, text) {
       return `<span class="pill ${level}">${text}</span>`;
+    }
+
+    async function detectWebRTCIPs() {
+      if (typeof RTCPeerConnection === "undefined") return { supported: false, publicIPs: [], localIPs: [] };
+      return new Promise((resolve) => {
+        const publicSet = new Set();
+        const localSet = new Set();
+        let pc;
+        try {
+          pc = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.l.google.com:19302" }] });
+          pc.createDataChannel("probe");
+          pc.onicecandidate = (e) => {
+            if (!e.candidate?.candidate) return;
+            const c = e.candidate.candidate;
+            const m = c.match(/([0-9]{1,3}(\.[0-9]{1,3}){3}|[a-f0-9:]{6,})/i);
+            if (!m) return;
+            const ip = m[1];
+            if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|127\.|fe80:)/i.test(ip)) {
+              localSet.add(ip);
+            } else if (!ip.endsWith(".local")) {
+              publicSet.add(ip);
+            }
+          };
+          pc.createOffer().then((o) => pc.setLocalDescription(o)).catch(() => {});
+        } catch {
+          resolve({ supported: false, publicIPs: [], localIPs: [] });
+          return;
+        }
+        setTimeout(() => {
+          try { pc.close(); } catch {}
+          resolve({ supported: true, publicIPs: Array.from(publicSet), localIPs: Array.from(localSet) });
+        }, 2200);
+      });
+    }
+
+    async function renderFingerprint(report) {
+      const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "未知";
+      const ipTz = report.ip?.timezone || "";
+      const tzMatch = !ipTz || browserTz === ipTz;
+      const langs = (navigator.languages || [navigator.language]).slice(0, 3).join(", ");
+      const langZh = /^zh/i.test(navigator.language || "");
+      const ipUSOrForeign = report.ip?.countryCode && !["CN", "HK", "MO", "TW"].includes(report.ip.countryCode);
+      const clockDiffSec = report.serverEpochMs ? Math.abs(Math.round((Date.now() - report.serverEpochMs) / 1000)) : 0;
+
+      document.getElementById("fp-body").innerHTML = `
+        <div class="row"><span>浏览器时区</span><span class="mono">${browserTz}</span></div>
+        <div class="row"><span>出口 IP 时区</span>${ipTz ? pill(tzMatch ? "pass" : "warn", tzMatch ? `一致 (${ipTz})` : `冲突 (${ipTz})`) : `<span class="muted">未返回</span>`}</div>
+        <div class="row"><span>浏览器语言</span>${pill(langZh && ipUSOrForeign ? "warn" : "pass", langs)}</div>
+        <div class="row"><span>系统时钟偏差</span>${pill(clockDiffSec <= 30 ? "pass" : "fail", `${clockDiffSec} 秒`)}</div>
+        <div class="row"><span>WebRTC 泄露</span><span id="webrtc-slot" class="muted">STUN 探测中...</span></div>
+      `;
+
+      const rtc = await detectWebRTCIPs();
+      const slot = document.getElementById("webrtc-slot");
+      if (!slot) return;
+      if (!rtc.supported) {
+        slot.innerHTML = pill("pass", "已禁用或不支持");
+        return;
+      }
+      const exitIps = new Set([report.ip?.ip, report.ip?.dualStack?.ipv4?.ip, report.ip?.dualStack?.ipv6?.ip].filter(Boolean));
+      const leaked = rtc.publicIPs.filter((ip) => !exitIps.has(ip));
+      if (leaked.length > 0) {
+        slot.innerHTML = pill("fail", `泄露公网 IP: ${leaked[0]}`);
+      } else if (rtc.publicIPs.length > 0) {
+        slot.innerHTML = pill("pass", `与代理一致 (${rtc.publicIPs[0]})`);
+      } else {
+        slot.innerHTML = pill("pass", "未发现公网 IP 泄露");
+      }
     }
 
     function render(r) {
@@ -126,28 +248,46 @@
       const numEl = document.getElementById("score-num");
       numEl.textContent = s.score;
       numEl.className = `score-num ${s.score >= 85 ? "score-pass" : s.score >= 65 ? "score-warn" : "score-fail"}`;
-      document.getElementById("score-grade").textContent = s.grade;
+      document.getElementById("score-grade").textContent = `${s.grade}${r.usedProxy ? `（代理：${r.usedProxy}）` : ""}`;
 
       const advEl = document.getElementById("advice-list");
       advEl.innerHTML = s.advice.length
         ? s.advice.map((t) => `<li>${t}</li>`).join("")
         : `<li style="color:#34d399">当前出口与连通状态良好，无需额外调整。</li>`;
 
-      // IP
+      // IP + Dual-Stack + Purity
       document.getElementById("ip-source").textContent = r.ip.source || "";
+      const ds = r.ip.dualStack;
+      const v4Str = ds?.ipv4 ? `${ds.ipv4.ip} (${ds.ipv4.countryCode})` : "未检测到";
+      const v6Str = ds?.ipv6 ? `${ds.ipv6.ip} (${ds.ipv6.countryCode})` : "未检测到";
+      const tagsHtml = (r.ip.ipType?.riskTags || []).map((t) => `<span class="model-chip">${t}</span>`).join("");
+
       document.getElementById("ip-body").innerHTML = r.ip.ok
         ? `
-          <div class="row"><span>出口 IP</span><strong class="mono">${r.ip.ip}</strong></div>
-          <div class="row"><span>归属地</span><span>${[r.ip.country, r.ip.city].filter(Boolean).join(" / ") || "未知"}</span></div>
+          <div class="row"><span>主出口 IP</span><strong class="mono">${r.ip.ip}</strong></div>
           <div class="row"><span>地区支持度</span>${pill(r.ip.region.level, r.ip.region.label)}</div>
-          <div class="row"><span>IP 风险类型</span>${pill(r.ip.ipType.level, r.ip.ipType.label)}</div>
-          <div class="row"><span>运营商 / ASN</span><span class="muted">${r.ip.org || "未知"} ${r.ip.asn || ""}</span></div>
+          <div class="row"><span>纯净度深度评估</span>${pill(r.ip.ipType.level, r.ip.ipType.label)}</div>
+          <div class="row"><span>IPv4 / IPv6 双栈</span>${pill(ds?.assessment?.level || "pass", ds?.assessment?.label || "正常")}</div>
+          <div class="row"><span class="muted">IPv4</span><span class="mono muted">${v4Str}</span></div>
+          <div class="row"><span class="muted">IPv6</span><span class="mono muted">${v6Str}</span></div>
+          <div class="row"><span class="muted">运营商 / ASN</span><span class="muted">${r.ip.org || "未知"} ${r.ip.asn || ""}</span></div>
+          ${tagsHtml ? `<div class="tag-row">${tagsHtml}</div>` : ""}
         `
         : `<div class="row">${pill("fail", "获取失败")}<span>${r.ip.error}</span></div>`;
 
       // Local
       document.getElementById("os-info").textContent = `${r.local.os} · ${r.local.nodeVersion}`;
       const sysP = r.local.proxy.system;
+      if (sysP.enabled && sysP.server) {
+        detectedSysProxy = /^https?:\/\//i.test(sysP.server) ? sysP.server : `http://${sysP.server}`;
+        const btnUseSys = document.getElementById("btn-use-sys");
+        btnUseSys.style.display = "inline-block";
+        btnUseSys.textContent = `使用系统代理 (${sysP.server})`;
+        if (!document.getElementById("compare-input").value.trim()) {
+          document.getElementById("compare-input").value = `直连\n${detectedSysProxy}`;
+        }
+      }
+
       const cliRows = r.local.clis
         .map((c) => `<div class="row"><span>${c.name}</span>${c.installed ? pill("pass", c.version) : pill("warn", "未安装")}</div>`)
         .join("");
@@ -155,13 +295,13 @@
         .filter((k) => k.configured)
         .map((k) => `<div class="row"><span class="mono">${k.envName}</span><span class="mono" style="color:#34d399">${k.displayValue}</span></div>`)
         .join("");
-      const dirText = r.local.authDirs.map((d) => `${d.label}: ${d.exists ? "✓" : "×"}`).join("  |  ");
+      const dirText = r.local.authDirs.map((d) => `${d.label}:${d.exists ? "✓" : "×"}`).join(" | ");
 
       document.getElementById("local-body").innerHTML = `
         <div class="row"><span>系统代理</span>${sysP.enabled ? pill("pass", sysP.server || "已开启") : pill("warn", "未开启")}</div>
         <div class="row"><span>终端环境变量代理</span>${r.local.proxy.hasTerminalProxy ? pill("pass", r.local.proxy.env.httpsProxy || r.local.proxy.env.httpProxy) : pill("warn", "未设置")}</div>
         ${cliRows}
-        ${keyRows || `<div class="row"><span>API Key 环境变量</span><span class="muted">未设置（使用 OAuth 登录时正常）</span></div>`}
+        ${keyRows || `<div class="row"><span>API Key 环境变量</span><span class="muted">未设置（OAuth 登录时正常）</span></div>`}
         <div class="row"><span>本地配置目录</span><span class="mono muted">${dirText}</span></div>
       `;
 
@@ -182,15 +322,18 @@
           </div>`
         )
         .join("");
+
+      renderFingerprint(r);
     }
 
     async function runCheck() {
       btnRun.disabled = true;
-      btnRun.textContent = "检测中...";
+      btnRun.textContent = "深度体检中...";
+      const proxy = customProxyInput.value.trim();
+      const qs = proxy ? `?proxy=${encodeURIComponent(proxy)}` : "";
       try {
-        const res = await fetch("/api/check", { cache: "no-store" });
-        const data = await res.json();
-        render(data);
+        const res = await fetch(`/api/check${qs}`, { cache: "no-store" });
+        render(await res.json());
       } catch (err) {
         document.getElementById("score-grade").textContent = "检测失败：" + err.message;
       } finally {
@@ -200,11 +343,93 @@
     }
 
     btnRun.addEventListener("click", runCheck);
+    document.getElementById("btn-use-sys").addEventListener("click", () => {
+      customProxyInput.value = detectedSysProxy;
+      runCheck();
+    });
+    document.getElementById("btn-clear-proxy").addEventListener("click", () => {
+      customProxyInput.value = "";
+      runCheck();
+    });
+
     btnCopy.addEventListener("click", async () => {
       if (!latestReport) return;
       await navigator.clipboard.writeText(JSON.stringify(latestReport, null, 2));
       btnCopy.textContent = "已复制 JSON";
       setTimeout(() => (btnCopy.textContent = "复制脱敏报告"), 1500);
+    });
+
+    // 多节点横评
+    document.getElementById("btn-compare").addEventListener("click", async () => {
+      const btn = document.getElementById("btn-compare");
+      const raw = document.getElementById("compare-input").value;
+      const nodes = raw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      if (nodes.length === 0) return;
+      btn.disabled = true;
+      btn.textContent = "并发测速中...";
+      try {
+        const res = await fetch("/api/compare", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ nodes }),
+        });
+        const data = await res.json();
+        const rows = (data.results || [])
+          .map(
+            (r, idx) => `
+            <tr>
+              <td>${idx === 0 ? "🏆 " : ""}<span class="mono">${r.label}</span></td>
+              <td>${r.countryCode}</td>
+              <td>${r.purityScore}</td>
+              <td>${r.passCount}/${r.totalProbes}</td>
+              <td class="mono">${r.avgLatencyMs}ms</td>
+              <td><strong>${r.score}</strong></td>
+            </tr>`
+          )
+          .join("");
+        document.getElementById("compare-result").innerHTML = `
+          <table>
+            <thead><tr><th>节点</th><th>地区</th><th>纯净</th><th>连通</th><th>均延</th><th>总分</th></tr></thead>
+            <tbody>${rows}</tbody>
+          </table>`;
+      } catch (err) {
+        document.getElementById("compare-result").innerHTML = `<p class="muted" style="color:#f87171">${err.message}</p>`;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "一键并发横评";
+      }
+    });
+
+    // API Key 探活
+    document.getElementById("btn-probe-key").addEventListener("click", async () => {
+      const btn = document.getElementById("btn-probe-key");
+      const provider = document.getElementById("key-provider").value;
+      const apiKey = document.getElementById("key-secret").value.trim();
+      const baseUrl = document.getElementById("key-base").value.trim();
+      const proxyUrl = customProxyInput.value.trim();
+      if (!apiKey) return;
+
+      btn.disabled = true;
+      btn.textContent = "探活中...";
+      try {
+        const res = await fetch("/api/check-key", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ provider, apiKey, baseUrl, proxyUrl }),
+        });
+        const d = await res.json();
+        const chips = (d.models || []).map((m) => `<span class="model-chip">${m}</span>`).join("");
+        document.getElementById("key-result").innerHTML = `
+          <div class="row">${pill(d.level || "fail", d.verdict || "失败")}<span class="mono muted">${d.latencyMs || 0} ms</span></div>
+          ${d.detail ? `<div class="muted" style="margin-top:4px;">${d.detail}</div>` : ""}
+          ${chips ? `<div class="tag-row">${chips}</div>` : ""}
+        `;
+      } catch (err) {
+        document.getElementById("key-result").innerHTML = `<p class="muted" style="color:#f87171">${err.message}</p>`;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "立即探活并拉取模型";
+      }
     });
 
     runCheck();

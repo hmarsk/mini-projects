@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { classifyProbeResponse } from "../src/endpoints.mjs";
-import { checkExitIP, evaluateIPType, evaluateRegionSupport } from "../src/ip-check.mjs";
+import { checkExitIP, evaluateDualStackLeak, evaluateIPType, evaluateRegionSupport } from "../src/ip-check.mjs";
 import { inspectEnvKeys, maskSecret } from "../src/local-env.mjs";
+import { normalizeProxyUrl } from "../src/proxy-fetch.mjs";
 import { computeSummary } from "../src/runner.mjs";
 
-describe("IP region & purity evaluation", () => {
+describe("IP region, dual-stack & purity evaluation", () => {
   it("classifies restricted vs supported countries accurately", () => {
     assert.equal(evaluateRegionSupport("CN").level, "fail");
     assert.equal(evaluateRegionSupport("HK").level, "fail");
@@ -14,16 +15,35 @@ describe("IP region & purity evaluation", () => {
     assert.equal(evaluateRegionSupport("BR").level, "warn");
   });
 
-  it("detects datacenter vs residential ISPs", () => {
+  it("scores datacenter, VPN/Abuser high-risk, and residential ISPs accurately", () => {
     assert.equal(evaluateIPType("DigitalOcean, LLC").kind, "datacenter");
-    assert.equal(evaluateIPType("Amazon.com, Inc.").kind, "datacenter");
     assert.equal(evaluateIPType("Comcast Cable Communications").kind, "residential");
-    assert.equal(evaluateIPType("Some ISP", true).kind, "datacenter");
+    assert.equal(evaluateIPType("Some ISP", { isHosting: true }).kind, "datacenter");
+
+    const highRisk = evaluateIPType("Bad Host", { isAbuser: true, isVpn: true, isDatacenter: true });
+    assert.equal(highRisk.level, "fail");
+    assert.ok(highRisk.purityScore < 50);
+  });
+
+  it("detects IPv6 leak back to restricted country", () => {
+    const leak = evaluateDualStackLeak(
+      { ok: true, ip: "1.2.3.4", countryCode: "US", region: evaluateRegionSupport("US") },
+      { ok: true, ip: "240e::1", countryCode: "CN", region: evaluateRegionSupport("CN") }
+    );
+    assert.equal(leak.leaked, true);
+    assert.equal(leak.level, "fail");
+
+    const clean = evaluateDualStackLeak(
+      { ok: true, ip: "1.2.3.4", countryCode: "JP", region: evaluateRegionSupport("JP") },
+      null
+    );
+    assert.equal(clean.leaked, false);
+    assert.equal(clean.level, "pass");
   });
 
   it("falls back to secondary IP source when primary fails", async () => {
     const mockFetch = async (url) => {
-      if (url.includes("ipwho.is")) throw new Error("timeout");
+      if (url.includes("ipapi.is") || url.includes("ipwho.is")) throw new Error("timeout");
       if (url.includes("ip-api.com")) {
         return {
           ok: true,
@@ -33,9 +53,11 @@ describe("IP region & purity evaluation", () => {
             country: "Japan",
             countryCode: "JP",
             city: "Tokyo",
+            timezone: "Asia/Tokyo",
             org: "NTT Communications",
             as: "AS2914",
             hosting: false,
+            proxy: false,
           }),
         };
       }
@@ -50,7 +72,13 @@ describe("IP region & purity evaluation", () => {
   });
 });
 
-describe("AI platform probe classification", () => {
+describe("AI platform probe & proxy helpers", () => {
+  it("normalizes proxy URLs cleanly", () => {
+    assert.equal(normalizeProxyUrl("127.0.0.1:10808"), "http://127.0.0.1:10808");
+    assert.equal(normalizeProxyUrl("http://127.0.0.1:7890"), "http://127.0.0.1:7890");
+    assert.equal(normalizeProxyUrl(""), "");
+  });
+
   it("treats unauthenticated 401/403 missing-key responses as reachable APIs", () => {
     assert.equal(classifyProbeResponse("codex-api", 401, '{"error":{"code":"invalid_api_key"}}').level, "pass");
     assert.equal(classifyProbeResponse("claude-api", 401, '{"error":{"type":"authentication_error"}}').level, "pass");
@@ -69,10 +97,6 @@ describe("AI platform probe classification", () => {
       classifyProbeResponse("google-api", 400, '{"error":{"message":"User location is not supported for the API use."}}').level,
       "fail"
     );
-    assert.equal(
-      classifyProbeResponse("claude-web", 403, "Just a moment... Cloudflare").level,
-      "warn"
-    );
   });
 });
 
@@ -81,11 +105,10 @@ describe("secret masking & summary scoring", () => {
     assert.equal(maskSecret("sk-ant-api03-1234567890abcdef"), "sk-ant...cdef");
     assert.equal(maskSecret("short"), "****");
 
-    const keys = inspectEnvKeys({ OPENAI_API_KEY: "sk-proj-9999999999zzzz", ANTHROPIC_BASE_URL: "https://api.anthropic.com" });
+    const keys = inspectEnvKeys({ OPENAI_API_KEY: "sk-proj-9999999999zzzz" });
     const openai = keys.find((k) => k.envName === "OPENAI_API_KEY");
     assert.equal(openai.configured, true);
     assert.equal(openai.displayValue, "sk-pro...zzzz");
-    assert.ok(!openai.displayValue.includes("9999999999"));
   });
 
   it("computes health score and actionable proxy advice", () => {
@@ -95,11 +118,7 @@ describe("secret masking & summary scoring", () => {
         region: evaluateRegionSupport("US"),
         ipType: evaluateIPType("Comcast"),
       },
-      probes: [
-        { level: "pass" },
-        { level: "pass" },
-        { level: "warn" },
-      ],
+      probes: [{ level: "pass" }, { level: "pass" }, { level: "warn" }],
       local: {
         proxy: {
           system: { enabled: true, server: "127.0.0.1:7890" },

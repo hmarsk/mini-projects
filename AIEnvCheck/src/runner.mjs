@@ -1,6 +1,7 @@
 import { runAllProbes } from "./endpoints.mjs";
 import { checkExitIP } from "./ip-check.mjs";
 import { checkLocalEnvironment } from "./local-env.mjs";
+import { normalizeProxyUrl } from "./proxy-fetch.mjs";
 
 export function computeSummary(report) {
   let score = 100;
@@ -18,9 +19,18 @@ export function computeSummary(report) {
       advice.push(report.ip.region.advice);
     }
 
-    if (report.ip.ipType.kind === "datacenter") {
+    if (report.ip.ipType.level === "fail") {
+      score -= 22;
+      advice.push(report.ip.ipType.advice);
+    } else if (report.ip.ipType.kind === "datacenter") {
       score -= 10;
       advice.push(report.ip.ipType.advice);
+    }
+
+    const ds = report.ip.dualStack?.assessment;
+    if (ds?.leaked) {
+      score -= ds.level === "fail" ? 20 : 8;
+      advice.push(ds.detail);
     }
   }
 
@@ -36,9 +46,9 @@ export function computeSummary(report) {
     }
   }
 
-  if (report.local.proxy.mismatchWarning) {
+  if (report.local?.proxy?.mismatchWarning && !report.usedProxy) {
     const srv = report.local.proxy.system.server;
-    const proxyUrl = /^https?:\/\//i.test(srv) ? srv : `http://${srv}`;
+    const proxyUrl = normalizeProxyUrl(srv);
     advice.push(
       `检测到系统代理已开启 (${srv})，但终端未配置 HTTPS_PROXY；在终端运行 CLI 工具前建议先设置：` +
       (process.platform === "win32"
@@ -63,15 +73,65 @@ export function computeSummary(report) {
   };
 }
 
-export async function runFullCheck({ fetchImpl = globalThis.fetch, env = process.env } = {}) {
+export async function runFullCheck({ fetchImpl = null, env = process.env, proxyUrl = "" } = {}) {
   const checkedAt = new Date().toISOString();
+  const usedProxy = normalizeProxyUrl(proxyUrl);
+  const netOpts = fetchImpl ? { fetchImpl } : { proxyUrl: usedProxy };
+
   const [ip, probes, local] = await Promise.all([
-    checkExitIP(fetchImpl),
-    runAllProbes(fetchImpl),
+    checkExitIP(netOpts),
+    runAllProbes(netOpts),
     checkLocalEnvironment(env),
   ]);
 
-  const report = { checkedAt, ip, probes, local };
+  const report = { checkedAt, serverEpochMs: Date.now(), usedProxy, ip, probes, local };
   report.summary = computeSummary(report);
   return report;
+}
+
+export async function compareNodes(rawEntries = []) {
+  const entries = rawEntries
+    .map((line) => String(line || "").trim())
+    .filter((v, idx, arr) => arr.indexOf(v) === idx)
+    .slice(0, 6);
+
+  if (entries.length === 0) return [];
+
+  const results = await Promise.all(
+    entries.map(async (entry) => {
+      const isDirect = entry === "direct" || entry === "直连";
+      const proxyUrl = isDirect ? "" : normalizeProxyUrl(entry);
+      const label = isDirect ? "直连 (无代理)" : proxyUrl;
+
+      const [ip, probes] = await Promise.all([
+        checkExitIP({ proxyUrl }),
+        runAllProbes({ proxyUrl }),
+      ]);
+
+      const passCount = probes.filter((p) => p.level === "pass").length;
+      const validLatencies = probes.filter((p) => p.status > 0).map((p) => p.latencyMs);
+      const avgLatencyMs =
+        validLatencies.length > 0
+          ? Math.round(validLatencies.reduce((a, b) => a + b, 0) / validLatencies.length)
+          : 9999;
+
+      const summary = computeSummary({ ip, probes, local: { proxy: { mismatchWarning: false } }, usedProxy: proxyUrl });
+      return {
+        label,
+        proxyUrl,
+        score: summary.score,
+        ip: ip.ok ? ip.ip : "获取失败",
+        countryCode: ip.countryCode || "--",
+        purityScore: ip.ipType?.purityScore ?? 0,
+        ipTypeLabel: ip.ipType?.label || "未知",
+        passCount,
+        totalProbes: probes.length,
+        avgLatencyMs,
+      };
+    })
+  );
+
+  // 按综合评分降序、延迟升序排
+  results.sort((a, b) => b.score - a.score || a.avgLatencyMs - b.avgLatencyMs);
+  return results;
 }

@@ -1,5 +1,5 @@
 // Google AI (Gemini)、OpenAI Codex、Anthropic Claude 服务端可达性与地区封锁实测
-import https from "node:https";
+import { requestURL } from "./proxy-fetch.mjs";
 
 export const PLATFORM_PROBES = [
   {
@@ -129,79 +129,43 @@ export function classifyProbeResponse(probeId, status, bodySnippet = "", locatio
   };
 }
 
-function httpsFallbackProbe(probe, timeoutMs) {
-  return new Promise((resolve, reject) => {
-    const req = https.request(
-      probe.url,
-      {
-        method: probe.method,
-        timeout: timeoutMs,
-        maxHeaderSize: 65536,
-        headers: {
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
-          Accept: probe.id.endsWith("-api") ? "application/json" : "text/html",
-        },
-      },
-      (res) => {
-        const chunks = [];
-        let bytes = 0;
-        res.on("data", (chunk) => {
-          if (bytes < 1024) {
-            chunks.push(chunk);
-            bytes += chunk.length;
-          }
-        });
-        res.on("end", () => {
-          resolve({
-            status: res.statusCode || 0,
-            location: String(res.headers.location || ""),
-            snippet: Buffer.concat(chunks).toString("utf8").slice(0, 800),
-          });
-        });
-      }
-    );
-    req.on("timeout", () => req.destroy(Object.assign(new Error("Timeout"), { name: "AbortError" })));
-    req.on("error", reject);
-    if (probe.method === "POST") req.write("{}");
-    req.end();
-  });
-}
-
-export async function runSingleProbe(probe, fetchImpl = globalThis.fetch, timeoutMs = 8000) {
+export async function runSingleProbe(probe, optsOrFetch = {}, timeoutMs = 8000) {
+  const opts = typeof optsOrFetch === "function" ? { fetchImpl: optsOrFetch } : optsOrFetch;
   const start = performance.now();
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
     let status = 0;
     let location = "";
     let snippet = "";
 
-    try {
-      const res = await fetchImpl(probe.url, {
+    const reqHeaders = {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+      Accept: probe.id.endsWith("-api") ? "application/json" : "text/html",
+    };
+
+    if (opts.fetchImpl) {
+      const res = await opts.fetchImpl(probe.url, {
         method: probe.method,
         redirect: "manual",
-        headers: {
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
-          Accept: probe.id.endsWith("-api") ? "application/json" : "text/html",
-        },
+        headers: reqHeaders,
         body: probe.method === "POST" ? "{}" : undefined,
-        signal: controller.signal,
       });
       status = res.status;
       location = res.headers.get("location") || "";
       try {
         snippet = (await res.text()).slice(0, 800);
       } catch {}
-    } catch (err) {
-      if (err?.cause?.code === "UND_ERR_HEADERS_OVERFLOW" && fetchImpl === globalThis.fetch) {
-        const fb = await httpsFallbackProbe(probe, timeoutMs);
-        status = fb.status;
-        location = fb.location;
-        snippet = fb.snippet;
-      } else {
-        throw err;
-      }
+    } else {
+      const res = await requestURL(probe.url, {
+        proxyUrl: opts.proxyUrl,
+        method: probe.method,
+        headers: reqHeaders,
+        body: probe.method === "POST" ? "{}" : null,
+        timeoutMs,
+      });
+      status = res.status;
+      location = String(res.headers.location || "");
+      snippet = (res.text || "").slice(0, 800);
     }
 
     const latencyMs = Math.max(1, Math.round(performance.now() - start));
@@ -223,11 +187,9 @@ export async function runSingleProbe(probe, fetchImpl = globalThis.fetch, timeou
       verdict: isTimeout ? "连接超时" : "无法连接",
       detail: isTimeout ? `超过 ${timeoutMs}ms 无响应` : String(err?.cause?.code || err?.message || "网络错误"),
     };
-  } finally {
-    clearTimeout(timer);
   }
 }
 
-export async function runAllProbes(fetchImpl = globalThis.fetch) {
-  return Promise.all(PLATFORM_PROBES.map((probe) => runSingleProbe(probe, fetchImpl)));
+export async function runAllProbes(optsOrFetch = {}) {
+  return Promise.all(PLATFORM_PROBES.map((probe) => runSingleProbe(probe, optsOrFetch)));
 }
