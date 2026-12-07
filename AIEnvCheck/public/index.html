@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AIEnvCheck · Google AI / Codex / Claude 账号与环境体检仪</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --surface: #111827;
+      --surface2: #172033;
+      --border: rgba(148, 163, 184, 0.16);
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --pass: #10b981;
+      --warn: #f59e0b;
+      --fail: #ef4444;
+      --accent: #38bdf8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      padding: 20px 16px 48px;
+    }
+    .wrap { max-width: 960px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+    .topbar {
+      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;
+      background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 16px 20px;
+    }
+    .title { margin: 0; font-size: 20px; font-weight: 800; }
+    .sub { margin: 4px 0 0; font-size: 12px; color: var(--muted); }
+    .actions { display: flex; gap: 10px; }
+    button {
+      border: 1px solid var(--border); border-radius: 10px; padding: 9px 16px; font-size: 13px;
+      font-weight: 700; cursor: pointer; background: var(--surface2); color: var(--text);
+    }
+    button.primary { background: linear-gradient(135deg, #0284c7, #2563eb); border-color: transparent; }
+    button:disabled { opacity: 0.6; cursor: not-allowed; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 14px; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 18px;
+    }
+    .card h2 { margin: 0 0 12px; font-size: 15px; color: var(--accent); display: flex; justify-content: space-between; }
+    .score-hero {
+      display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+      background: linear-gradient(135deg, #111c33, #0f172a); border: 1px solid rgba(56, 189, 248, 0.25);
+      border-radius: 16px; padding: 20px;
+    }
+    .score-num { font-size: 46px; font-weight: 900; font-variant-numeric: tabular-nums; line-height: 1; }
+    .score-pass { color: var(--pass); }
+    .score-warn { color: var(--warn); }
+    .score-fail { color: var(--fail); }
+    .pill {
+      display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 700;
+    }
+    .pill.pass { background: rgba(16, 185, 129, 0.16); color: #34d399; }
+    .pill.warn { background: rgba(245, 158, 11, 0.16); color: #fbbf24; }
+    .pill.fail { background: rgba(239, 68, 68, 0.16); color: #f87171; }
+    .row {
+      display: flex; justify-content: space-between; align-items: center; gap: 10px;
+      padding: 8px 0; border-bottom: 1px solid rgba(148, 163, 184, 0.08); font-size: 13px;
+    }
+    .row:last-child { border-bottom: none; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .mono { font-family: ui-monospace, Consolas, monospace; }
+    .advice-list { margin: 8px 0 0; padding-left: 18px; color: #fde68a; font-size: 13px; line-height: 1.65; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="topbar">
+      <div>
+        <h1 class="title">AIEnvCheck · 账号与网络环境体检仪</h1>
+        <p class="sub">100% 本地运行 · 实测 Google AI / OpenAI Codex / Anthropic Claude 连通性、IP 纯净度与 CLI 状态</p>
+      </div>
+      <div class="actions">
+        <button id="btn-copy" type="button" disabled>复制脱敏报告</button>
+        <button id="btn-run" class="primary" type="button">重新全量体检</button>
+      </div>
+    </header>
+
+    <section id="score-box" class="score-hero">
+      <div>
+        <div class="muted">综合健康评分</div>
+        <div id="score-grade" style="font-size:17px;font-weight:700;margin-top:6px;">正在启动本地环境检测...</div>
+        <ul id="advice-list" class="advice-list"></ul>
+      </div>
+      <div id="score-num" class="score-num">--</div>
+    </section>
+
+    <div class="grid">
+      <section class="card">
+        <h2><span>1. 公网出口 IP 与纯净度</span><span id="ip-source" class="muted"></span></h2>
+        <div id="ip-body" class="muted">检测中...</div>
+      </section>
+
+      <section class="card">
+        <h2><span>2. 本机代理与 CLI 状态</span><span id="os-info" class="muted"></span></h2>
+        <div id="local-body" class="muted">检测中...</div>
+      </section>
+    </div>
+
+    <section class="card">
+      <h2><span>3. 三大 AI 平台服务端连通与延迟</span><span id="probe-summary" class="muted"></span></h2>
+      <div id="probes-body" class="muted">检测中...</div>
+    </section>
+  </div>
+
+  <script>
+    let latestReport = null;
+    const btnRun = document.getElementById("btn-run");
+    const btnCopy = document.getElementById("btn-copy");
+
+    function pill(level, text) {
+      return `<span class="pill ${level}">${text}</span>`;
+    }
+
+    function render(r) {
+      latestReport = r;
+      btnCopy.disabled = false;
+
+      const s = r.summary;
+      const numEl = document.getElementById("score-num");
+      numEl.textContent = s.score;
+      numEl.className = `score-num ${s.score >= 85 ? "score-pass" : s.score >= 65 ? "score-warn" : "score-fail"}`;
+      document.getElementById("score-grade").textContent = s.grade;
+
+      const advEl = document.getElementById("advice-list");
+      advEl.innerHTML = s.advice.length
+        ? s.advice.map((t) => `<li>${t}</li>`).join("")
+        : `<li style="color:#34d399">当前出口与连通状态良好，无需额外调整。</li>`;
+
+      // IP
+      document.getElementById("ip-source").textContent = r.ip.source || "";
+      document.getElementById("ip-body").innerHTML = r.ip.ok
+        ? `
+          <div class="row"><span>出口 IP</span><strong class="mono">${r.ip.ip}</strong></div>
+          <div class="row"><span>归属地</span><span>${[r.ip.country, r.ip.city].filter(Boolean).join(" / ") || "未知"}</span></div>
+          <div class="row"><span>地区支持度</span>${pill(r.ip.region.level, r.ip.region.label)}</div>
+          <div class="row"><span>IP 风险类型</span>${pill(r.ip.ipType.level, r.ip.ipType.label)}</div>
+          <div class="row"><span>运营商 / ASN</span><span class="muted">${r.ip.org || "未知"} ${r.ip.asn || ""}</span></div>
+        `
+        : `<div class="row">${pill("fail", "获取失败")}<span>${r.ip.error}</span></div>`;
+
+      // Local
+      document.getElementById("os-info").textContent = `${r.local.os} · ${r.local.nodeVersion}`;
+      const sysP = r.local.proxy.system;
+      const cliRows = r.local.clis
+        .map((c) => `<div class="row"><span>${c.name}</span>${c.installed ? pill("pass", c.version) : pill("warn", "未安装")}</div>`)
+        .join("");
+      const keyRows = r.local.keys
+        .filter((k) => k.configured)
+        .map((k) => `<div class="row"><span class="mono">${k.envName}</span><span class="mono" style="color:#34d399">${k.displayValue}</span></div>`)
+        .join("");
+      const dirText = r.local.authDirs.map((d) => `${d.label}: ${d.exists ? "✓" : "×"}`).join("  |  ");
+
+      document.getElementById("local-body").innerHTML = `
+        <div class="row"><span>系统代理</span>${sysP.enabled ? pill("pass", sysP.server || "已开启") : pill("warn", "未开启")}</div>
+        <div class="row"><span>终端环境变量代理</span>${r.local.proxy.hasTerminalProxy ? pill("pass", r.local.proxy.env.httpsProxy || r.local.proxy.env.httpProxy) : pill("warn", "未设置")}</div>
+        ${cliRows}
+        ${keyRows || `<div class="row"><span>API Key 环境变量</span><span class="muted">未设置（使用 OAuth 登录时正常）</span></div>`}
+        <div class="row"><span>本地配置目录</span><span class="mono muted">${dirText}</span></div>
+      `;
+
+      // Probes
+      document.getElementById("probe-summary").textContent = `通过 ${s.passProbes} · 警告 ${s.warnProbes} · 失败 ${s.failProbes}`;
+      document.getElementById("probes-body").innerHTML = r.probes
+        .map(
+          (p) => `
+          <div class="row">
+            <div>
+              <strong>${p.platform}</strong> <span class="muted">· ${p.kind}</span>
+              <div class="muted">${p.detail}</div>
+            </div>
+            <div style="text-align:right;white-space:nowrap;">
+              ${pill(p.level, p.verdict)}
+              <div class="mono muted" style="margin-top:3px;">${p.latencyMs} ms</div>
+            </div>
+          </div>`
+        )
+        .join("");
+    }
+
+    async function runCheck() {
+      btnRun.disabled = true;
+      btnRun.textContent = "检测中...";
+      try {
+        const res = await fetch("/api/check", { cache: "no-store" });
+        const data = await res.json();
+        render(data);
+      } catch (err) {
+        document.getElementById("score-grade").textContent = "检测失败：" + err.message;
+      } finally {
+        btnRun.disabled = false;
+        btnRun.textContent = "重新全量体检";
+      }
+    }
+
+    btnRun.addEventListener("click", runCheck);
+    btnCopy.addEventListener("click", async () => {
+      if (!latestReport) return;
+      await navigator.clipboard.writeText(JSON.stringify(latestReport, null, 2));
+      btnCopy.textContent = "已复制 JSON";
+      setTimeout(() => (btnCopy.textContent = "复制脱敏报告"), 1500);
+    });
+
+    runCheck();
+  </script>
+</body>
+</html>

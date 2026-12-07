@@ -1,0 +1,12 @@
+{
+  "name": "ai-env-check",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Zero-dependency local environment & network readiness checker for Google AI (Gemini), OpenAI Codex, and Anthropic Claude",
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "check": "node src/cli.mjs",
+    "ui": "node src/server.mjs"
+  }
+}
