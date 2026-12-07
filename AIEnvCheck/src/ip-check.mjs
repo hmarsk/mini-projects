@@ -188,12 +188,12 @@ async function fetchJson(url, opts = {}) {
   return JSON.parse(res.text);
 }
 
-async function lookupIPDetails(ip, opts = {}) {
+export async function lookupIPDetails(ip, opts = {}) {
   const q = ip ? `?q=${encodeURIComponent(ip)}` : "";
   // Source 1: ipapi.is (richest free threat/purity intelligence: vpn/proxy/datacenter/abuser/tor/timezone)
   try {
     const d = await fetchJson(`https://api.ipapi.is/${q}`, opts);
-    if (d && d.ip) {
+    if (d && d.ip && d.location?.country_code) {
       const org = d.company?.name || d.asn?.org || "";
       const flags = {
         isDatacenter: Boolean(d.is_datacenter || d.company?.type === "hosting" || d.asn?.type === "hosting"),
@@ -205,7 +205,7 @@ async function lookupIPDetails(ip, opts = {}) {
       return {
         ok: true,
         ip: d.ip,
-        countryCode: d.location?.country_code || "",
+        countryCode: d.location.country_code,
         country: d.location?.country || "",
         city: d.location?.city || "",
         timezone: d.location?.timezone || "",
@@ -213,7 +213,7 @@ async function lookupIPDetails(ip, opts = {}) {
         asn: d.asn?.asn ? `AS${d.asn.asn}` : "",
         flags,
         source: "ipapi.is",
-        region: evaluateRegionSupport(d.location?.country_code),
+        region: evaluateRegionSupport(d.location.country_code),
         ipType: evaluateIPType(org, flags),
       };
     }

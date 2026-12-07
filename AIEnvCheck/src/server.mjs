@@ -3,6 +3,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { lookupIPDetails } from "./ip-check.mjs";
 import { probeAPIKey } from "./key-probe.mjs";
 import { compareNodes, runFullCheck } from "./runner.mjs";
 
@@ -44,6 +45,18 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 200, report);
     } catch (err) {
       sendJson(res, 500, { error: String(err?.message || err) });
+    }
+    return;
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/lookup-ip") {
+    try {
+      const ip = (url.searchParams.get("ip") || "").trim();
+      const proxyUrl = url.searchParams.get("proxy") || "";
+      const info = await lookupIPDetails(ip, { proxyUrl });
+      sendJson(res, 200, info);
+    } catch (err) {
+      sendJson(res, 400, { ok: false, error: String(err?.message || err) });
     }
     return;
   }

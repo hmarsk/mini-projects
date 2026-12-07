@@ -232,7 +232,19 @@
       const exitIps = new Set([report.ip?.ip, report.ip?.dualStack?.ipv4?.ip, report.ip?.dualStack?.ipv6?.ip].filter(Boolean));
       const leaked = rtc.publicIPs.filter((ip) => !exitIps.has(ip));
       if (leaked.length > 0) {
-        slot.innerHTML = pill("fail", `泄露公网 IP: ${leaked[0]}`);
+        const leakIp = leaked[0];
+        slot.innerHTML = `<span class="muted">反查 ${leakIp} 归属地...</span>`;
+        try {
+          const info = await fetch(`/api/lookup-ip?ip=${encodeURIComponent(leakIp)}`).then((r) => r.json());
+          const cc = info?.countryCode || "";
+          if (cc && cc === report.ip?.countryCode) {
+            slot.innerHTML = pill("warn", `同区不同出口 (${cc} · ${leakIp})`);
+          } else {
+            slot.innerHTML = pill("fail", `真实泄露 (${cc || "未知"} · ${leakIp})`);
+          }
+        } catch {
+          slot.innerHTML = pill("fail", `泄露公网 IP: ${leakIp}`);
+        }
       } else if (rtc.publicIPs.length > 0) {
         slot.innerHTML = pill("pass", `与代理一致 (${rtc.publicIPs[0]})`);
       } else {
