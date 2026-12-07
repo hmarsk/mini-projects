@@ -73,6 +73,14 @@
     .advice-list { margin: 8px 0 0; padding-left: 18px; color: #fde68a; font-size: 13px; line-height: 1.65; }
     .tag-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
     .model-chip { background: rgba(56, 189, 248, 0.12); color: #7dd3fc; font-size: 11px; padding: 3px 8px; border-radius: 6px; font-family: ui-monospace, Consolas, monospace; }
+    .verdict-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+    .verdict-card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 14px 16px;
+      display: flex; flex-direction: column; gap: 6px;
+    }
+    .verdict-card.pass { border-color: rgba(16, 185, 129, 0.4); }
+    .verdict-card.warn { border-color: rgba(245, 158, 11, 0.45); }
+    .verdict-card.fail { border-color: rgba(239, 68, 68, 0.45); }
     table { width: 100%; border-collapse: collapse; font-size: 12.5px; margin-top: 10px; }
     th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid rgba(148, 163, 184, 0.1); }
     th { color: var(--muted); font-weight: 600; }
@@ -108,6 +116,9 @@
       </div>
       <div id="score-num" class="score-num">--</div>
     </section>
+
+    <!-- 四大平台独立红绿灯评级总览 -->
+    <section id="verdict-grid" class="verdict-grid"></section>
 
     <!-- 核心三列卡片 -->
     <div class="grid">
@@ -270,6 +281,23 @@
         ? s.advice.map((t) => `<li>${t}</li>`).join("")
         : `<li style="color:#34d399">当前出口与连通状态良好，无需额外调整。</li>`;
 
+      // 四大平台独立红绿灯卡片
+      document.getElementById("verdict-grid").innerHTML = (s.platforms || [])
+        .map(
+          (pf) => `
+          <div class="verdict-card ${pf.level}">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+              <strong style="font-size:14px;">${pf.name}</strong>
+              ${pill(pf.level, pf.label)}
+            </div>
+            <div class="muted" style="display:flex;justify-content:space-between;">
+              <span>${pf.note}</span>
+              <span class="mono">${pf.avgMs ? pf.avgMs + "ms" : "--"}</span>
+            </div>
+          </div>`
+        )
+        .join("");
+
       // IP + Dual-Stack + Purity
       document.getElementById("ip-source").textContent = r.ip.source || "";
       const ds = r.ip.dualStack;
@@ -311,6 +339,9 @@
         .map((k) => `<div class="row"><span class="mono">${k.envName}</span><span class="mono" style="color:#34d399">${k.displayValue}</span></div>`)
         .join("");
       const dirText = r.local.authDirs.map((d) => `${d.label}:${d.exists ? "✓" : "×"}`).join(" | ");
+      const dnsRows = (r.local.dnsChecks || [])
+        .map((d) => `<div class="row"><span class="muted">DNS · ${d.label}</span>${pill(d.mode === "hijacked" || d.mode === "failed" ? "fail" : "pass", d.dnsLabel || d.ip || "失败")}</div>`)
+        .join("");
 
       document.getElementById("local-body").innerHTML = `
         <div class="row"><span>系统代理</span>${sysP.enabled ? pill("pass", sysP.server || "已开启") : pill("warn", "未开启")}</div>
@@ -318,6 +349,7 @@
         ${cliRows}
         ${keyRows || `<div class="row"><span>API Key 环境变量</span><span class="muted">未设置（OAuth 登录时正常）</span></div>`}
         <div class="row"><span>本地配置目录</span><span class="mono muted">${dirText}</span></div>
+        ${dnsRows}
       `;
 
       // Probes
@@ -389,22 +421,26 @@
           body: JSON.stringify({ nodes }),
         });
         const data = await res.json();
+        const iconFor = (lv) => (lv === "pass" ? "🟢" : lv === "warn" ? "🟡" : "🔴");
         const rows = (data.results || [])
           .map(
-            (r, idx) => `
+            (r, idx) => {
+              const pIcons = (r.platforms || []).map((p) => `${p.key[0].toUpperCase()}${iconFor(p.level)}`).join(" ");
+              return `
             <tr>
               <td>${idx === 0 ? "🏆 " : ""}<span class="mono">${r.label}</span></td>
               <td>${r.countryCode}</td>
               <td>${r.purityScore}</td>
-              <td>${r.passCount}/${r.totalProbes}</td>
+              <td style="white-space:nowrap;">${pIcons || `${r.passCount}/${r.totalProbes}`}</td>
               <td class="mono">${r.avgLatencyMs}ms</td>
               <td><strong>${r.score}</strong></td>
-            </tr>`
+            </tr>`;
+            }
           )
           .join("");
         document.getElementById("compare-result").innerHTML = `
           <table>
-            <thead><tr><th>节点</th><th>地区</th><th>纯净</th><th>连通</th><th>均延</th><th>总分</th></tr></thead>
+            <thead><tr><th>节点</th><th>地区</th><th>纯净</th><th>四平台 (G/A/C/C)</th><th>均延</th><th>总分</th></tr></thead>
             <tbody>${rows}</tbody>
           </table>`;
       } catch (err) {

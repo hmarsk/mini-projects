@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { classifyProbeResponse } from "../src/endpoints.mjs";
 import { checkExitIP, evaluateDualStackLeak, evaluateIPType, evaluateRegionSupport } from "../src/ip-check.mjs";
-import { inspectEnvKeys, maskSecret } from "../src/local-env.mjs";
+import { classifyResolvedIP, inspectEnvKeys, maskSecret } from "../src/local-env.mjs";
 import { normalizeProxyUrl } from "../src/proxy-fetch.mjs";
-import { computeSummary } from "../src/runner.mjs";
+import { computeSummary, evaluatePlatformVerdicts } from "../src/runner.mjs";
 
 describe("IP region, dual-stack & purity evaluation", () => {
   it("classifies restricted vs supported countries accurately", () => {
@@ -128,5 +128,26 @@ describe("secret masking & summary scoring", () => {
     });
     assert.equal(summary.score, 96);
     assert.ok(summary.advice.some((a) => a.includes("127.0.0.1:7890")));
+  });
+
+  it("classifies Fake-IP vs hijacked DNS and computes 4-platform verdicts", () => {
+    assert.equal(classifyResolvedIP("198.18.0.42").mode, "fake-ip");
+    assert.equal(classifyResolvedIP("127.0.0.1").mode, "hijacked");
+    assert.equal(classifyResolvedIP("142.250.190.78").mode, "real-ip");
+
+    const verdicts = evaluatePlatformVerdicts(
+      { ok: true, region: evaluateRegionSupport("US"), ipType: evaluateIPType("DigitalOcean") },
+      [
+        { id: "google-web", level: "pass", status: 200, latencyMs: 120 },
+        { id: "antigravity-web", level: "pass", status: 200, latencyMs: 140 },
+        { id: "codex-web", level: "pass", status: 200, latencyMs: 150 },
+        { id: "claude-web", level: "warn", status: 403, verdict: "触发 Cloudflare 盾", latencyMs: 200 },
+        { id: "claude-api", level: "pass", status: 401, latencyMs: 110 },
+      ]
+    );
+    assert.equal(verdicts.length, 4);
+    assert.equal(verdicts.find((v) => v.key === "google").level, "pass");
+    assert.equal(verdicts.find((v) => v.key === "claude").level, "warn");
+    assert.equal(verdicts.find((v) => v.key === "codex").level, "warn"); // strict datacenter warn
   });
 });

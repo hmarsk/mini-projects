@@ -3,6 +3,41 @@ import { checkExitIP } from "./ip-check.mjs";
 import { checkLocalEnvironment } from "./local-env.mjs";
 import { normalizeProxyUrl } from "./proxy-fetch.mjs";
 
+export function evaluatePlatformVerdicts(ip, probes) {
+  const specs = [
+    { key: "google", name: "Google AI (Gemini)", prefix: "google-", strictIP: false },
+    { key: "antigravity", name: "Antigravity (反重力)", prefix: "antigravity-", strictIP: false },
+    { key: "codex", name: "OpenAI / Codex", prefix: "codex-", strictIP: true },
+    { key: "claude", name: "Anthropic Claude", prefix: "claude-", strictIP: true },
+  ];
+
+  const regionBlocked = ip?.ok && ip.region?.level === "fail";
+  const highRiskIP = ip?.ok && ip.ipType?.level === "fail";
+  const datacenterIP = ip?.ok && ip.ipType?.kind === "datacenter";
+
+  return specs.map((spec) => {
+    const sub = probes.filter((p) => String(p.id || "").startsWith(spec.prefix));
+    const failed = sub.filter((p) => p.level === "fail");
+    const warned = sub.filter((p) => p.level === "warn");
+    const validMs = sub.filter((p) => p.status > 0).map((p) => p.latencyMs);
+    const avgMs = validMs.length ? Math.round(validMs.reduce((a, b) => a + b, 0) / validMs.length) : 0;
+
+    if (regionBlocked || failed.length === sub.length) {
+      return { ...spec, level: "fail", label: "不可用 / 受限", note: "当前地区或网络被拦截", avgMs };
+    }
+    if (failed.length > 0 || highRiskIP) {
+      return { ...spec, level: "warn", label: "部分受阻", note: failed[0]?.verdict || "出口 IP 风控偏高", avgMs };
+    }
+    if (warned.length > 0) {
+      return { ...spec, level: "warn", label: "API 通 / 网页有盾", note: warned[0].verdict, avgMs };
+    }
+    if (spec.strictIP && datacenterIP) {
+      return { ...spec, level: "warn", label: "可用（机房 IP）", note: "日常可用，注册/养号建议家宽", avgMs };
+    }
+    return { ...spec, level: "pass", label: "畅通推荐", note: "连通与地区均正常", avgMs };
+  });
+}
+
 export function computeSummary(report) {
   let score = 100;
   const advice = [];
@@ -75,6 +110,7 @@ export function computeSummary(report) {
     passProbes: report.probes.length - failProbes - warnProbes,
     warnProbes,
     failProbes,
+    platforms: evaluatePlatformVerdicts(report.ip, report.probes),
     advice,
   };
 }
@@ -133,6 +169,7 @@ export async function compareNodes(rawEntries = []) {
         passCount,
         totalProbes: probes.length,
         avgLatencyMs,
+        platforms: summary.platforms,
       };
     })
   );

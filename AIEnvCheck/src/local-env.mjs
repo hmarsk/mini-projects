@@ -1,5 +1,6 @@
 // 本机 AI 开发环境体检：代理配置、claude / codex / gemini CLI 安装态、API Key 脱敏检查（零明文泄露）
 import { execFile } from "node:child_process";
+import dns from "node:dns/promises";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -97,13 +98,41 @@ function checkAuthDirs() {
   }));
 }
 
+export function classifyResolvedIP(ip) {
+  if (!ip) return { mode: "failed", dnsLabel: "解析失败" };
+  if (/^198\.1[89]\./.test(ip)) return { mode: "fake-ip", dnsLabel: `TUN Fake-IP (${ip})` };
+  if (/^(127\.|0\.0\.0\.0|::1$)/.test(ip)) return { mode: "hijacked", dnsLabel: `本地回环/劫持 (${ip})` };
+  return { mode: "real-ip", dnsLabel: ip };
+}
+
+async function checkCoreDNS() {
+  const hosts = [
+    { label: "Google AI", host: "generativelanguage.googleapis.com" },
+    { label: "Antigravity", host: "antigravity.google" },
+    { label: "OpenAI", host: "api.openai.com" },
+    { label: "Claude", host: "api.anthropic.com" },
+  ];
+
+  return Promise.all(
+    hosts.map(async (item) => {
+      try {
+        const res = await dns.lookup(item.host);
+        return { ...item, ok: true, ip: res.address, ...classifyResolvedIP(res.address) };
+      } catch (err) {
+        return { ...item, ok: false, ip: "", mode: "failed", dnsLabel: `解析失败 (${err?.code || "ERR"})` };
+      }
+    })
+  );
+}
+
 export async function checkLocalEnvironment(env = process.env) {
-  const [sysProxy, agyCli, claudeCli, codexCli, geminiCli] = await Promise.all([
+  const [sysProxy, agyCli, claudeCli, codexCli, geminiCli, dnsChecks] = await Promise.all([
     detectSystemProxy(),
     checkCLI("Antigravity CLI", "agy"),
     checkCLI("Claude Code", "claude"),
     checkCLI("OpenAI Codex CLI", "codex"),
     checkCLI("Gemini CLI", "gemini"),
+    checkCoreDNS(),
   ]);
 
   const envProxy = {
@@ -130,5 +159,6 @@ export async function checkLocalEnvironment(env = process.env) {
     clis: [agyCli, geminiCli, codexCli, claudeCli],
     keys: inspectEnvKeys(env),
     authDirs: checkAuthDirs(),
+    dnsChecks,
   };
 }
