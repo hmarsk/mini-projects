@@ -66,10 +66,14 @@ EOF
 
 chmod +x "$APP_DIR/Contents/MacOS/AIEnvCheck"
 
-# 4. Ad-hoc sign & archive with macOS ditto (preserves executable permissions and signatures)
-codesign --force --deep --sign - "$APP_DIR"
-codesign --verify --verbose "$APP_DIR"
-
+# 4. Sign on macOS (if available) & archive preserving executable permissions
 ZIP_OUT="build/AIEnvCheck-macOS-${ARCH}.app.zip"
-ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$ZIP_OUT"
+rm -f "$ZIP_OUT"
+if command -v codesign >/dev/null 2>&1; then
+  codesign --force --deep --sign - "$APP_DIR"
+  codesign --verify --verbose "$APP_DIR"
+  ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$ZIP_OUT"
+else
+  (cd "$WORK_DIR" && zip -qry "../../${ZIP_OUT}" "AIEnvCheck.app")
+fi
 ls -lh "$ZIP_OUT"
