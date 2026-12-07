@@ -1,0 +1,20 @@
+{
+  // Cloudflare Workers + SQLite-backed Durable Object (Free plan compatible)
+  "name": "esp-bridge",
+  "main": "src/worker.mjs",
+  "compatibility_date": "2026-12-01",
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "TUNNEL_HUB",
+        "class_name": "TunnelHub"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["TunnelHub"]
+    }
+  ]
+}

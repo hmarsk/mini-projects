@@ -1,0 +1,13 @@
+{
+  "name": "esp-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Expose a local ESP32 web page to any device via a zero-dependency Node bridge and Cloudflare Workers Durable Object relay",
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "scan": "node agent/scan.mjs",
+    "bridge": "node agent/bridge.mjs",
+    "dev": "npx wrangler dev"
+  }
+}
