@@ -10,3 +10,4 @@
 | [GroupIcon](./GroupIcon) | macOS 13+ (Swift / SwiftUI) | 顶部菜单栏群聊头像生成插件：群名核心词智能提炼排版 + 可选 OpenAI/Gemini AI 底图叠加，支持拖拽/复制导出 |
 | [TicketPulse](./TicketPulse) | Web / Cloudflare Workers | 毫秒级网络授时抢票卡点辅助器：支持桌面/手机画中画置顶悬浮窗与最后 5 秒音频节拍器 |
 | [ESPBridge](./ESPBridge) | Node.js / Cloudflare Workers | 不改 ESP32 固件的内网穿透桥接器：通过同局域网电脑代理将 ESP32 网页安全映射到公网访问（含口令锁与局域网扫描） |
+| [FeiYiFood](./FeiYiFood) | Web H5 / Cloudflare Workers | 中餐申遗 82 项国家级非遗美食打卡图鉴与国风竖版战绩海报分享工具（纯数据/逻辑层解耦，便于后续迁入小程序） |

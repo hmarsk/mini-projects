@@ -1,0 +1,11 @@
+{
+  "name": "feiyi-food",
+  "version": "0.1.0",
+  "private": true,
+  "description": "中餐申遗 82 项国家级非遗美食打卡记录与国风战绩海报分享小工具（核心数据与逻辑解耦，便于后续迁移小程序）",
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "dev": "npx wrangler dev"
+  }
+}
