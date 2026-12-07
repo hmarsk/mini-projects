@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { CATEGORIES, HERITAGE_ITEMS } from "../public/data/heritage82.mjs";
+import { CATEGORIES, HERITAGE_ITEMS } from "../public/data/heritage82.js";
 import {
   buildShareText,
   computeStats,
@@ -9,8 +9,9 @@ import {
   filterItems,
   getProvinces,
   getRank,
+  groupByProvince,
   toggleItemStatus,
-} from "../public/core/checkin.mjs";
+} from "../public/core/checkin.js";
 
 describe("heritage82 official dataset integrity", () => {
   it("contains exactly 82 unique items numbered 1..82 with valid categories", () => {
@@ -53,12 +54,26 @@ describe("checkin core logic", () => {
     assert.equal(stats.provincesCount, 2);
     assert.equal(stats.rank.title, "寻味萌新");
 
-    // Toggle same status removes it
     map = toggleItemStatus(map, 4, "eaten");
     assert.equal(map[4], undefined);
     assert.equal(getRank(0).title, "初入烟火");
     assert.equal(getRank(35).title, "九州味觉官");
     assert.equal(getRank(82).title, "满汉大宗师");
+  });
+
+  it("groups items by province and aggregates per-province completion", () => {
+    const map = { 53: "eaten", 54: "eaten", 4: "eaten" };
+    const groups = groupByProvince(HERITAGE_ITEMS, map);
+
+    const guangxi = groups.find((g) => g.province === "广西");
+    assert.ok(guangxi);
+    assert.equal(guangxi.totalCount, 2);
+    assert.equal(guangxi.eatenCount, 2);
+
+    const shandong = groups.find((g) => g.province === "山东");
+    assert.ok(shandong);
+    assert.equal(shandong.totalCount, 9);
+    assert.equal(shandong.eatenCount, 0);
   });
 
   it("filters by province, category, status mode, and keyword", () => {

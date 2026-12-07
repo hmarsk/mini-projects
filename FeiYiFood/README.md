@@ -7,9 +7,12 @@
 - **完整 82 项官方名录**：覆盖全国各省市及澳门的传统菜系、老字号名吃、手工面食、地方小吃、酿造发酵与节令食俗。
 - **朱砂印章打卡体验**：一键点亮「吃过」（加盖朱砂红「已尝」印章）或加入「想吃」心愿单，实时统计解锁省市与 8 档干饭段位称号。
 - **一键生成小红书/朋友圈战绩海报**：内置 `1080×1520` 原生 Canvas 2D 国潮宣纸朱砂海报，支持自定义昵称、长按/一键保存 PNG 与复制分享文案。
+- **按省份分组 & 官方编号双视图**：默认按省市卷轴聚合呈现（展示各省已尝进度与「✓ 已全制霸」徽章），支持一键切回 1~82 官方顺序。
 - **为后续微信小程序做好解耦**：
-  - [heritage82.mjs](./public/data/heritage82.mjs) 与 [checkin.mjs](./public/core/checkin.mjs) 为纯数据/纯逻辑模块，零 DOM 依赖，可直接迁入原生微信小程序 `utils/` 目录。
+  - [heritage82.js](./public/data/heritage82.js) 与 [checkin.js](./public/core/checkin.js) 为纯数据/纯逻辑模块，零 DOM 依赖，可直接迁入原生微信小程序 `utils/` 目录。
   - 内置 `FY82-...` 跨端进度备份码，Web 端已打卡数据可一键导入未来的小程序。
+
+> **微信内打开提示**：国内移动网络或微信内置浏览器常会屏蔽 Cloudflare 默认 `*.workers.dev` 域名。如需在微信里直接打开分享，请在 Cloudflare Worker 的 **Settings → Domains & Routes → Add Custom Domain** 绑定你自己的自定义域名即可秒开！
 
 ## 本地测试与 Cloudflare 一键部署
 

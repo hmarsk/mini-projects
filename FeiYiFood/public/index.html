@@ -3,43 +3,25 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#F7F2E9" />
+  <meta name="theme-color" content="#8F1D1B" />
+  <meta name="description" content="2026中餐申遗成功！82项国家级非遗美食打卡图鉴，按省寻味，一键生成国潮战绩海报。" />
   <title>中餐非遗 82 项打卡图鉴 · FeiYiFood</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23B92B27'/%3E%3Ctext x='32' y='44' font-size='32' text-anchor='middle' fill='%23FAF5EB' font-family='serif'%3E味%3C/text%3E%3C/svg%3E" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23A92521'/%3E%3Ctext x='32' y='44' font-size='32' text-anchor='middle' fill='%23FAF5EB' font-family='serif'%3E味%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
-  <div class="page-shell">
-    <!-- 顶部国潮战绩卡片 -->
-    <header class="hero-card">
-      <div class="hero-top-row">
+  <!-- 顶部故宫朱砂红卷轴头图 -->
+  <header class="royal-banner">
+    <div class="banner-inner">
+      <div class="banner-top-row">
         <span class="unesco-pill">2026.12.1 人类非遗 · 官方 82 项子名录</span>
-        <button id="btn-backup" class="btn-text" type="button">备份 / 迁移码</button>
+        <button id="btn-backup" class="btn-ghost-light" type="button">备份 / 迁移码</button>
       </div>
 
-      <div class="hero-main">
-        <div class="hero-left">
+      <div class="banner-hero">
+        <div class="banner-copy">
           <h1 class="hero-title">中餐非遗打卡图鉴</h1>
           <p id="rank-desc" class="hero-desc">中华饮食博大精深，快点亮你的第一道非遗美味！</p>
-
-          <div class="metrics-row">
-            <div class="metric-item">
-              <span class="metric-num" id="stat-eaten">0</span>
-              <span class="metric-label">已吃过 / 82</span>
-            </div>
-            <div class="metric-item">
-              <span class="metric-num metric-gold" id="stat-want">0</span>
-              <span class="metric-label">想吃清单</span>
-            </div>
-            <div class="metric-item">
-              <span class="metric-num metric-ink" id="stat-provinces">0</span>
-              <span class="metric-label">解锁省市</span>
-            </div>
-          </div>
-
-          <div class="progress-track" aria-label="打卡进度">
-            <div id="progress-fill" class="progress-fill" style="width: 0%"></div>
-          </div>
         </div>
 
         <div class="seal-stamp" aria-label="当前段位">
@@ -48,39 +30,72 @@
           <span id="stat-percent" class="seal-pct">0%</span>
         </div>
       </div>
+    </div>
+  </header>
+
+  <div class="page-shell">
+    <!-- 悬浮白玉战绩卡 -->
+    <section class="summary-card" aria-label="打卡战绩总览">
+      <div class="metrics-row">
+        <div class="metric-item">
+          <span class="metric-num" id="stat-eaten">0</span>
+          <span class="metric-label">已吃过 / 82</span>
+        </div>
+        <div class="metric-divider" aria-hidden="true"></div>
+        <div class="metric-item">
+          <span class="metric-num metric-gold" id="stat-want">0</span>
+          <span class="metric-label">想吃清单</span>
+        </div>
+        <div class="metric-divider" aria-hidden="true"></div>
+        <div class="metric-item">
+          <span class="metric-num metric-ink" id="stat-provinces">0</span>
+          <span class="metric-label">解锁省市</span>
+        </div>
+      </div>
+
+      <div class="progress-track" aria-label="打卡进度">
+        <div id="progress-fill" class="progress-fill" style="width: 0%"></div>
+      </div>
 
       <div class="hero-actions">
-        <button id="btn-poster" class="btn btn-primary" type="button">生成战绩海报</button>
+        <button id="btn-poster" class="btn btn-primary" type="button">生成国潮战绩海报</button>
         <button id="btn-copy-text" class="btn btn-outline" type="button">复制打卡文案</button>
       </div>
-    </header>
+    </section>
 
-    <!-- 吸顶搜索与筛选栏 -->
-    <section class="filter-bar" aria-label="筛选与搜索">
+    <!-- 吸顶搜索、排列切换与筛选栏 -->
+    <section class="filter-bar" aria-label="筛选与排序">
       <div class="search-row">
         <input id="search-input" class="search-input" type="search" placeholder="搜索菜名、省份或关键字（如：烤鸭、四川、粉）..." />
         <select id="province-select" class="province-select" aria-label="按省份筛选"></select>
       </div>
 
-      <div class="status-tabs" role="tablist">
-        <button class="tab-btn active" data-mode="all" type="button">全部 (82)</button>
-        <button class="tab-btn" data-mode="eaten" type="button">已吃过</button>
-        <button class="tab-btn" data-mode="want" type="button">想吃</button>
-        <button class="tab-btn" data-mode="todo" type="button">未打卡</button>
+      <div class="toolbar-row">
+        <div class="status-tabs" role="tablist">
+          <button class="tab-btn active" data-mode="all" type="button">全部 (82)</button>
+          <button class="tab-btn" data-mode="eaten" type="button">已吃过</button>
+          <button class="tab-btn" data-mode="want" type="button">想吃</button>
+          <button class="tab-btn" data-mode="todo" type="button">未打卡</button>
+        </div>
+
+        <div class="view-switch" role="group" aria-label="排列方式">
+          <button id="btn-view-province" class="switch-btn active" type="button">按省份排</button>
+          <button id="btn-view-id" class="switch-btn" type="button">按编号排</button>
+        </div>
       </div>
 
       <div id="category-chips" class="category-chips"></div>
     </section>
 
-    <!-- 82 项非遗美食卡片网格 -->
+    <!-- 非遗美食主列表容器（支持按省份分组或按编号平铺） -->
     <main>
       <div id="result-meta" class="result-meta">共展示 82 项非遗美食</div>
-      <div id="cards-grid" class="cards-grid"></div>
+      <div id="cards-container" class="cards-container"></div>
     </main>
 
     <footer class="page-footer">
       <p>数据依据 2026年12月1日联合国教科文组织列入人类非遗名录的「中餐」82 项国家级非遗代表性子项整理。</p>
-      <p>本地自动保存，零登录即开即用；核心数据与逻辑已解耦，支持通过备份码无缝迁移至小程序。</p>
+      <p>本地自动保存，零登录即开即用；核心数据与逻辑已解耦，支持通过备份码无缝迁移至微信小程序。</p>
     </footer>
   </div>
 
@@ -101,9 +116,9 @@
       </div>
       <div class="modal-actions">
         <button id="btn-download-poster" class="btn btn-primary" type="button">保存高清海报 PNG</button>
-        <button id="btn-copy-modal-text" class="btn btn-outline" type="button">复制朋友圈文案</button>
+        <button id="btn-copy-modal-text" class="btn btn-outline" type="button">复制文案</button>
       </div>
-      <p class="modal-tip">手机端也可以直接长按上方海报保存到相册，发朋友圈或小红书！</p>
+      <p id="poster-tip" class="modal-tip">手机端也可以直接长按上方海报保存到相册，发朋友圈或小红书！</p>
     </div>
   </div>
 
@@ -117,7 +132,7 @@
       <p class="modal-tip">复制下方备份码可随时在其他设备或后续微信小程序中恢复全部打卡进度：</p>
       <textarea id="backup-textarea" class="backup-textarea" rows="4" placeholder="粘贴 FY82-... 备份码点击导入"></textarea>
       <div class="modal-actions">
-        <button id="btn-copy-code" class="btn btn-outline" type="button">复制当前备份码</button>
+        <button id="btn-copy-code" class="btn btn-outline" type="button">复制备份码</button>
         <button id="btn-import-code" class="btn btn-primary" type="button">导入覆盖进度</button>
       </div>
     </div>
@@ -125,6 +140,6 @@
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-  <script type="module" src="./app.mjs"></script>
+  <script type="module" src="./app.js"></script>
 </body>
 </html>

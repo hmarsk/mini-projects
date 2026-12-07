@@ -1,5 +1,5 @@
 // 纯业务逻辑层（零 DOM / localStorage 依赖，可直接复用于微信小程序）
-import { HERITAGE_ITEMS } from "../data/heritage82.mjs";
+import { HERITAGE_ITEMS } from "../data/heritage82.js";
 
 export const RANKS = [
   { min: 0, title: "初入烟火", desc: "中华饮食博大精深，快点亮你的第一道非遗美味！" },
@@ -32,9 +32,6 @@ export function getRank(eatenCount) {
   return current;
 }
 
-/**
- * statusMap: { [id: number]: "eaten" | "want" }
- */
 export function toggleItemStatus(statusMap, id, targetStatus) {
   const next = { ...statusMap };
   if (next[id] === targetStatus) {
@@ -101,8 +98,31 @@ export function filterItems(items, statusMap, { category = "全部", province = 
 }
 
 /**
- * 将打卡进度编码为紧凑的跨端备份码（方便日后直接导入微信小程序）
+ * 按省份分组排列：默认保持地理/名录顺序，且合并同一省份的所有非遗美食，附带该省已吃进度
+ * @returns {Array<{ province: string, items: Array, eatenCount: number, totalCount: number }>}
  */
+export function groupByProvince(items, statusMap) {
+  const bucketMap = new Map();
+  for (const item of items) {
+    if (!bucketMap.has(item.province)) {
+      bucketMap.set(item.province, []);
+    }
+    bucketMap.get(item.province).push(item);
+  }
+
+  const groups = [];
+  for (const [province, list] of bucketMap.entries()) {
+    const eatenCount = list.filter((it) => statusMap[it.id] === "eaten").length;
+    groups.push({
+      province,
+      items: list,
+      eatenCount,
+      totalCount: list.length,
+    });
+  }
+  return groups;
+}
+
 export function encodeShareCode(statusMap, nickname = "") {
   const eatenIds = [];
   const wantIds = [];
