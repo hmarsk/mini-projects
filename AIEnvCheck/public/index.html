@@ -183,13 +183,16 @@
           pc.createDataChannel("probe");
           pc.onicecandidate = (e) => {
             if (!e.candidate?.candidate) return;
-            const c = e.candidate.candidate;
-            const m = c.match(/([0-9]{1,3}(\.[0-9]{1,3}){3}|[a-f0-9:]{6,})/i);
-            if (!m) return;
-            const ip = m[1];
-            if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|127\.|fe80:)/i.test(ip)) {
+            // RFC 5245 format: "candidate:<foundation> <component> <proto> <priority> <ip> <port> typ <type> ..."
+            const parts = e.candidate.candidate.trim().split(/\s+/);
+            const ip = parts[4] || "";
+            if (!ip || ip.endsWith(".local")) return;
+            const isIPv4 = /^(\d{1,3}\.){3}\d{1,3}$/.test(ip);
+            const isIPv6 = ip.includes(":") && (ip.match(/:/g) || []).length >= 2 && /^[0-9a-f:]+$/i.test(ip);
+            if (!isIPv4 && !isIPv6) return;
+            if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|127\.|169\.254\.|fe80:|fc|fd|::1$)/i.test(ip)) {
               localSet.add(ip);
-            } else if (!ip.endsWith(".local")) {
+            } else {
               publicSet.add(ip);
             }
           };
