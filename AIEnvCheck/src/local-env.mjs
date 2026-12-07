@@ -85,6 +85,7 @@ export function inspectEnvKeys(env = process.env) {
 function checkAuthDirs() {
   const home = os.homedir();
   const dirs = [
+    { platform: "Antigravity (反重力)", label: "~/.gemini/antigravity", fullPath: path.join(home, ".gemini", "antigravity") },
     { platform: "Google AI / Gemini", label: "~/.gemini", fullPath: path.join(home, ".gemini") },
     { platform: "OpenAI / Codex", label: "~/.codex", fullPath: path.join(home, ".codex") },
     { platform: "Anthropic Claude", label: "~/.claude", fullPath: path.join(home, ".claude") },
@@ -97,8 +98,9 @@ function checkAuthDirs() {
 }
 
 export async function checkLocalEnvironment(env = process.env) {
-  const [sysProxy, claudeCli, codexCli, geminiCli] = await Promise.all([
+  const [sysProxy, agyCli, claudeCli, codexCli, geminiCli] = await Promise.all([
     detectSystemProxy(),
+    checkCLI("Antigravity CLI", "agy"),
     checkCLI("Claude Code", "claude"),
     checkCLI("OpenAI Codex CLI", "codex"),
     checkCLI("Gemini CLI", "gemini"),
@@ -112,6 +114,8 @@ export async function checkLocalEnvironment(env = process.env) {
   };
 
   const hasTerminalProxy = Boolean(envProxy.httpProxy || envProxy.httpsProxy || envProxy.allProxy);
+  const noProxyLower = envProxy.noProxy.toLowerCase();
+  const noProxyHasLocal = noProxyLower.includes("localhost") && noProxyLower.includes("127.0.0.1");
 
   return {
     os: `${process.platform} (${os.arch()})`,
@@ -121,8 +125,9 @@ export async function checkLocalEnvironment(env = process.env) {
       env: envProxy,
       hasTerminalProxy,
       mismatchWarning: sysProxy.enabled && !hasTerminalProxy,
+      noProxyLocalWarning: hasTerminalProxy && !noProxyHasLocal,
     },
-    clis: [geminiCli, codexCli, claudeCli],
+    clis: [agyCli, geminiCli, codexCli, claudeCli],
     keys: inspectEnvKeys(env),
     authDirs: checkAuthDirs(),
   };

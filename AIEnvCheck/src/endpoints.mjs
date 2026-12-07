@@ -17,6 +17,20 @@ export const PLATFORM_PROBES = [
     method: "GET",
   },
   {
+    id: "antigravity-web",
+    platform: "Antigravity (反重力)",
+    kind: "官方服务入口",
+    url: "https://antigravity.google/",
+    method: "GET",
+  },
+  {
+    id: "antigravity-api",
+    platform: "Antigravity (反重力)",
+    kind: "Google OAuth 授权链路",
+    url: "https://oauth2.googleapis.com/tokeninfo",
+    method: "GET",
+  },
+  {
     id: "codex-web",
     platform: "OpenAI / Codex",
     kind: "ChatGPT / Codex 登录",

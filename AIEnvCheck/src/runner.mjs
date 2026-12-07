@@ -57,6 +57,12 @@ export function computeSummary(report) {
     );
   }
 
+  if (report.local?.proxy?.noProxyLocalWarning) {
+    advice.push(
+      "终端代理已设置，但 NO_PROXY 未放行 localhost,127.0.0.1，可能导致 Antigravity 插件 OAuth 本地回调超时，建议设置 NO_PROXY=localhost,127.0.0.1。"
+    );
+  }
+
   score = Math.max(0, Math.min(100, score));
   const grade =
     score >= 85 ? "优秀（适合三大 AI 日常与账号使用）"
