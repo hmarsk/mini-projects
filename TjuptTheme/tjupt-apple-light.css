@@ -1,0 +1,320 @@
+/* =========================================================
+   TJUPT (北洋园 PT) · Apple / Notion 清爽现代浅色宽屏主题
+   适配：宽屏显示 + 卡片阴影 + 醒目优惠标签 + 精致按钮与表单
+   ========================================================= */
+
+:root {
+  --bg-page: #f4f5f7;
+  --bg-card: #ffffff;
+  --bg-subtle: #f8fafc;
+  --bg-hover: #f1f5f9;
+  --ink-main: #1d1d1f;
+  --ink-soft: #64748b;
+  --border-light: #e5e7eb;
+  --accent: #0071e3;
+  --accent-hover: #005bb5;
+  --accent-soft: rgba(0, 113, 227, 0.08);
+  --shadow-card: 0 4px 20px rgba(15, 23, 42, 0.05);
+  --radius-lg: 14px;
+  --radius-md: 10px;
+  --radius-sm: 7px;
+}
+
+html, body {
+  background: var(--bg-page) !important;
+  color: var(--ink-main) !important;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif !important;
+  font-size: 13.5px !important;
+  line-height: 1.55 !important;
+  -webkit-font-smoothing: antialiased;
+  margin: 0 !important;
+  padding: 0 0 36px 0 !important;
+}
+
+a:link, a:visited {
+  color: #1e293b !important;
+  text-decoration: none !important;
+  transition: color 0.15s ease;
+}
+
+a:hover {
+  color: var(--accent) !important;
+}
+
+table.head,
+table.mainouter,
+#outer,
+.mainouter {
+  width: min(95vw, 1380px) !important;
+  max-width: 1380px !important;
+  margin-left: auto !important;
+  margin-right: auto !important;
+  border: none !important;
+  background: transparent !important;
+}
+
+table.main,
+td.outer {
+  width: 100% !important;
+  background: transparent !important;
+  border: none !important;
+  padding: 0 !important;
+}
+
+#nav,
+ul#mainmenu,
+table.menu,
+td.navigation {
+  background: var(--bg-card) !important;
+  border: 1px solid var(--border-light) !important;
+  border-radius: var(--radius-lg) !important;
+  box-shadow: var(--shadow-card) !important;
+  padding: 6px 10px !important;
+  margin: 10px auto !important;
+}
+
+ul#mainmenu {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  justify-content: center !important;
+  gap: 4px !important;
+  list-style: none !important;
+}
+
+ul#mainmenu li,
+ul#mainmenu li a {
+  background: transparent !important;
+  border: none !important;
+  border-radius: 8px !important;
+  color: #334155 !important;
+  font-weight: 600 !important;
+  font-size: 13.5px !important;
+  padding: 6px 12px !important;
+  transition: background 0.15s ease, color 0.15s ease !important;
+}
+
+ul#mainmenu li.selected a,
+ul#mainmenu li a:hover {
+  background: var(--accent-soft) !important;
+  color: var(--accent) !important;
+}
+
+table#info_block,
+#info_block {
+  width: 100% !important;
+  background: var(--bg-card) !important;
+  border: 1px solid var(--border-light) !important;
+  border-radius: var(--radius-lg) !important;
+  box-shadow: var(--shadow-card) !important;
+  margin: 10px 0 14px !important;
+  padding: 8px 14px !important;
+  border-collapse: separate !important;
+}
+
+table#info_block td {
+  background: transparent !important;
+  border: none !important;
+  color: var(--ink-soft) !important;
+  font-size: 12.5px !important;
+  padding: 4px 6px !important;
+}
+
+table.torrents,
+table.searchbox,
+table.forum,
+table.detail,
+table.main > tbody > tr > td > table:not(.embedded):not(#info_block):not(.head) {
+  width: 100% !important;
+  background: var(--bg-card) !important;
+  border: 1px solid var(--border-light) !important;
+  border-radius: var(--radius-lg) !important;
+  box-shadow: var(--shadow-card) !important;
+  border-collapse: separate !important;
+  border-spacing: 0 !important;
+  overflow: hidden !important;
+  margin-bottom: 14px !important;
+}
+
+table.embedded,
+table.embedded td {
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+}
+
+td.colhead,
+th.colhead,
+tr.colhead td {
+  background: #f8fafc !important;
+  color: #475569 !important;
+  font-weight: 700 !important;
+  font-size: 12.5px !important;
+  border: none !important;
+  border-bottom: 1px solid var(--border-light) !important;
+  padding: 10px 10px !important;
+  background-image: none !important;
+}
+
+td.rowhead {
+  background: #f8fafc !important;
+  color: #334155 !important;
+  font-weight: 600 !important;
+  border: none !important;
+  border-bottom: 1px solid #f1f5f9 !important;
+  padding: 9px 12px !important;
+}
+
+td.rowfollow,
+table.torrents > tbody > tr > td {
+  background: transparent !important;
+  border: none !important;
+  border-bottom: 1px solid #f1f5f9 !important;
+  padding: 9px 8px !important;
+  vertical-align: middle !important;
+}
+
+table.torrents > tbody > tr:not(:first-child) {
+  background: var(--bg-card) !important;
+  transition: background 0.14s ease !important;
+}
+
+table.torrents > tbody > tr:not(:first-child):hover {
+  background: #f0f7ff !important;
+}
+
+table.torrents tr.sticky_top,
+table.torrents tr.sticky_normal,
+table.torrents tr[class*="sticky"] {
+  background: #fffbeb !important;
+}
+
+table.torrents tr[class*="sticky"]:hover {
+  background: #fef3c7 !important;
+}
+
+table.torrents tr.free_bg,
+table.torrents tr.twoupfree_bg {
+  background: #f0fdf4 !important;
+}
+
+table.torrents tr.halfdown_bg,
+table.torrents tr.twouphalfdown_bg {
+  background: #f0f9ff !important;
+}
+
+img.pro_free,
+img.pro_free2up,
+img.pro_50pctdown,
+img.pro_2up,
+img.pro_30pctdown,
+font.free,
+font.twoupfree,
+font.halfdown,
+font.twoup,
+span.tag,
+.torrent-tag {
+  border-radius: 5px !important;
+  padding: 1px 6px !important;
+  font-weight: 700 !important;
+  font-size: 11.5px !important;
+}
+
+font.free, font.twoupfree {
+  background: #dcfce7 !important;
+  color: #15803d !important;
+}
+
+font.halfdown, font.twouphalfdown {
+  background: #e0f2fe !important;
+  color: #0369a1 !important;
+}
+
+font.twoup {
+  background: #fef3c7 !important;
+  color: #b45309 !important;
+}
+
+table.torrentname a b,
+table.torrentname a strong {
+  font-size: 14px !important;
+  font-weight: 650 !important;
+  color: #0f172a !important;
+}
+
+table.torrentname a:hover b {
+  color: var(--accent) !important;
+}
+
+input[type="text"],
+input[type="password"],
+input[type="search"],
+select,
+textarea {
+  background: #ffffff !important;
+  color: var(--ink-main) !important;
+  border: 1px solid #cbd5e1 !important;
+  border-radius: var(--radius-sm) !important;
+  padding: 6px 10px !important;
+  font-family: inherit !important;
+  font-size: 13px !important;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease !important;
+}
+
+input[type="text"]:focus,
+input[type="password"]:focus,
+select:focus,
+textarea:focus {
+  outline: none !important;
+  border-color: var(--accent) !important;
+  box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.14) !important;
+}
+
+input[type="submit"],
+input[type="button"],
+button,
+.btn {
+  background: var(--accent) !important;
+  color: #ffffff !important;
+  border: none !important;
+  border-radius: var(--radius-sm) !important;
+  padding: 6px 14px !important;
+  font-weight: 600 !important;
+  font-size: 13px !important;
+  cursor: pointer !important;
+  transition: background 0.15s ease, transform 0.08s ease !important;
+}
+
+input[type="submit"]:hover,
+input[type="button"]:hover,
+button:hover,
+.btn:hover {
+  background: var(--accent-hover) !important;
+}
+
+input[type="submit"]:active,
+button:active {
+  transform: scale(0.98);
+}
+
+h1, h2 {
+  color: var(--ink-main) !important;
+  font-weight: 700 !important;
+  margin: 12px 0 8px !important;
+}
+
+p.paginations,
+.pager {
+  margin: 14px 0 !important;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
