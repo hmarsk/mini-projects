@@ -10,7 +10,7 @@ on:
 
 jobs:
   test-and-package:
-    runs-on: ubuntu-latest
+    runs-on: macos-latest
     defaults:
       run:
         working-directory: AIEnvCheck

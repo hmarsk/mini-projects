@@ -33,38 +33,14 @@ mv "$WORK_DIR/node-${NODE_VERSION}-darwin-${ARCH}/bin/node" "$RES_DIR/runtime/no
 chmod +x "$RES_DIR/runtime/node"
 rm -rf "$WORK_DIR/node-${NODE_VERSION}-darwin-${ARCH}"
 
-# 3. Write standalone launcher executable (reuses existing instance if port 8790 is active)
-cat << 'EOF' > "$APP_DIR/Contents/MacOS/AIEnvCheck"
-#!/usr/bin/env bash
-set -euo pipefail
-
-PORT="${PORT:-8790}"
-URL="http://127.0.0.1:${PORT}"
-APP_CONTENTS="$(cd "$(dirname "$0")/.." && pwd)"
-NODE_BIN="${APP_CONTENTS}/Resources/runtime/node"
-SERVER_JS="${APP_CONTENTS}/Resources/app/src/server.mjs"
-
-# If already running, just open browser tab
-if curl -fsS --max-time 1 "${URL}/" >/dev/null 2>&1; then
-  open "${URL}"
-  exit 0
+# 3. Compile native Mach-O launcher binary (avoids Rosetta 2 prompt on Apple Silicon)
+CLANG_ARCH="arm64"
+if [ "$ARCH" = "x64" ]; then
+  CLANG_ARCH="x86_64"
 fi
-
-# Start bundled Node dashboard in background and wait until ready
-LOG_FILE="/tmp/aienvcheck.log"
-nohup "${NODE_BIN}" "${SERVER_JS}" >"${LOG_FILE}" 2>&1 </dev/null &
-
-for _ in $(seq 1 25); do
-  if curl -fsS --max-time 1 "${URL}/" >/dev/null 2>&1; then
-    break
-  fi
-  sleep 0.2
-done
-
-open "${URL}"
-EOF
-
+clang -O2 -arch "$CLANG_ARCH" launcher/main.c -o "$APP_DIR/Contents/MacOS/AIEnvCheck"
 chmod +x "$APP_DIR/Contents/MacOS/AIEnvCheck"
+file "$APP_DIR/Contents/MacOS/AIEnvCheck"
 
 # 4. Sign on macOS (if available) & archive preserving executable permissions
 ZIP_OUT="build/AIEnvCheck-macOS-${ARCH}.app.zip"
