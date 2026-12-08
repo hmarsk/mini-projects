@@ -84,6 +84,23 @@
     table { width: 100%; border-collapse: collapse; font-size: 12.5px; margin-top: 10px; }
     th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid rgba(148, 163, 184, 0.1); }
     th { color: var(--muted); font-weight: 600; }
+    .guide-list { display: flex; flex-direction: column; gap: 8px; }
+    details.guide-item {
+      background: #0d1526; border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px;
+    }
+    details.guide-item.hit { border-color: rgba(245, 158, 11, 0.55); background: rgba(245, 158, 11, 0.06); }
+    details.guide-item.hit-fail { border-color: rgba(239, 68, 68, 0.55); background: rgba(239, 68, 68, 0.06); }
+    details.guide-item summary {
+      cursor: pointer; font-weight: 700; font-size: 13.5px; display: flex; justify-content: space-between; align-items: center; gap: 8px; list-style: none;
+    }
+    details.guide-item summary::-webkit-details-marker { display: none; }
+    .guide-body { margin-top: 10px; font-size: 12.5px; color: #cbd5e1; line-height: 1.7; }
+    .guide-body ul { margin: 4px 0 0; padding-left: 18px; }
+    .cmd-box {
+      margin-top: 8px; padding: 8px 10px; border-radius: 8px; background: #070c17;
+      border: 1px solid rgba(56, 189, 248, 0.25); font-family: ui-monospace, Consolas, monospace;
+      font-size: 12px; color: #7dd3fc; display: flex; justify-content: space-between; align-items: center; gap: 8px; overflow-x: auto;
+    }
   </style>
 </head>
 <body>
@@ -171,6 +188,14 @@
         <div id="key-result" style="margin-top:10px;"></div>
       </section>
     </div>
+
+    <!-- 智能联动优化指南 -->
+    <section class="card">
+      <h2><span>7. 账号环境与防风控优化指南</span><span id="guide-meta" class="muted">体检后自动高亮命中项</span></h2>
+      <div id="guide-list" class="guide-list">
+        <div class="muted">等待体检结果生成针对性优化建议...</div>
+      </div>
+    </section>
   </div>
 
   <script>
@@ -372,7 +397,110 @@
         .join("");
 
       renderFingerprint(r);
+      renderGuide(r);
     }
+
+    function renderGuide(r) {
+      const isWin = String(r.local?.os || "").startsWith("win");
+      const proxyAddr = detectedSysProxy || r.usedProxy || "http://127.0.0.1:7890";
+      const ipTz = r.ip?.timezone || "America/Los_Angeles";
+      const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+      const tzMismatch = Boolean(ipTz && browserTz && ipTz !== browserTz);
+      const claudeShield = (r.probes || []).some((p) => p.id.startsWith("claude") && p.level !== "pass");
+
+      const items = [
+        {
+          id: "region",
+          hit: r.ip?.region?.level === "fail" ? "fail" : r.ip?.region?.level === "warn" ? "warn" : "",
+          title: "1. 出口地区与节点选择（避免地区 403 / 封号）",
+          body: `<ul>
+            <li><strong>首选地区</strong>：美国 (US)、日本 (JP)、新加坡 (SG)——Google AI、Antigravity、OpenAI Codex、Claude 四大平台全线官方支持。</li>
+            <li><strong>严格避开</strong>：中国大陆 (CN)、香港 (HK)、澳门 (MO)、俄罗斯 (RU) 等受限区，切勿用香港节点登录 Claude 或 Codex。</li>
+            <li><strong>固定节点原则</strong>：注册及登录重要账号期间保持同一地区/同一 IP，避免 10 分钟内跨国乱跳触发风控。</li>
+          </ul>`,
+        },
+        {
+          id: "purity",
+          hit: r.ip?.ipType?.level === "fail" ? "fail" : (r.ip?.ipType?.kind === "datacenter" || claudeShield) ? "warn" : "",
+          title: "2. 机房 IP 与 Claude Cloudflare 盾优化",
+          body: `<ul>
+            <li><strong>API 调用</strong>：机房/VPS IP 通常可以稳定调用 Gemini / OpenAI / Anthropic API，无需过度担心。</li>
+            <li><strong>网页注册与重度养号</strong>：Claude 对机房 IP 与低权重节点极其敏感（易出 403 盾或封号），建议准备一条<strong>静态住宅 ISP / 原生家宽节点</strong>专门给 Claude & Codex 网页端使用。</li>
+            <li>可在上方「5. 多节点代理横评」中同时填多个备选代理端口，挑纯净度高且四平台全绿的节点。</li>
+          </ul>`,
+        },
+        {
+          id: "dualstack",
+          hit: r.ip?.dualStack?.assessment?.leaked ? (r.ip.dualStack.assessment.level === "fail" ? "fail" : "warn") : "",
+          title: "3. IPv4 / IPv6 双栈分流防泄露",
+          body: `<ul>
+            <li>很多代理只转发 IPv4，导致 IPv6 流量直接从国内运营商宽带偷跑出去，触发账号异地异常。</li>
+            <li><strong>解决方法</strong>：在代理客户端（v2rayN / Clash Verge / Mihomo）中开启 <code>IPv6 代理接管</code>，或在系统网络适配器里直接取消勾选 <strong>Internet 协议版本 6 (TCP/IPv6)</strong>。</li>
+          </ul>`,
+        },
+        {
+          id: "webrtc",
+          hit: "",
+          title: "4. WebRTC 真实 IP 泄露防护",
+          body: `<ul>
+            <li><strong>Chrome / Edge（最推荐）</strong>：安装 Google 官方扩展 <strong>WebRTC Network Limiter</strong>，策略勾选 <code>Disable non-proxied UDP</code>。</li>
+            <li><strong>代理客户端</strong>：开启 <strong>TUN 模式（虚拟网卡）</strong> 并确保当前节点开启 <strong>UDP 转发</strong>。</li>
+            <li><strong>Firefox</strong>：地址栏输入 <code>about:config</code> 将 <code>media.peerconnection.enabled</code> 设为 <code>false</code>。</li>
+          </ul>`,
+        },
+        {
+          id: "fingerprint",
+          hit: tzMismatch ? "warn" : "",
+          title: "5. 浏览器时区与语言指纹对齐（养号/注册建议）",
+          body: `<ul>
+            <li>当前浏览器时区 <code>${browserTz}</code>，出口 IP 时区 <code>${ipTz}</code>。</li>
+            <li>日常老号或纯调 API 可忽略；若<strong>新注册 Claude / OpenAI / Google 账号</strong>，建议新建独立 Chrome 配置文件（Profile），将首选语言调为 <code>English (US)</code>，并通过扩展或系统时区对齐至 <code>${ipTz}</code>。</li>
+          </ul>`,
+        },
+        {
+          id: "cli-proxy",
+          hit: (r.local?.proxy?.mismatchWarning || r.local?.proxy?.noProxyLocalWarning) ? "warn" : "",
+          title: "6. 终端 CLI（Claude Code / Codex / Gemini）与 Antigravity 插件授权修复",
+          body: `<ul>
+            <li>系统代理不会自动生效于终端 CLI；同时代理必须通过 <code>NO_PROXY</code> 放行 <code>localhost,127.0.0.1</code>，否则 Antigravity 插件卡片或 CLI 的 OAuth 本地回调容易超时失败。</li>
+          </ul>
+          <div class="cmd-box">
+            <span id="proxy-fix-cmd">${
+              isWin
+                ? `$env:HTTPS_PROXY="${proxyAddr}"; $env:HTTP_PROXY="${proxyAddr}"; $env:NO_PROXY="localhost,127.0.0.1"; $env:NODE_USE_ENV_PROXY="1"`
+                : `export HTTPS_PROXY="${proxyAddr}" HTTP_PROXY="${proxyAddr}" NO_PROXY="localhost,127.0.0.1" NODE_USE_ENV_PROXY=1`
+            }</span>
+            <button type="button" onclick="copyFixCmd(this)" style="flex-shrink:0;padding:4px 10px;font-size:11px;">复制命令</button>
+          </div>`,
+        },
+      ];
+
+      // 命中的问题项排在前面并自动展开
+      const weight = (h) => (h === "fail" ? 2 : h === "warn" ? 1 : 0);
+      items.sort((a, b) => weight(b.hit) - weight(a.hit));
+      const hitCount = items.filter((i) => i.hit).length;
+      document.getElementById("guide-meta").textContent = hitCount > 0 ? `已为你高亮展开 ${hitCount} 条当前可优化项` : "当前环境极佳 · 点击可随时查阅全套指南";
+
+      document.getElementById("guide-list").innerHTML = items
+        .map((it) => {
+          const cls = it.hit === "fail" ? "hit-fail" : it.hit === "warn" ? "hit" : "";
+          const badge = it.hit === "fail" ? pill("fail", "建议立即处理") : it.hit === "warn" ? pill("warn", "建议优化") : pill("pass", "状态良好");
+          return `
+            <details class="guide-item ${cls}" ${it.hit ? "open" : ""}>
+              <summary><span>${it.title}</span>${badge}</summary>
+              <div class="guide-body">${it.body}</div>
+            </details>`;
+        })
+        .join("");
+    }
+
+    window.copyFixCmd = async function (btn) {
+      const cmd = document.getElementById("proxy-fix-cmd")?.textContent || "";
+      if (!cmd) return;
+      await navigator.clipboard.writeText(cmd);
+      btn.textContent = "已复制";
+      setTimeout(() => (btn.textContent = "复制命令"), 1500);
+    };
 
     async function runCheck() {
       btnRun.disabled = true;
