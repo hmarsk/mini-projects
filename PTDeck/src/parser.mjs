@@ -269,8 +269,8 @@ export function parseNexusPhpHtml(html, siteUrl = 'https://tjupt.org', siteName 
   const tblIdx = s.search(/<table[^>]*class=["'][^"']*\btorrents\b/i);
   const scope = tblIdx >= 0 ? s.slice(tblIdx) : s;
 
-  // 每个种子行都以「分类单元格（含 ?cat=）」开头；种子名在嵌套的 torrentname 表格里
-  const chunks = scope.split(/(?=<tr\b[^>]*>\s*<td\b[^>]*>\s*<a\s+href=["'][^"']*\?cat=\d+)/i).slice(1);
+  // 每个种子行都以「分类单元格（含 cat=）」开头；种子名在嵌套的 torrentname 表格里
+  const chunks = scope.split(/(?=<tr\b[^>]*>\s*<td\b[^>]*>\s*<a\s+href=["'][^"']*(?:\?|&)cat=\d+)/i).slice(1);
 
   for (const chunk of chunks) {
     const linkM = chunk.match(/<a\b[^>]*\btitle=["']([^"']+)["'][^>]*href=["']([^"']*details\.php\?id=(\d+)[^"']*)["']/i)

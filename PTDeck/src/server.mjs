@@ -162,18 +162,13 @@ export function createPTDeckServer() {
     return [...ids];
   }
 
-  async function fetchSiteHtml(cfg, { search = '', page = 0, promoOnly = false } = {}) {
+  async function fetchSingleSitePage(cfg, { search = '', page = 0, promoOnly = false, catId = '' } = {}) {
     const base = cfg.siteUrl.replace(/\/+$/, '');
     const params = new URLSearchParams();
     if (search) params.set('search', search);
+    if (catId) params.set('cat', String(catId));
     if (page > 0) params.set('page', String(page));
     if (promoOnly) params.set('spstate', '2'); // NexusPHP 标准: 2=Free
-    // 兼容 TJUPT 网页版分类筛选参数：cat[]=401&cat[]=402
-    if (!search) {
-      for (const catId of extractCatIds(cfg)) {
-        params.append('cat[]', catId);
-      }
-    }
     const url = `${base}/torrents.php${params.toString() ? `?${params.toString()}` : ''}`;
 
     const res = await fetch(url, {
@@ -191,6 +186,17 @@ export function createPTDeckServer() {
       throw new Error('站点 Cookie 已失效或未登录，请重新复制 Cookie');
     }
     return parseNexusPhpHtml(html, base, cfg.siteName);
+  }
+
+  async function fetchSiteHtml(cfg, { search = '', page = 0, promoOnly = false } = {}) {
+    const catIds = !search ? extractCatIds(cfg) : [];
+    if (catIds.length === 0) {
+      return fetchSingleSitePage(cfg, { search, page, promoOnly });
+    }
+    const lists = await Promise.all(
+      catIds.map((catId) => fetchSingleSitePage(cfg, { page, promoOnly, catId })),
+    );
+    return mergeTorrents(lists);
   }
 
   async function refreshAll(force = false) {
