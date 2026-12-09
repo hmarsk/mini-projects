@@ -4,7 +4,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, saveConfig, sanitizeConfigForClient, DATA_DIR } from './config.mjs';
-import { parseRssXml, parseNexusPhpHtml, mergeTorrents, getDemoTorrents, parseDetailHtml, splitBracketTitle } from './parser.mjs';
+import { parseRssXml, parseNexusPhpHtml, mergeTorrents, getDemoTorrents, parseDetailHtml, splitBracketTitle, extractEpisodeLabel } from './parser.mjs';
 import { QBClient } from './qb.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -54,6 +54,7 @@ export function createPTDeckServer() {
       displayTitle: split?.cnTitle || meta?.cnTitle || '',
       region: split?.region || '',
       rawTitle: split?.rawTitle || item.title,
+      episode: extractEpisodeLabel(item.title, item.subtitle, item.category),
       poster: item.poster || meta?.poster || '',
       intro: meta?.intro || '',
       rating: item.rating || meta?.rating || '',

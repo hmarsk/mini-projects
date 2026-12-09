@@ -8,7 +8,7 @@ import path from 'node:path';
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ptdeck-test-'));
 process.env.PTDECK_DATA_DIR = tmpDir;
 
-const { parseRssXml, parseNexusPhpHtml, extractMediaTags, mergeTorrents, parseDetailHtml, splitBracketTitle } = await import('../src/parser.mjs');
+const { parseRssXml, parseNexusPhpHtml, extractMediaTags, mergeTorrents, parseDetailHtml, splitBracketTitle, extractEpisodeLabel } = await import('../src/parser.mjs');
 const { saveConfig, loadConfig, sanitizeConfigForClient } = await import('../src/config.mjs');
 const { createPTDeckServer } = await import('../src/server.mjs');
 
@@ -102,6 +102,10 @@ test('详情页海报/简介/做种数提取 & TJUPT 标题拆分', () => {
   const sp = splitBracketTitle('[大陆][宝珠][Taming.the.Husband.S01.2026.2160p.WEB-DL]');
   assert.deepEqual(sp, { region: '大陆', cnTitle: '宝珠', rawTitle: 'Taming.the.Husband.S01.2026.2160p.WEB-DL' });
   assert.equal(splitBracketTitle('[TV][mawen1250][青空][AIR][1080p]').cnTitle, '青空');
+  assert.equal(extractEpisodeLabel('[大陆][此刻的生活][Live.S01E01-E15.1080p]', '第01-15集', '剧集'), '第01-15集');
+  assert.equal(extractEpisodeLabel('[大陆][宝珠][Taming.S01.2160p]', '全26集', '剧集'), '全26集');
+  assert.equal(extractEpisodeLabel('[美剧][小学风云][Abbott.S06E01.1080p]', '第六季第一集', '剧集'), 'S06 第01集');
+  assert.equal(extractEpisodeLabel('[美国][回到未来3][Back.to.the.Future.III]', '回到未来第三集', '电影'), '');
 });
 
 test('配置持久化与脱敏：支持 __KEEP__ 保留密码和已有 RSS', () => {

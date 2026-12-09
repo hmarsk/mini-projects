@@ -64,6 +64,46 @@ export function formatBytes(bytes = 0) {
   return `${val >= 100 ? val.toFixed(0) : val >= 10 ? val.toFixed(1) : val.toFixed(2)} ${units[i]}`;
 }
 
+export function extractEpisodeLabel(title = '', subtitle = '', category = '') {
+  if (category === '电影' || category === '游戏' || category === '资料') return '';
+  const combined = `${subtitle} ${title}`;
+
+  // 1. 明确的中文「全XX集」
+  const fullCn = combined.match(/全\s*(\d{1,4})\s*集/);
+  if (fullCn) return `全${fullCn[1]}集`;
+
+  // 2. 英文标准季+集范围，如 S01E01-E15 / S02E01-12 / S06E01
+  const seRange = title.match(/\bS(\d{1,2})\s*E(\d{1,3})\s*[-~]\s*E?(\d{1,3})\b/i);
+  if (seRange) {
+    const s = parseInt(seRange[1], 10);
+    return s > 1 ? `S${seRange[1]} 第${seRange[2]}-${seRange[3]}集` : `第${seRange[2]}-${seRange[3]}集`;
+  }
+  const seSingle = title.match(/\bS(\d{1,2})\s*E(\d{1,3})\b/i);
+  if (seSingle) {
+    const s = parseInt(seSingle[1], 10);
+    return s > 1 ? `S${seSingle[1]} 第${seSingle[2]}集` : `第${seSingle[2]}集`;
+  }
+
+  // 3. 明确的中文阿拉伯数字集数范围/单集，如 第01-15集 / 第12集 / 更新至第8集
+  const cnRange = combined.match(/第\s*(\d{1,4}\s*[-~]\s*\d{1,4})\s*集/);
+  if (cnRange) return `第${cnRange[1].replace(/\s+/g, '')}集`;
+  const cnSingle = combined.match(/第\s*(\d{1,4})\s*集/);
+  if (cnSingle) return `第${cnSingle[1]}集`;
+
+  // 4. 动漫常见 [01-12+SP] / [01-24 Fin] / EP01-12
+  const animeRange = title.match(/[\[\s](?:EP?|TV\s*)?(\d{2,3}\s*-\s*\d{2,3}(?:\s*\+\s*(?:SP|OVA))?)/i);
+  if (animeRange) return `第${animeRange[1].replace(/\s+/g, '')}集`;
+
+  // 5. 仅含季标如 S01 + Complete / Fin / 全季
+  const seasonOnly = title.match(/\bS(\d{1,2})\b/i);
+  if (seasonOnly && /complete|fin|全季|全集|合集/i.test(combined)) {
+    return `第${parseInt(seasonOnly[1], 10)}季全集`;
+  }
+  if (seasonOnly) return `第${parseInt(seasonOnly[1], 10)}季`;
+
+  return '';
+}
+
 export function extractMediaTags(title = '', subtitle = '') {
   const combined = `${title} ${subtitle}`;
   const tags = [];

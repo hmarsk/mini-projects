@@ -9,6 +9,7 @@ const appState = {
   qbStatus: null,
   filters: {
     q: '',
+    hideMobile: localStorage.getItem('ptdeck_hide_mobile') !== '0',
     onlyFree: false,
     category: '全部',
     res: '',
@@ -166,8 +167,11 @@ function renderBanner(data) {
 
 function renderCategories() {
   const counts = new Map();
+  let totalVisible = 0;
   for (const item of appState.items) {
     const c = item.category || '综合';
+    if (appState.filters.hideMobile && c === '移动视频') continue;
+    totalVisible++;
     counts.set(c, (counts.get(c) || 0) + 1);
   }
   const cats = ['全部', ...[...counts.entries()].sort((a, b) => b[1] - a[1]).map(([k]) => k)];
@@ -175,7 +179,7 @@ function renderCategories() {
 
   $('catTabs').innerHTML = cats
     .map((c) => {
-      const cnt = c === '全部' ? appState.items.length : counts.get(c);
+      const cnt = c === '全部' ? totalVisible : counts.get(c);
       const active = appState.filters.category === c ? 'active' : '';
       return `<button class="cat-chip ${active}" data-cat="${escapeHtml(c)}" type="button">${escapeHtml(c)} (${cnt})</button>`;
     })
@@ -191,10 +195,11 @@ function renderCategories() {
 }
 
 function getFilteredItems() {
-  const { q, onlyFree, category, res, sort } = appState.filters;
+  const { q, hideMobile, onlyFree, category, res, sort } = appState.filters;
   const kw = q.trim().toLowerCase();
 
   let list = appState.items.filter((item) => {
+    if (hideMobile && item.category === '移动视频') return false;
     if (onlyFree && !/free/i.test(item.promo || '')) return false;
     if (category !== '全部' && item.category !== category) return false;
     if (res) {
@@ -281,14 +286,14 @@ function renderList() {
               <div class="right">${item.rating ? `<span class="rating-badge">★ ${escapeHtml(item.rating)}</span>` : ''}</div>
             </div>
             <div class="poster-bottom">
-              <span>${escapeHtml(item.sizeText || '')}</span>
-              <span>${hasPeers ? `↑${item.seeders} ↓${item.leechers ?? 0}` : ''}</span>
+              ${item.episode ? `<span class="ep-badge">${escapeHtml(item.episode)}</span>` : `<span>${escapeHtml(item.sizeText || '')}</span>`}
+              <span>${escapeHtml(formatRelativeTime(item.publishedAt))}</span>
             </div>
           </a>
 
           <div class="card-body">
-            <a class="card-title-main" href="${escapeHtml(item.detailUrl || '#')}" target="_blank" rel="noopener" title="${escapeHtml(item.title)}">${escapeHtml(mainTitle)}</a>
-            <div class="card-title-raw" title="${escapeHtml(subTitle)}">${escapeHtml(metaLine)}</div>
+            <a class="card-title-main" href="${escapeHtml(item.detailUrl || '#')}" target="_blank" rel="noopener" title="${escapeHtml(item.title)}">${escapeHtml(mainTitle)}${item.episode ? `<span class="ep-inline">${escapeHtml(item.episode)}</span>` : ''}</a>
+            ${item.subtitle ? `<div class="card-subtitle" title="${escapeHtml(item.subtitle)}">${escapeHtml(item.subtitle)}</div>` : `<div class="card-title-raw" title="${escapeHtml(subTitle)}">${escapeHtml(metaLine)}</div>`}
             <div class="peer-bar">
               ${peerHtml}
               <span class="peer-size">${escapeHtml(item.sizeText || '')}</span>
@@ -484,6 +489,15 @@ function bindEvents() {
     $('searchInput').value = '';
     appState.filters.q = '';
     loadTorrents({ force: false });
+  };
+
+  $('hideMobileToggle').classList.toggle('active', appState.filters.hideMobile);
+  $('hideMobileToggle').onclick = () => {
+    appState.filters.hideMobile = !appState.filters.hideMobile;
+    localStorage.setItem('ptdeck_hide_mobile', appState.filters.hideMobile ? '1' : '0');
+    $('hideMobileToggle').classList.toggle('active', appState.filters.hideMobile);
+    renderCategories();
+    renderList();
   };
 
   $('freeToggle').onclick = () => {
