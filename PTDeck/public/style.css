@@ -316,17 +316,18 @@ html, body {
 }
 .card.is-free .poster { outline: 2px solid #34d399; outline-offset: 2px; }
 .poster img {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
   object-fit: cover;
   display: block;
-  opacity: 0;
-  transition: opacity 0.35s ease;
+  z-index: 1;
 }
-.poster img.loaded { opacity: 1; }
 .poster-fallback {
   position: absolute;
   inset: 0;
+  z-index: 0;
   display: flex;
   flex-direction: column;
   justify-content: center;
@@ -362,7 +363,7 @@ html, body {
   justify-content: space-between;
   align-items: flex-start;
   gap: 6px;
-  z-index: 2;
+  z-index: 4;
 }
 .poster-top .left, .poster-top .right { display: flex; gap: 5px; flex-wrap: wrap; }
 .promo-badge {
@@ -405,7 +406,7 @@ html, body {
   font-weight: 600;
   color: #fff;
   background: linear-gradient(to top, rgba(0, 0, 0, 0.78), transparent);
-  z-index: 2;
+  z-index: 4;
 }
 .poster-intro {
   position: absolute;
@@ -418,7 +419,7 @@ html, body {
   opacity: 0;
   transition: opacity 0.2s ease;
   overflow: hidden;
-  z-index: 1;
+  z-index: 3;
 }
 .card:hover .poster-intro { opacity: 1; }
 

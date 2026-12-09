@@ -258,7 +258,7 @@ function renderList() {
       const seedText = item.seeders !== null && item.seeders !== undefined ? `⬆${item.seeders} ⬇${item.leechers ?? 0}` : '';
       const metaLine = [item.region, item.category, formatRelativeTime(item.publishedAt)].filter(Boolean).join(' · ');
       const imgHtml = item.poster
-        ? `<img src="/api/img?u=${encodeURIComponent(item.poster)}" alt="" loading="lazy" referrerpolicy="no-referrer" onload="this.classList.add('loaded')" onerror="this.remove()" />`
+        ? `<img src="/api/img?u=${encodeURIComponent(item.poster)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()" />`
         : '';
 
       return `
