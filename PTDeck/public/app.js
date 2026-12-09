@@ -296,9 +296,12 @@ function renderList() {
         : '';
 
       const cleanSub = item.subtitle && !/^https?:\/\/\S+$/i.test(item.subtitle.trim()) ? item.subtitle : '';
-      const subRowHtml = cleanSub
-        ? `<div class="card-subtitle" title="${escapeHtml(cleanSub)}">${escapeHtml(cleanSub)}</div>`
-        : `<div class="card-title-raw" title="${escapeHtml(subTitle)}">${escapeHtml(metaLine)}</div>`;
+      // 清洗副标题里与主片名重复的开头，让第二行更有含金量
+      let displaySub = cleanSub;
+      if (displaySub && mainTitle && displaySub.startsWith(mainTitle)) {
+        displaySub = displaySub.slice(mainTitle.length).replace(/^[\s/|·\-:：]+/, '').trim();
+      }
+      if (!displaySub) displaySub = metaLine;
 
       return `
         <article class="card ${isFree ? 'is-free' : ''}" data-id="${escapeHtml(item.id)}">
@@ -314,24 +317,27 @@ function renderList() {
               <div class="right">${item.rating ? `<span class="rating-badge">★ ${escapeHtml(item.rating)}</span>` : ''}</div>
             </div>
             <div class="poster-bottom">
-              ${item.episode ? `<span class="ep-badge">${escapeHtml(item.episode)}</span>` : `<span>${escapeHtml(item.sizeText || '')}</span>`}
+              ${item.episode ? `<span class="ep-badge">${escapeHtml(item.episode)}</span>` : `<span>${escapeHtml(item.region || item.category || '')}</span>`}
               <span>${escapeHtml(formatRelativeTime(item.publishedAt))}</span>
             </div>
           </a>
 
           <div class="card-body">
-            <a class="card-title-main" href="${escapeHtml(item.detailUrl || '#')}" target="_blank" rel="noopener" title="${escapeHtml(item.title)}">${escapeHtml(mainTitle)}${item.episode ? `<span class="ep-inline">${escapeHtml(item.episode)}</span>` : ''}</a>
-            ${subRowHtml}
-            <div class="peer-bar">
-              ${peerHtml}
-              <span class="peer-size">${escapeHtml(item.sizeText || '')}</span>
+            <div class="title-row">
+              <a class="card-title-main" href="${escapeHtml(item.detailUrl || '#')}" target="_blank" rel="noopener" title="${escapeHtml(item.title)}">${escapeHtml(mainTitle)}</a>
+              ${item.episode ? `<span class="ep-pill">${escapeHtml(item.episode)}</span>` : ''}
             </div>
+            <div class="card-subtitle" title="${escapeHtml(cleanSub || subTitle)}">${escapeHtml(displaySub)}</div>
             <div class="tag-list">${tagsHtml}</div>
           </div>
 
           <div class="card-foot">
+            <div class="foot-meta">
+              <span class="foot-size">${escapeHtml(item.sizeText || '')}</span>
+              ${peerHtml}
+            </div>
             <button class="btn btn-push ${item.pushed ? 'pushed' : ''}" data-push-id="${escapeHtml(item.id)}" type="button">
-              ${item.pushed ? '✓ 已推送' : `${sendSvg}<span>推到 NAS</span>`}
+              ${item.pushed ? '✓ 已推' : `${sendSvg}<span>推送</span>`}
             </button>
           </div>
         </article>
