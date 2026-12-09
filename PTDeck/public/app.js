@@ -19,7 +19,22 @@ const appState = {
     view: localStorage.getItem('ptdeck_view') || 'card',
   },
   rssDraft: [],
+  catDraft: new Set(['401', '402']),
 };
+
+const TJUPT_CATEGORIES = [
+  { id: '401', name: '电影' },
+  { id: '402', name: '剧集' },
+  { id: '405', name: '动漫' },
+  { id: '411', name: '纪录片' },
+  { id: '403', name: '综艺' },
+  { id: '406', name: '音乐' },
+  { id: '409', name: '游戏' },
+  { id: '407', name: '体育' },
+  { id: '404', name: '资料' },
+  { id: '408', name: '软件' },
+  { id: '410', name: '其他' },
+];
 
 function showToast(msg, duration = 2600) {
   const el = $('toast');
@@ -383,6 +398,9 @@ function openSettings() {
   $('cfgQbSavePath').value = cfg.qbSavePath || '';
   $('testQbMsg').textContent = '';
 
+  appState.catDraft = new Set(cfg.siteCategories && cfg.siteCategories.length ? cfg.siteCategories : ['401', '402']);
+  renderCatPicker();
+
   appState.rssDraft = (cfg.rssFeeds || []).map((f) => ({
     id: f.id,
     name: f.name,
@@ -391,11 +409,28 @@ function openSettings() {
     markFree: f.markFree,
     existing: true,
   }));
-  if (appState.rssDraft.length === 0) {
-    appState.rssDraft.push({ id: 'rss-1', name: '天大 Free', url: '', markFree: true, existing: false });
-  }
   renderRssDraft();
   $('settingsModal').classList.remove('hidden');
+}
+
+function renderCatPicker() {
+  const box = $('catPicker');
+  box.innerHTML = TJUPT_CATEGORIES.map((c) => {
+    const active = appState.catDraft.has(c.id) ? 'active' : '';
+    return `<button type="button" class="cat-pick-btn ${active}" data-cat-id="${c.id}">${c.name}</button>`;
+  }).join('');
+  box.querySelectorAll('.cat-pick-btn').forEach((btn) => {
+    btn.onclick = () => {
+      const id = btn.dataset.catId;
+      if (appState.catDraft.has(id)) {
+        if (appState.catDraft.size === 1) return showToast('至少保留一个分类');
+        appState.catDraft.delete(id);
+      } else {
+        appState.catDraft.add(id);
+      }
+      renderCatPicker();
+    };
+  });
 }
 
 function renderRssDraft() {
@@ -594,6 +629,7 @@ function bindEvents() {
         siteUrl: $('cfgSiteUrl').value.trim(),
         siteCookie: $('cfgSiteCookie').value.trim() || '__KEEP__',
         sitePasskey: $('cfgSitePasskey').value.trim() || '__KEEP__',
+        siteCategories: [...appState.catDraft],
         refreshMinutes: Number($('cfgRefreshMin').value) || 10,
         qbUrl: $('cfgQbUrl').value.trim(),
         qbUsername: $('cfgQbUser').value.trim(),

@@ -151,10 +151,10 @@ export function createPTDeckServer() {
   }
 
   function extractCatIds(cfg) {
-    const ids = new Set();
-    if (Array.isArray(cfg.siteCategories)) {
-      for (const id of cfg.siteCategories) if (/^\d+$/.test(String(id))) ids.add(String(id));
+    if (Array.isArray(cfg.siteCategories) && cfg.siteCategories.length > 0) {
+      return [...new Set(cfg.siteCategories.map(String).filter((id) => /^\d+$/.test(id)))];
     }
+    const ids = new Set();
     for (const feed of cfg.rssFeeds || []) {
       const matches = String(feed.url || '').matchAll(/[?&]cat(\d+)=1\b/gi);
       for (const m of matches) ids.add(m[1]);
@@ -238,19 +238,21 @@ export function createPTDeckServer() {
 
     try {
       const tasks = [];
-      for (const feed of cfg.rssFeeds) {
-        tasks.push(
-          fetchRssFeed(feed)
-            .then((list) => lists.push(list))
-            .catch((err) => errors.push(err.message)),
-        );
-      }
+      // 有 Cookie 时直接按勾选分类抓站点网页（自带做种数/优惠/副标题/翻页），无需再重复拉 RSS
       if (cfg.siteCookie) {
         tasks.push(
           fetchSiteHtml(cfg)
             .then((list) => lists.push(list))
             .catch((err) => errors.push(err.message)),
         );
+      } else {
+        for (const feed of cfg.rssFeeds) {
+          tasks.push(
+            fetchRssFeed(feed)
+              .then((list) => lists.push(list))
+              .catch((err) => errors.push(err.message)),
+          );
+        }
       }
 
       await Promise.all(tasks);

@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+SC:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/style.css?v=5" />
+  <link rel="stylesheet" href="/style.css?v=6" />
 </head>
 <body>
   <!-- 顶部导航 -->
@@ -119,16 +119,26 @@
       </div>
 
       <div class="modal-tabs">
-        <button class="tab-btn active" data-tab="sourceTab" type="button">1. 天大数据源（RSS / Cookie）</button>
+        <button class="tab-btn active" data-tab="sourceTab" type="button">1. 天大直连与分类</button>
         <button class="tab-btn" data-tab="qbTab" type="button">2. NAS qBittorrent 推送</button>
       </div>
 
       <form id="settingsForm" class="modal-body">
         <div id="sourceTab" class="tab-panel">
           <div class="tip-box">
-            <strong>最省心玩法：</strong>直接去 <a href="https://tjupt.org/getrss.php" target="_blank" rel="noopener">tjupt.org/getrss.php</a> 复制 RSS 链接填在下面（永不掉登录）。<br/>
-            如果想要<strong>真实做种数、实时 Free 标签和全站搜索</strong>，再顺手粘贴一下浏览器里的站点 Cookie 即可。
+            填好 <strong>站点 Cookie</strong> 并勾选你想看的分类，即可直连天大抓取海报、做种数、优惠标签并无限翻页，<strong>无需配置 RSS</strong>。
           </div>
+
+          <div class="field">
+            <span>选择想看的分类（直连抓取）</span>
+            <div id="catPicker" class="cat-picker"></div>
+          </div>
+
+          <label class="field">
+            <span>站点 Cookie（核心 · 抓列表、海报、做种数与全站搜索）</span>
+            <textarea id="cfgSiteCookie" rows="2" placeholder="留空表示不修改；在 tjupt.org 按 F12 → Network 复制请求头里的 Cookie"></textarea>
+            <small id="cookieHint" class="field-hint"></small>
+          </label>
 
           <div class="form-row-2">
             <label class="field">
@@ -141,20 +151,6 @@
             </label>
           </div>
 
-          <div class="rss-section">
-            <div class="section-head">
-              <span>RSS 订阅源（可添加多条，例如全站 + 仅 Free）</span>
-              <button id="addRssBtn" class="btn btn-soft btn-sm" type="button">+ 添加 RSS</button>
-            </div>
-            <div id="rssList" class="rss-list"></div>
-          </div>
-
-          <label class="field">
-            <span>站点 Cookie（可选 · 解锁全站搜索与做种数）</span>
-            <textarea id="cfgSiteCookie" rows="2" placeholder="留空表示不修改；在 tjupt.org 按 F12 → Network 复制请求头里的 Cookie"></textarea>
-            <small id="cookieHint" class="field-hint"></small>
-          </label>
-
           <div class="form-row-2">
             <label class="field">
               <span>站点 Passkey（可选 · 辅助下载种子）</span>
@@ -166,6 +162,17 @@
               <input id="cfgRefreshMin" type="number" min="2" max="120" value="10" />
             </label>
           </div>
+
+          <details class="advanced-fold">
+            <summary>备选模式：RSS 订阅源（仅在不填 Cookie 时使用）</summary>
+            <div class="rss-section" style="margin-top:10px">
+              <div class="section-head">
+                <span>RSS 链接列表</span>
+                <button id="addRssBtn" class="btn btn-soft btn-sm" type="button">+ 添加 RSS</button>
+              </div>
+              <div id="rssList" class="rss-list"></div>
+            </div>
+          </details>
         </div>
 
         <div id="qbTab" class="tab-panel hidden">
@@ -222,6 +229,6 @@
   <!-- Toast 通知 -->
   <div id="toast" class="toast hidden"></div>
 
-  <script src="/app.js?v=5"></script>
+  <script src="/app.js?v=6"></script>
 </body>
 </html>

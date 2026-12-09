@@ -11,6 +11,7 @@ export const DEFAULT_CONFIG = {
   siteUrl: 'https://tjupt.org',
   siteCookie: '',
   sitePasskey: '',
+  siteCategories: ['401', '402'],
   rssFeeds: [],
   qbUrl: 'http://192.168.50.155:8888',
   qbUsername: '',
@@ -38,6 +39,7 @@ export function loadConfig() {
     return {
       ...DEFAULT_CONFIG,
       ...raw,
+      siteCategories: Array.isArray(raw.siteCategories) ? raw.siteCategories : DEFAULT_CONFIG.siteCategories,
       rssFeeds: Array.isArray(raw.rssFeeds) ? raw.rssFeeds : [],
     };
   } catch {
@@ -56,6 +58,9 @@ export function saveConfig(patch) {
   }
   if (typeof patch.sitePasskey === 'string' && patch.sitePasskey !== '__KEEP__') {
     next.sitePasskey = patch.sitePasskey.trim();
+  }
+  if (Array.isArray(patch.siteCategories)) {
+    next.siteCategories = [...new Set(patch.siteCategories.map(String).filter((x) => /^\d+$/.test(x)))];
   }
   if (Array.isArray(patch.rssFeeds)) {
     const existingById = new Map(current.rssFeeds.map((f) => [f.id, f]));
@@ -103,6 +108,7 @@ export function sanitizeConfigForClient(cfg) {
     siteUrl: cfg.siteUrl,
     hasSiteCookie: Boolean(cfg.siteCookie),
     hasSitePasskey: Boolean(cfg.sitePasskey),
+    siteCategories: cfg.siteCategories || ['401', '402'],
     rssFeeds: cfg.rssFeeds.map((f) => ({
       id: f.id,
       name: f.name,
