@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>PTDeck · 个人找片看板</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <!-- 顶部导航 -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-icon">🎬</span>
+        <div>
+          <h1 id="siteTitle">PTDeck</h1>
+          <span class="brand-sub" id="updateMeta">加载中...</span>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="qbStatusBtn" class="qb-pill" type="button" title="点击查看 NAS qBittorrent 状态">
+          <span class="dot" id="qbDot"></span>
+          <span id="qbStatusText">qB 未配置</span>
+        </button>
+        <button id="refreshBtn" class="btn btn-ghost" type="button">
+          <span class="icon-spin" id="refreshIcon">↻</span>
+          <span>刷新</span>
+        </button>
+        <button id="settingsBtn" class="btn btn-primary" type="button">⚙ 配置源</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- 演示/提示横幅 -->
+    <section id="bannerBox" class="banner hidden"></section>
+
+    <!-- 筛选与搜索控制栏 -->
+    <section class="toolbar">
+      <div class="search-row">
+        <div class="search-wrap">
+          <span class="search-icon">🔍</span>
+          <input id="searchInput" type="search" placeholder="搜片名、剧集、4K、中字..." autocomplete="off" />
+          <button id="remoteSearchBtn" class="btn btn-soft hidden" type="button" title="直接实时搜索天大全站">全站搜</button>
+          <button id="clearRemoteBtn" class="btn btn-ghost hidden" type="button">返回列表</button>
+        </div>
+
+        <div class="toolbar-right">
+          <button id="freeToggle" class="pill-toggle" type="button">✨ 仅看 Free</button>
+          <select id="resFilter" class="select-input" aria-label="画质筛选">
+            <option value="">全部画质</option>
+            <option value="4K">仅 4K</option>
+            <option value="1080p">仅 1080p</option>
+            <option value="中字">含中字</option>
+          </select>
+          <select id="sortSelect" class="select-input" aria-label="排序方式">
+            <option value="time">最新发布</option>
+            <option value="seeders">做种最多</option>
+            <option value="sizeDesc">体积从大到小</option>
+            <option value="sizeAsc">体积从小到大</option>
+          </select>
+          <div class="view-switch" role="group" aria-label="视图切换">
+            <button id="viewCardBtn" class="view-btn active" type="button" title="卡片墙视图">▦</button>
+            <button id="viewListBtn" class="view-btn" type="button" title="紧凑列表视图">☰</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="cat-row" id="catTabs"></div>
+    </section>
+
+    <!-- 统计信息 -->
+    <div class="stats-bar">
+      <span id="resultCount">共 0 条资源</span>
+      <span id="activeHint" class="muted"></span>
+    </div>
+
+    <!-- 资源卡片墙 / 列表 -->
+    <section id="torrentGrid" class="grid"></section>
+
+    <section id="emptyState" class="empty hidden">
+      <div class="empty-emoji">🍿</div>
+      <h3>没有匹配的资源</h3>
+      <p>试试放宽筛选条件，或者点击右上角「配置源」接入你的天大 RSS / Cookie。</p>
+    </section>
+  </main>
+
+  <!-- qB 实时任务弹层 -->
+  <div id="qbDrawer" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close="qbDrawer"></div>
+    <div class="modal-card modal-sm">
+      <div class="modal-head">
+        <h2>NAS qBittorrent 实时状态</h2>
+        <button class="icon-close" data-close="qbDrawer" type="button">✕</button>
+      </div>
+      <div class="modal-body" id="qbDrawerBody"></div>
+    </div>
+  </div>
+
+  <!-- 配置弹窗 -->
+  <div id="settingsModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close="settingsModal"></div>
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2>配置数据源与 NAS qBittorrent</h2>
+        <button class="icon-close" data-close="settingsModal" type="button">✕</button>
+      </div>
+
+      <div class="modal-tabs">
+        <button class="tab-btn active" data-tab="sourceTab" type="button">1. 天大数据源（RSS / Cookie）</button>
+        <button class="tab-btn" data-tab="qbTab" type="button">2. NAS qBittorrent 推送</button>
+      </div>
+
+      <form id="settingsForm" class="modal-body">
+        <div id="sourceTab" class="tab-panel">
+          <div class="tip-box">
+            <strong>最省心玩法：</strong>直接去 <a href="https://tjupt.org/getrss.php" target="_blank" rel="noopener">tjupt.org/getrss.php</a> 复制 RSS 链接填在下面（永不掉登录）。<br/>
+            如果想要<strong>真实做种数、实时 Free 标签和全站搜索</strong>，再顺手粘贴一下浏览器里的站点 Cookie 即可。
+          </div>
+
+          <div class="form-row-2">
+            <label class="field">
+              <span>站点名称</span>
+              <input id="cfgSiteName" type="text" placeholder="TJUPT 北洋园" />
+            </label>
+            <label class="field">
+              <span>站点地址</span>
+              <input id="cfgSiteUrl" type="url" placeholder="https://tjupt.org" />
+            </label>
+          </div>
+
+          <div class="rss-section">
+            <div class="section-head">
+              <span>RSS 订阅源（可添加多条，例如全站 + 仅 Free）</span>
+              <button id="addRssBtn" class="btn btn-soft btn-sm" type="button">+ 添加 RSS</button>
+            </div>
+            <div id="rssList" class="rss-list"></div>
+          </div>
+
+          <label class="field">
+            <span>站点 Cookie（可选 · 解锁全站搜索与做种数）</span>
+            <textarea id="cfgSiteCookie" rows="2" placeholder="留空表示不修改；在 tjupt.org 按 F12 → Network 复制请求头里的 Cookie"></textarea>
+            <small id="cookieHint" class="field-hint"></small>
+          </label>
+
+          <div class="form-row-2">
+            <label class="field">
+              <span>站点 Passkey（可选 · 辅助下载种子）</span>
+              <input id="cfgSitePasskey" type="password" placeholder="留空表示不修改" />
+              <small id="passkeyHint" class="field-hint"></small>
+            </label>
+            <label class="field">
+              <span>后台自动刷新间隔（分钟）</span>
+              <input id="cfgRefreshMin" type="number" min="2" max="120" value="10" />
+            </label>
+          </div>
+        </div>
+
+        <div id="qbTab" class="tab-panel hidden">
+          <div class="tip-box">
+            填好 NAS 上的 qBittorrent WebUI 信息后，在找片看板里点一下 <strong>「推到 NAS」</strong> 即可直接开下，无需手动下载种子文件。
+          </div>
+
+          <label class="field">
+            <span>qBittorrent WebUI 地址</span>
+            <input id="cfgQbUrl" type="url" placeholder="http://192.168.50.155:8888" />
+          </label>
+
+          <div class="form-row-2">
+            <label class="field">
+              <span>qB 用户名</span>
+              <input id="cfgQbUser" type="text" placeholder="admin" />
+            </label>
+            <label class="field">
+              <span>qB 密码</span>
+              <input id="cfgQbPass" type="password" placeholder="留空表示不修改已保存密码" />
+              <small id="qbPassHint" class="field-hint"></small>
+            </label>
+          </div>
+
+          <div class="form-row-3">
+            <label class="field">
+              <span>自动打标签（可选）</span>
+              <input id="cfgQbTags" type="text" placeholder="PTDeck" />
+            </label>
+            <label class="field">
+              <span>分类（可选）</span>
+              <input id="cfgQbCategory" type="text" placeholder="留空默认" />
+            </label>
+            <label class="field">
+              <span>保存路径（可选）</span>
+              <input id="cfgQbSavePath" type="text" placeholder="留空用 qB 默认" />
+            </label>
+          </div>
+
+          <div class="test-row">
+            <button id="testQbBtn" class="btn btn-soft" type="button">🔌 测试连接 NAS qB</button>
+            <span id="testQbMsg" class="muted"></span>
+          </div>
+        </div>
+
+        <div class="modal-foot">
+          <button class="btn btn-ghost" data-close="settingsModal" type="button">取消</button>
+          <button id="saveSettingsBtn" class="btn btn-primary" type="submit">保存并立即刷新</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Toast 通知 -->
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

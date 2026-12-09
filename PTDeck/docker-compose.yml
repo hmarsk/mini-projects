@@ -1,0 +1,12 @@
+services:
+  ptdeck:
+    build: .
+    container_name: ptdeck
+    restart: unless-stopped
+    ports:
+      - "8795:8795"
+    volumes:
+      - ./data:/app/data
+    environment:
+      - TZ=Asia/Shanghai
+      - PORT=8795

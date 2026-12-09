@@ -1,0 +1,124 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+export const DATA_DIR = process.env.PTDECK_DATA_DIR || path.resolve(__dirname, '../data');
+export const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
+
+export const DEFAULT_CONFIG = {
+  siteName: 'TJUPT 北洋园',
+  siteUrl: 'https://tjupt.org',
+  siteCookie: '',
+  sitePasskey: '',
+  rssFeeds: [],
+  qbUrl: 'http://192.168.50.155:8888',
+  qbUsername: '',
+  qbPassword: '',
+  qbCategory: '',
+  qbTags: 'PTDeck',
+  qbSavePath: '',
+  refreshMinutes: 10,
+  autoRefresh: true,
+};
+
+function ensureDir() {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+}
+
+export function loadConfig() {
+  ensureDir();
+  if (!fs.existsSync(CONFIG_PATH)) {
+    return { ...DEFAULT_CONFIG, rssFeeds: [] };
+  }
+  try {
+    const raw = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+    return {
+      ...DEFAULT_CONFIG,
+      ...raw,
+      rssFeeds: Array.isArray(raw.rssFeeds) ? raw.rssFeeds : [],
+    };
+  } catch {
+    return { ...DEFAULT_CONFIG, rssFeeds: [] };
+  }
+}
+
+export function saveConfig(patch) {
+  const current = loadConfig();
+  const next = { ...current };
+
+  if (typeof patch.siteName === 'string') next.siteName = patch.siteName.trim() || DEFAULT_CONFIG.siteName;
+  if (typeof patch.siteUrl === 'string') next.siteUrl = patch.siteUrl.trim().replace(/\/+$/, '') || DEFAULT_CONFIG.siteUrl;
+  if (typeof patch.siteCookie === 'string' && patch.siteCookie !== '__KEEP__') {
+    next.siteCookie = patch.siteCookie.trim();
+  }
+  if (typeof patch.sitePasskey === 'string' && patch.sitePasskey !== '__KEEP__') {
+    next.sitePasskey = patch.sitePasskey.trim();
+  }
+  if (Array.isArray(patch.rssFeeds)) {
+    const existingById = new Map(current.rssFeeds.map((f) => [f.id, f]));
+    next.rssFeeds = patch.rssFeeds
+      .map((f, idx) => {
+        if (!f) return null;
+        const id = String(f.id || `rss-${idx + 1}`);
+        const prev = existingById.get(id);
+        const url = f.url === '__KEEP__' ? (prev?.url || '') : String(f.url || '').trim();
+        if (!url) return null;
+        return {
+          id,
+          name: String(f.name || prev?.name || `订阅源 ${idx + 1}`).trim(),
+          url,
+          markFree: Boolean(f.markFree),
+        };
+      })
+      .filter(Boolean);
+  }
+  if (typeof patch.qbUrl === 'string') next.qbUrl = patch.qbUrl.trim().replace(/\/+$/, '');
+  if (typeof patch.qbUsername === 'string') next.qbUsername = patch.qbUsername.trim();
+  if (typeof patch.qbPassword === 'string' && patch.qbPassword !== '__KEEP__') {
+    next.qbPassword = patch.qbPassword;
+  }
+  if (typeof patch.qbCategory === 'string') next.qbCategory = patch.qbCategory.trim();
+  if (typeof patch.qbTags === 'string') next.qbTags = patch.qbTags.trim();
+  if (typeof patch.qbSavePath === 'string') next.qbSavePath = patch.qbSavePath.trim();
+  if (patch.refreshMinutes !== undefined) {
+    const n = Number(patch.refreshMinutes);
+    next.refreshMinutes = Number.isFinite(n) ? Math.min(120, Math.max(2, Math.round(n))) : 10;
+  }
+  if (typeof patch.autoRefresh === 'boolean') next.autoRefresh = patch.autoRefresh;
+
+  ensureDir();
+  fs.writeFileSync(CONFIG_PATH, JSON.stringify(next, null, 2), 'utf8');
+  return next;
+}
+
+export function sanitizeConfigForClient(cfg) {
+  return {
+    siteName: cfg.siteName,
+    siteUrl: cfg.siteUrl,
+    hasSiteCookie: Boolean(cfg.siteCookie),
+    hasSitePasskey: Boolean(cfg.sitePasskey),
+    rssFeeds: cfg.rssFeeds.map((f) => ({
+      id: f.id,
+      name: f.name,
+      urlMasked: maskPasskeyInUrl(f.url),
+      markFree: Boolean(f.markFree),
+    })),
+    qbUrl: cfg.qbUrl,
+    qbUsername: cfg.qbUsername,
+    hasQbPassword: Boolean(cfg.qbPassword),
+    qbCategory: cfg.qbCategory,
+    qbTags: cfg.qbTags,
+    qbSavePath: cfg.qbSavePath,
+    refreshMinutes: cfg.refreshMinutes,
+    autoRefresh: cfg.autoRefresh,
+    isConfigured: Boolean(cfg.siteCookie || cfg.rssFeeds.length > 0),
+  };
+}
+
+export function maskPasskeyInUrl(url) {
+  if (!url) return '';
+  return url.replace(/(passkey=)([^&]+)/i, '$1******');
+}

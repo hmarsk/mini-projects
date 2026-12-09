@@ -1,0 +1,558 @@
+const $ = (id) => document.getElementById(id);
+
+const appState = {
+  config: null,
+  items: [],
+  isDemo: false,
+  isRemoteSearch: false,
+  remoteQuery: '',
+  qbStatus: null,
+  filters: {
+    q: '',
+    onlyFree: false,
+    category: '全部',
+    res: '',
+    sort: 'time',
+    view: localStorage.getItem('ptdeck_view') || 'card',
+  },
+  rssDraft: [],
+};
+
+function showToast(msg, duration = 2600) {
+  const el = $('toast');
+  el.textContent = msg;
+  el.classList.remove('hidden');
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(() => el.classList.add('hidden'), duration);
+}
+
+function escapeHtml(str = '') {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function formatSpeed(bps = 0) {
+  if (!bps || bps < 1024) return '0 KB/s';
+  if (bps < 1024 * 1024) return `${(bps / 1024).toFixed(0)} KB/s`;
+  return `${(bps / (1024 * 1024)).toFixed(1)} MB/s`;
+}
+
+function formatRelativeTime(ts) {
+  if (!ts) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return '刚刚';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
+  if (diffSec < 86400 * 7) return `${Math.floor(diffSec / 86400)} 天前`;
+  const d = new Date(ts);
+  return `${d.getMonth() + 1}-${d.getDate()}`;
+}
+
+async function api(path, options = {}) {
+  const res = await fetch(path, {
+    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+    ...options,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `请求失败 (${res.status})`);
+  return data;
+}
+
+async function loadConfig() {
+  appState.config = await api('/api/config');
+  $('siteTitle').textContent = appState.config.siteName || 'PTDeck';
+  $('remoteSearchBtn').classList.toggle('hidden', !appState.config.hasSiteCookie);
+}
+
+async function loadQbStatus() {
+  try {
+    const st = await api('/api/qb/status');
+    appState.qbStatus = st;
+    const dot = $('qbDot');
+    const txt = $('qbStatusText');
+    dot.className = 'dot';
+    if (!st.configured) {
+      txt.textContent = 'qB 未配置';
+    } else if (st.online) {
+      dot.classList.add('online');
+      txt.textContent = `↓ ${formatSpeed(st.dlSpeed)} · ↑ ${formatSpeed(st.upSpeed)}`;
+    } else {
+      dot.classList.add('offline');
+      txt.textContent = 'qB 离线';
+    }
+  } catch {
+    $('qbDot').className = 'dot offline';
+    $('qbStatusText').textContent = 'qB 异常';
+  }
+}
+
+async function loadTorrents({ force = false, remoteSearch = '' } = {}) {
+  const icon = $('refreshIcon');
+  icon.classList.add('spinning');
+  $('refreshBtn').disabled = true;
+
+  try {
+    const params = new URLSearchParams();
+    if (force) params.set('refresh', '1');
+    if (remoteSearch) params.set('remoteSearch', remoteSearch);
+    const data = await api(`/api/torrents?${params.toString()}`);
+
+    appState.items = data.items || [];
+    appState.isDemo = Boolean(data.isDemo);
+    appState.isRemoteSearch = Boolean(data.isRemoteSearch);
+    appState.remoteQuery = data.query || '';
+
+    $('clearRemoteBtn').classList.toggle('hidden', !appState.isRemoteSearch);
+    $('updateMeta').textContent = appState.isDemo
+      ? '演示模式 · 请先配置数据源'
+      : `更新于 ${new Date(data.lastUpdated).toLocaleTimeString('zh-CN', { hour12: false })}`;
+
+    renderBanner(data);
+    renderCategories();
+    renderList();
+
+    if (force && data.newCount > 0) {
+      showToast(`✨ 发现 ${data.newCount} 个新发布资源`);
+    } else if (force && !data.isDemo) {
+      showToast('已同步最新资源');
+    }
+  } catch (err) {
+    showToast(`拉取失败：${err.message}`, 4000);
+  } finally {
+    icon.classList.remove('spinning');
+    $('refreshBtn').disabled = false;
+  }
+}
+
+function renderBanner(data) {
+  const box = $('bannerBox');
+  if (data.isDemo) {
+    box.className = 'banner';
+    box.innerHTML = `
+      <span>👋 当前展示的是 <strong>演示卡片</strong>。点击右上角「配置源」粘贴你的天大 RSS（或 Cookie）与 NAS qB 账号，1 分钟即可开始刷片推送！</span>
+      <button class="btn btn-primary btn-sm" id="bannerConfigBtn" type="button">立即配置</button>
+    `;
+    box.classList.remove('hidden');
+    $('bannerConfigBtn').onclick = openSettings;
+    return;
+  }
+  if (data.errors && data.errors.length > 0) {
+    box.className = 'banner warn';
+    box.innerHTML = `<span>⚠️ 部分数据源拉取失败：${escapeHtml(data.errors.join('；'))}</span>`;
+    box.classList.remove('hidden');
+    return;
+  }
+  box.classList.add('hidden');
+}
+
+function renderCategories() {
+  const counts = new Map();
+  for (const item of appState.items) {
+    const c = item.category || '综合';
+    counts.set(c, (counts.get(c) || 0) + 1);
+  }
+  const cats = ['全部', ...[...counts.entries()].sort((a, b) => b[1] - a[1]).map(([k]) => k)];
+  if (!cats.includes(appState.filters.category)) appState.filters.category = '全部';
+
+  $('catTabs').innerHTML = cats
+    .map((c) => {
+      const cnt = c === '全部' ? appState.items.length : counts.get(c);
+      const active = appState.filters.category === c ? 'active' : '';
+      return `<button class="cat-chip ${active}" data-cat="${escapeHtml(c)}" type="button">${escapeHtml(c)} (${cnt})</button>`;
+    })
+    .join('');
+
+  $('catTabs').querySelectorAll('.cat-chip').forEach((btn) => {
+    btn.onclick = () => {
+      appState.filters.category = btn.dataset.cat;
+      renderCategories();
+      renderList();
+    };
+  });
+}
+
+function getFilteredItems() {
+  const { q, onlyFree, category, res, sort } = appState.filters;
+  const kw = q.trim().toLowerCase();
+
+  let list = appState.items.filter((item) => {
+    if (onlyFree && !/free/i.test(item.promo || '')) return false;
+    if (category !== '全部' && item.category !== category) return false;
+    if (res) {
+      const hasTag = (item.tags || []).some((t) => t.label === res);
+      if (!hasTag) return false;
+    }
+    if (kw && !appState.isRemoteSearch) {
+      const hay = `${item.title} ${item.subtitle} ${item.category} ${(item.tags || []).map((t) => t.label).join(' ')}`.toLowerCase();
+      if (!hay.includes(kw)) return false;
+    }
+    return true;
+  });
+
+  list = [...list];
+  if (sort === 'seeders') list.sort((a, b) => (b.seeders ?? -1) - (a.seeders ?? -1));
+  else if (sort === 'sizeDesc') list.sort((a, b) => (b.sizeBytes || 0) - (a.sizeBytes || 0));
+  else if (sort === 'sizeAsc') list.sort((a, b) => (a.sizeBytes || 0) - (b.sizeBytes || 0));
+  else list.sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0));
+
+  return list;
+}
+
+function promoBadgeHtml(promo) {
+  if (!promo) return '';
+  const cls = /2xfree/i.test(promo) ? 'p-2xfree' : /50%|30%/i.test(promo) ? 'p-half' : '';
+  return `<span class="promo-badge ${cls}">${escapeHtml(promo)}</span>`;
+}
+
+function renderList() {
+  const grid = $('torrentGrid');
+  const items = getFilteredItems();
+
+  grid.classList.toggle('list-mode', appState.filters.view === 'list');
+  $('viewCardBtn').classList.toggle('active', appState.filters.view === 'card');
+  $('viewListBtn').classList.toggle('active', appState.filters.view === 'list');
+
+  $('resultCount').textContent = appState.isRemoteSearch
+    ? `全站搜索「${appState.remoteQuery}」找到 ${items.length} 条`
+    : `显示 ${items.length} / ${appState.items.length} 条资源`;
+  $('activeHint').textContent = appState.filters.onlyFree ? '已开启仅看 Free 免费' : '';
+
+  if (items.length === 0) {
+    grid.innerHTML = '';
+    $('emptyState').classList.remove('hidden');
+    return;
+  }
+  $('emptyState').classList.add('hidden');
+
+  const knownCats = new Set(['电影', '剧集', '动漫', '纪录片', '综艺']);
+
+  grid.innerHTML = items
+    .map((item) => {
+      const catCls = knownCats.has(item.category) ? `cat-${item.category}` : 'cat-默认';
+      const isFree = /free/i.test(item.promo || '');
+      const coverStyle = item.poster ? `style="background-image:url('${escapeHtml(item.poster)}')"` : '';
+      const displayTitle = item.subtitle || item.title;
+      const rawTitle = item.subtitle ? item.title : '';
+      const tagsHtml = (item.tags || [])
+        .map((t) => `<span class="media-tag t-${escapeHtml(t.kind)}">${escapeHtml(t.label)}</span>`)
+        .join('');
+      const seedHtml = item.seeders !== null && item.seeders !== undefined
+        ? `<span>⬆ <strong>${item.seeders}</strong> / ⬇ ${item.leechers ?? 0}</span>`
+        : '';
+
+      return `
+        <article class="card ${isFree ? 'is-free' : ''}" data-id="${escapeHtml(item.id)}">
+          <div class="card-cover ${catCls} ${item.poster ? 'has-poster' : ''}" ${coverStyle}>
+            <div class="cover-top">
+              <span class="cover-cat">${escapeHtml(item.category)}${item.sticky ? ' · 置顶' : ''}</span>
+              <div class="badges-right">
+                ${item.isNew ? '<span class="new-badge">NEW</span>' : ''}
+                ${item.rating ? `<span class="rating-badge">★ ${escapeHtml(item.rating)}</span>` : ''}
+                ${promoBadgeHtml(item.promo)}
+              </div>
+            </div>
+            <div class="cover-bottom">
+              <span>${escapeHtml(item.sourceName || '')}</span>
+              <span>${formatRelativeTime(item.publishedAt)}</span>
+            </div>
+          </div>
+
+          <div class="card-body">
+            <div class="list-inline-badges">
+              <span class="media-tag">${escapeHtml(item.category)}</span>
+              ${promoBadgeHtml(item.promo)}
+              ${item.rating ? `<span class="media-tag">★ ${escapeHtml(item.rating)}</span>` : ''}
+            </div>
+            <a class="card-title-main" href="${escapeHtml(item.detailUrl || '#')}" target="_blank" rel="noopener">
+              ${escapeHtml(displayTitle)}
+            </a>
+            ${rawTitle ? `<div class="card-title-raw">${escapeHtml(rawTitle)}</div>` : ''}
+            ${tagsHtml ? `<div class="tag-list">${tagsHtml}</div>` : ''}
+          </div>
+
+          <div class="card-foot">
+            <div class="meta-pills">
+              <span>💾 <strong>${escapeHtml(item.sizeText || '未知')}</strong></span>
+              ${seedHtml}
+            </div>
+            <button class="btn btn-push ${item.pushed ? 'pushed' : ''}" data-push-id="${escapeHtml(item.id)}" type="button">
+              ${item.pushed ? '✓ 已推送' : '🚀 推到 NAS'}
+            </button>
+          </div>
+        </article>
+      `;
+    })
+    .join('');
+
+  grid.querySelectorAll('[data-push-id]').forEach((btn) => {
+    btn.onclick = () => handlePush(btn.dataset.pushId, btn);
+  });
+}
+
+async function handlePush(id, btn) {
+  const item = appState.items.find((i) => i.id === id);
+  if (!item) return;
+  if (appState.isDemo) {
+    showToast('当前是演示数据，请先点右上角「配置源」填入天大 RSS 或 Cookie');
+    openSettings();
+    return;
+  }
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '推送中...';
+  try {
+    await api('/api/push', {
+      method: 'POST',
+      body: JSON.stringify({
+        id: item.id,
+        torrentId: item.torrentId,
+        downloadUrl: item.downloadUrl,
+        title: item.title,
+      }),
+    });
+    item.pushed = true;
+    btn.classList.add('pushed');
+    btn.textContent = '✓ 已推送';
+    showToast('✅ 已推送到 NAS qBittorrent 开始下载！');
+    setTimeout(loadQbStatus, 1500);
+  } catch (err) {
+    btn.textContent = orig;
+    showToast(`推送失败：${err.message}`, 4000);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+/* ========== 配置弹窗 ========== */
+function openSettings() {
+  const cfg = appState.config || {};
+  $('cfgSiteName').value = cfg.siteName || 'TJUPT 北洋园';
+  $('cfgSiteUrl').value = cfg.siteUrl || 'https://tjupt.org';
+  $('cfgSiteCookie').value = '';
+  $('cookieHint').textContent = cfg.hasSiteCookie ? '✓ 已保存站点 Cookie（留空保持不变）' : '';
+  $('cfgSitePasskey').value = '';
+  $('passkeyHint').textContent = cfg.hasSitePasskey ? '✓ 已保存 Passkey（留空保持不变）' : '';
+  $('cfgRefreshMin').value = cfg.refreshMinutes || 10;
+
+  $('cfgQbUrl').value = cfg.qbUrl || 'http://192.168.50.155:8888';
+  $('cfgQbUser').value = cfg.qbUsername || '';
+  $('cfgQbPass').value = '';
+  $('qbPassHint').textContent = cfg.hasQbPassword ? '✓ 已保存 qB 密码（留空保持不变）' : '';
+  $('cfgQbTags').value = cfg.qbTags || 'PTDeck';
+  $('cfgQbCategory').value = cfg.qbCategory || '';
+  $('cfgQbSavePath').value = cfg.qbSavePath || '';
+  $('testQbMsg').textContent = '';
+
+  appState.rssDraft = (cfg.rssFeeds || []).map((f) => ({
+    id: f.id,
+    name: f.name,
+    url: '',
+    urlMasked: f.urlMasked,
+    markFree: f.markFree,
+    existing: true,
+  }));
+  if (appState.rssDraft.length === 0) {
+    appState.rssDraft.push({ id: 'rss-1', name: '天大 Free', url: '', markFree: true, existing: false });
+  }
+  renderRssDraft();
+  $('settingsModal').classList.remove('hidden');
+}
+
+function renderRssDraft() {
+  const box = $('rssList');
+  box.innerHTML = appState.rssDraft
+    .map(
+      (f, idx) => `
+      <div class="rss-item" data-idx="${idx}">
+        <input type="text" class="rss-name" value="${escapeHtml(f.name)}" placeholder="名称(如天大Free)" />
+        <input type="url" class="rss-url" value="${escapeHtml(f.url)}" placeholder="${escapeHtml(f.existing ? `已保存: ${f.urlMasked}（重新粘贴可覆盖）` : '粘贴 https://tjupt.org/torrentrss.php?...')}" />
+        <label class="rss-free-chk">
+          <input type="checkbox" class="rss-free" ${f.markFree ? 'checked' : ''} />
+          <span>标为 Free</span>
+        </label>
+        <button class="btn btn-ghost btn-sm rss-del" type="button">删除</button>
+      </div>
+    `,
+    )
+    .join('');
+
+  box.querySelectorAll('.rss-item').forEach((row) => {
+    const idx = Number(row.dataset.idx);
+    row.querySelector('.rss-name').oninput = (e) => { appState.rssDraft[idx].name = e.target.value; };
+    row.querySelector('.rss-url').oninput = (e) => { appState.rssDraft[idx].url = e.target.value; };
+    row.querySelector('.rss-free').onchange = (e) => { appState.rssDraft[idx].markFree = e.target.checked; };
+    row.querySelector('.rss-del').onclick = () => {
+      appState.rssDraft.splice(idx, 1);
+      renderRssDraft();
+    };
+  });
+}
+
+function openQbDrawer() {
+  const st = appState.qbStatus;
+  const body = $('qbDrawerBody');
+  if (!st || !st.configured) {
+    body.innerHTML = `<p class="muted">尚未配置 NAS qBittorrent，请点击右上角「配置源 → NAS qBittorrent 推送」填写。</p>`;
+  } else if (!st.online) {
+    body.innerHTML = `<p style="color:var(--red)">❌ 无法连接到 qBittorrent：${escapeHtml(st.error || '请检查地址和账号密码')}</p>`;
+  } else {
+    const tasks = (st.downloading || []).length
+      ? st.downloading
+          .map(
+            (t) => `
+            <div class="qb-task-item">
+              <div><strong>${escapeHtml(t.name)}</strong></div>
+              <div class="muted">${t.progress}% · ↓ ${formatSpeed(t.dlspeed)}</div>
+              <div class="qb-progress"><div style="width:${t.progress}%"></div></div>
+            </div>
+          `,
+          )
+          .join('')
+      : '<p class="muted">当前没有正在下载的任务。</p>';
+    body.innerHTML = `
+      <div><strong>版本：</strong>${escapeHtml(st.version || '')} &nbsp; <strong>网络：</strong>${escapeHtml(st.connectionStatus || '')}</div>
+      <div style="margin-top:6px"><strong>实时速率：</strong>↓ ${formatSpeed(st.dlSpeed)} &nbsp;/&nbsp; ↑ ${formatSpeed(st.upSpeed)}</div>
+      <hr style="border:none;border-top:1px solid var(--border);margin:10px 0" />
+      <div><strong>正在下载（${st.downloadingCount || 0}）</strong></div>
+      ${tasks}
+    `;
+  }
+  $('qbDrawer').classList.remove('hidden');
+}
+
+/* ========== 事件绑定 ========== */
+function bindEvents() {
+  $('refreshBtn').onclick = () => loadTorrents({ force: true });
+  $('settingsBtn').onclick = openSettings;
+  $('qbStatusBtn').onclick = () => { loadQbStatus().then(openQbDrawer); };
+
+  document.querySelectorAll('[data-close]').forEach((el) => {
+    el.onclick = () => $(el.dataset.close).classList.add('hidden');
+  });
+
+  document.querySelectorAll('.tab-btn').forEach((btn) => {
+    btn.onclick = () => {
+      document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
+      document.querySelectorAll('.tab-panel').forEach((p) => p.classList.add('hidden'));
+      btn.classList.add('active');
+      $(btn.dataset.tab).classList.remove('hidden');
+    };
+  });
+
+  $('addRssBtn').onclick = () => {
+    appState.rssDraft.push({ id: `rss-${Date.now()}`, name: '新订阅源', url: '', markFree: false, existing: false });
+    renderRssDraft();
+  };
+
+  $('searchInput').oninput = (e) => {
+    appState.filters.q = e.target.value;
+    if (!appState.isRemoteSearch) renderList();
+  };
+  $('searchInput').onkeydown = (e) => {
+    if (e.key === 'Enter' && appState.config?.hasSiteCookie && $('searchInput').value.trim()) {
+      loadTorrents({ remoteSearch: $('searchInput').value.trim() });
+    }
+  };
+  $('remoteSearchBtn').onclick = () => {
+    const q = $('searchInput').value.trim();
+    if (!q) return showToast('请先输入片名或关键词');
+    loadTorrents({ remoteSearch: q });
+  };
+  $('clearRemoteBtn').onclick = () => {
+    $('searchInput').value = '';
+    appState.filters.q = '';
+    loadTorrents({ force: false });
+  };
+
+  $('freeToggle').onclick = () => {
+    appState.filters.onlyFree = !appState.filters.onlyFree;
+    $('freeToggle').classList.toggle('active', appState.filters.onlyFree);
+    renderList();
+  };
+  $('resFilter').onchange = (e) => { appState.filters.res = e.target.value; renderList(); };
+  $('sortSelect').onchange = (e) => { appState.filters.sort = e.target.value; renderList(); };
+  $('viewCardBtn').onclick = () => {
+    appState.filters.view = 'card';
+    localStorage.setItem('ptdeck_view', 'card');
+    renderList();
+  };
+  $('viewListBtn').onclick = () => {
+    appState.filters.view = 'list';
+    localStorage.setItem('ptdeck_view', 'list');
+    renderList();
+  };
+
+  $('testQbBtn').onclick = async () => {
+    const msg = $('testQbMsg');
+    msg.textContent = '测试中...';
+    try {
+      const res = await api('/api/qb/test', {
+        method: 'POST',
+        body: JSON.stringify({
+          qbUrl: $('cfgQbUrl').value.trim(),
+          qbUsername: $('cfgQbUser').value.trim(),
+          qbPassword: $('cfgQbPass').value || '__KEEP__',
+        }),
+      });
+      msg.style.color = 'var(--green)';
+      msg.textContent = `✅ 连接成功！qB ${res.version} (${res.connectionStatus})`;
+    } catch (err) {
+      msg.style.color = 'var(--red)';
+      msg.textContent = `❌ ${err.message}`;
+    }
+  };
+
+  $('settingsForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const btn = $('saveSettingsBtn');
+    btn.disabled = true;
+    try {
+      const payload = {
+        siteName: $('cfgSiteName').value.trim(),
+        siteUrl: $('cfgSiteUrl').value.trim(),
+        siteCookie: $('cfgSiteCookie').value.trim() || '__KEEP__',
+        sitePasskey: $('cfgSitePasskey').value.trim() || '__KEEP__',
+        refreshMinutes: Number($('cfgRefreshMin').value) || 10,
+        qbUrl: $('cfgQbUrl').value.trim(),
+        qbUsername: $('cfgQbUser').value.trim(),
+        qbPassword: $('cfgQbPass').value || '__KEEP__',
+        qbTags: $('cfgQbTags').value.trim(),
+        qbCategory: $('cfgQbCategory').value.trim(),
+        qbSavePath: $('cfgQbSavePath').value.trim(),
+      };
+
+      // 保留已有 RSS（用 __KEEP__），同时支持新增、编辑与删除
+      payload.rssFeeds = appState.rssDraft
+        .map((f) => ({
+          id: f.id,
+          name: f.name,
+          url: f.url && f.url.trim() ? f.url.trim() : (f.existing ? '__KEEP__' : ''),
+          markFree: f.markFree,
+        }))
+        .filter((f) => f.url);
+
+      await api('/api/config', { method: 'POST', body: JSON.stringify(payload) });
+      $('settingsModal').classList.add('hidden');
+      await loadConfig();
+      await Promise.all([loadTorrents({ force: true }), loadQbStatus()]);
+      showToast('✅ 配置已保存');
+    } catch (err) {
+      showToast(`保存失败：${err.message}`, 4000);
+    } finally {
+      btn.disabled = false;
+    }
+  };
+}
+
+async function init() {
+  bindEvents();
+  await loadConfig();
+  await Promise.all([loadTorrents(), loadQbStatus()]);
+  // 每 30 秒静默刷新一次 qB 速率
+  setInterval(loadQbStatus, 30000);
+}
+
+init();

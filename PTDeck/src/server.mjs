@@ -1,0 +1,358 @@
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { loadConfig, saveConfig, sanitizeConfigForClient } from './config.mjs';
+import { parseRssXml, parseNexusPhpHtml, mergeTorrents, getDemoTorrents } from './parser.mjs';
+import { QBClient } from './qb.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PUBLIC_DIR = path.resolve(__dirname, '../public');
+const PORT = Number(process.env.PORT || 8795);
+const HOST = process.env.HOST || '0.0.0.0';
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+};
+
+export function createPTDeckServer() {
+  const qb = new QBClient();
+  const state = {
+    items: [],
+    seenIds: new Set(),
+    pushedIds: new Set(),
+    lastUpdated: 0,
+    lastErrors: [],
+    isFetching: false,
+    timer: null,
+  };
+
+  async function fetchRssFeed(feed) {
+    const res = await fetch(feed.url, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) PTDeck/1.0',
+        Accept: 'application/rss+xml, application/xml, text/xml, */*',
+      },
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) throw new Error(`RSS [${feed.name}] HTTP ${res.status}`);
+    const xml = await res.text();
+    if (!/<item\b/i.test(xml) && /<html/i.test(xml)) {
+      throw new Error(`RSS [${feed.name}] 返回了网页而非 XML，请检查链接或 passkey`);
+    }
+    return parseRssXml(xml, feed);
+  }
+
+  async function fetchSiteHtml(cfg, { search = '', page = 0, promoOnly = false } = {}) {
+    const base = cfg.siteUrl.replace(/\/+$/, '');
+    const params = new URLSearchParams();
+    if (search) params.set('search', search);
+    if (page > 0) params.set('page', String(page));
+    if (promoOnly) params.set('spstate', '2'); // NexusPHP 标准: 2=Free
+    const url = `${base}/torrents.php${params.toString() ? `?${params.toString()}` : ''}`;
+
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36',
+        Cookie: cfg.siteCookie,
+        Referer: `${base}/`,
+        Accept: 'text/html,application/xhtml+xml,*/*',
+      },
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) throw new Error(`站点列表 HTTP ${res.status}`);
+    const html = await res.text();
+    if (/login\.php|takelogin\.php|请先登录/i.test(html) && !/class=["'][^"']*\btorrents\b/i.test(html)) {
+      throw new Error('站点 Cookie 已失效或未登录，请重新复制 Cookie');
+    }
+    return parseNexusPhpHtml(html, base, cfg.siteName);
+  }
+
+  async function refreshAll(force = false) {
+    const cfg = loadConfig();
+    if (!cfg.siteCookie && cfg.rssFeeds.length === 0) {
+      return {
+        isDemo: true,
+        items: getDemoTorrents(),
+        lastUpdated: Date.now(),
+        errors: [],
+        newCount: 0,
+      };
+    }
+
+    const cacheTtlMs = Math.max(2, cfg.refreshMinutes) * 60 * 1000;
+    if (!force && state.items.length > 0 && Date.now() - state.lastUpdated < cacheTtlMs) {
+      return {
+        isDemo: false,
+        items: state.items,
+        lastUpdated: state.lastUpdated,
+        errors: state.lastErrors,
+        newCount: state.items.filter((i) => i.isNew).length,
+      };
+    }
+
+    if (state.isFetching && state.items.length > 0) {
+      return {
+        isDemo: false,
+        items: state.items,
+        lastUpdated: state.lastUpdated,
+        errors: state.lastErrors,
+        newCount: state.items.filter((i) => i.isNew).length,
+      };
+    }
+
+    state.isFetching = true;
+    const errors = [];
+    const lists = [];
+
+    try {
+      const tasks = [];
+      for (const feed of cfg.rssFeeds) {
+        tasks.push(
+          fetchRssFeed(feed)
+            .then((list) => lists.push(list))
+            .catch((err) => errors.push(err.message)),
+        );
+      }
+      if (cfg.siteCookie) {
+        tasks.push(
+          fetchSiteHtml(cfg)
+            .then((list) => lists.push(list))
+            .catch((err) => errors.push(err.message)),
+        );
+      }
+
+      await Promise.all(tasks);
+      const merged = mergeTorrents(lists);
+
+      const isFirstLoad = state.seenIds.size === 0;
+      let newCount = 0;
+      const enriched = merged.map((item) => {
+        const isNew = !isFirstLoad && !state.seenIds.has(item.id);
+        if (isNew) newCount++;
+        state.seenIds.add(item.id);
+        return {
+          ...item,
+          isNew,
+          pushed: state.pushedIds.has(item.id),
+        };
+      });
+
+      if (enriched.length > 0 || errors.length === 0) {
+        state.items = enriched;
+        state.lastUpdated = Date.now();
+      }
+      state.lastErrors = errors;
+
+      return {
+        isDemo: false,
+        items: state.items,
+        lastUpdated: state.lastUpdated,
+        errors,
+        newCount,
+      };
+    } finally {
+      state.isFetching = false;
+    }
+  }
+
+  function scheduleBackgroundRefresh() {
+    if (state.timer) clearInterval(state.timer);
+    const cfg = loadConfig();
+    if (!cfg.autoRefresh || (!cfg.siteCookie && cfg.rssFeeds.length === 0)) return;
+    const ms = Math.max(2, cfg.refreshMinutes) * 60 * 1000;
+    state.timer = setInterval(() => {
+      refreshAll(true).catch(() => {});
+    }, ms);
+    if (typeof state.timer.unref === 'function') state.timer.unref();
+  }
+
+  async function downloadTorrentFile(cfg, downloadUrl) {
+    let targetUrl = downloadUrl;
+    if (cfg.sitePasskey && !/passkey=/i.test(targetUrl) && /download\.php\?id=\d+/i.test(targetUrl)) {
+      targetUrl += `&passkey=${encodeURIComponent(cfg.sitePasskey)}`;
+    }
+    const headers = {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) PTDeck/1.0',
+    };
+    if (cfg.siteCookie && !/passkey=/i.test(targetUrl)) {
+      headers.Cookie = cfg.siteCookie;
+    }
+
+    const res = await fetch(targetUrl, {
+      headers,
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) throw new Error(`下载种子文件失败 HTTP ${res.status}`);
+    const contentType = res.headers.get('content-type') || '';
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (/text\/html/i.test(contentType) || buf.slice(0, 15).toString('utf8').trim().startsWith('<')) {
+      throw new Error('下载到的不是有效种子文件（可能 Cookie 已过期或缺少 passkey）');
+    }
+    return buf;
+  }
+
+  async function readJsonBody(req) {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const raw = Buffer.concat(chunks).toString('utf8');
+    return raw ? JSON.parse(raw) : {};
+  }
+
+  function sendJson(res, status, data) {
+    res.writeHead(status, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+    });
+    res.end(JSON.stringify(data));
+  }
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      const urlObj = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
+      const pathname = urlObj.pathname;
+
+      // API 路由
+      if (pathname === '/api/health' && req.method === 'GET') {
+        return sendJson(res, 200, { ok: true, version: '1.0.0', uptime: Math.round(process.uptime()) });
+      }
+
+      if (pathname === '/api/config' && req.method === 'GET') {
+        return sendJson(res, 200, sanitizeConfigForClient(loadConfig()));
+      }
+
+      if (pathname === '/api/config' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const saved = saveConfig(body);
+        // 清理旧缓存以便立即按新配置拉取
+        state.lastUpdated = 0;
+        scheduleBackgroundRefresh();
+        return sendJson(res, 200, { ok: true, config: sanitizeConfigForClient(saved) });
+      }
+
+      if (pathname === '/api/torrents' && req.method === 'GET') {
+        const force = urlObj.searchParams.get('refresh') === '1';
+        const remoteSearch = (urlObj.searchParams.get('remoteSearch') || '').trim();
+        const cfg = loadConfig();
+
+        // 如果用户明确发起站内实时搜索且配了 Cookie
+        if (remoteSearch && cfg.siteCookie) {
+          try {
+            const list = await fetchSiteHtml(cfg, { search: remoteSearch });
+            return sendJson(res, 200, {
+              isDemo: false,
+              isRemoteSearch: true,
+              query: remoteSearch,
+              items: list.map((item) => ({ ...item, pushed: state.pushedIds.has(item.id) })),
+              lastUpdated: Date.now(),
+              errors: [],
+              newCount: 0,
+            });
+          } catch (err) {
+            return sendJson(res, 502, { ok: false, error: err.message });
+          }
+        }
+
+        const data = await refreshAll(force);
+        return sendJson(res, 200, data);
+      }
+
+      if (pathname === '/api/qb/status' && req.method === 'GET') {
+        const status = await qb.getStatus(loadConfig());
+        return sendJson(res, 200, status);
+      }
+
+      if (pathname === '/api/qb/test' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const current = loadConfig();
+        const testCfg = {
+          ...current,
+          qbUrl: body.qbUrl !== undefined ? String(body.qbUrl).trim().replace(/\/+$/, '') : current.qbUrl,
+          qbUsername: body.qbUsername !== undefined ? String(body.qbUsername).trim() : current.qbUsername,
+          qbPassword: body.qbPassword && body.qbPassword !== '__KEEP__' ? body.qbPassword : current.qbPassword,
+        };
+        const tempQb = new QBClient();
+        const status = await tempQb.getStatus(testCfg);
+        return sendJson(res, status.online ? 200 : 400, status);
+      }
+
+      if (pathname === '/api/push' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const cfg = loadConfig();
+        if (!cfg.qbUrl || !cfg.qbUsername) {
+          return sendJson(res, 400, { ok: false, error: '请先在右上角「配置」中填写 NAS qBittorrent 账号密码' });
+        }
+        const downloadUrl = String(body.downloadUrl || '').trim();
+        if (!downloadUrl) {
+          return sendJson(res, 400, { ok: false, error: '该条演示/资源缺少真实下载链接，请先配置天大 RSS 或 Cookie' });
+        }
+
+        let result;
+        const safeName = `${String(body.torrentId || body.id || 'ptdeck').replace(/[^\w.-]/g, '_')}.torrent`;
+        // 优先后端下载 .torrent 文件直接上传给 qB（最稳，无需 NAS 访问 PT 站）
+        try {
+          const torrentBuffer = await downloadTorrentFile(cfg, downloadUrl);
+          result = await qb.addTorrent(cfg, {
+            torrentBuffer,
+            filename: safeName,
+            savepath: body.savepath,
+            category: body.category,
+            tags: body.tags,
+          });
+        } catch (dlErr) {
+          // 如果链接本身含 passkey，降级尝试让 qB 直接拉取 URL
+          if (/passkey=/i.test(downloadUrl)) {
+            result = await qb.addTorrent(cfg, {
+              url: downloadUrl,
+              savepath: body.savepath,
+              category: body.category,
+              tags: body.tags,
+            });
+          } else {
+            throw dlErr;
+          }
+        }
+
+        if (body.id) {
+          state.pushedIds.add(body.id);
+          const found = state.items.find((i) => i.id === body.id);
+          if (found) found.pushed = true;
+        }
+        return sendJson(res, 200, result);
+      }
+
+      // 静态文件服务
+      let filePath = pathname === '/' ? '/index.html' : pathname;
+      const safeRel = path.normalize(filePath).replace(/^(\.\.(\/|\\|$))+/, '');
+      const fullPath = path.join(PUBLIC_DIR, safeRel);
+      if (!fullPath.startsWith(PUBLIC_DIR) || !fs.existsSync(fullPath) || fs.statSync(fullPath).isDirectory()) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        return res.end('Not Found');
+      }
+
+      const ext = path.extname(fullPath);
+      res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
+      fs.createReadStream(fullPath).pipe(res);
+    } catch (err) {
+      sendJson(res, 500, { ok: false, error: err.message || '服务器内部错误' });
+    }
+  });
+
+  scheduleBackgroundRefresh();
+  return server;
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  const server = createPTDeckServer();
+  server.listen(PORT, HOST, () => {
+    console.log(`\n🎬 PTDeck 个人找片看板已启动！`);
+    console.log(`   本机访问: http://127.0.0.1:${PORT}`);
+    console.log(`   局域网/手机访问: http://<本机局域网IP>:${PORT}\n`);
+  });
+}
