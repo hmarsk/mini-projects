@@ -1,9 +1,10 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { loadConfig, saveConfig, sanitizeConfigForClient } from './config.mjs';
-import { parseRssXml, parseNexusPhpHtml, mergeTorrents, getDemoTorrents } from './parser.mjs';
+import { loadConfig, saveConfig, sanitizeConfigForClient, DATA_DIR } from './config.mjs';
+import { parseRssXml, parseNexusPhpHtml, mergeTorrents, getDemoTorrents, parseDetailHtml, splitBracketTitle } from './parser.mjs';
 import { QBClient } from './qb.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -30,7 +31,98 @@ export function createPTDeckServer() {
     lastErrors: [],
     isFetching: false,
     timer: null,
+    enriching: false,
   };
+
+  // ===== 海报/简介缓存（详情页抓取一次永久缓存） =====
+  const META_PATH = path.join(DATA_DIR, 'meta-cache.json');
+  const IMG_DIR = path.join(DATA_DIR, 'img-cache');
+  let metaCache = {};
+  try { metaCache = JSON.parse(fs.readFileSync(META_PATH, 'utf8')); } catch { metaCache = {}; }
+  const saveMeta = () => {
+    try {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+      fs.writeFileSync(META_PATH, JSON.stringify(metaCache));
+    } catch {}
+  };
+
+  function decorate(item) {
+    const split = splitBracketTitle(item.title);
+    const meta = item.torrentId ? metaCache[item.torrentId] : null;
+    return {
+      ...item,
+      displayTitle: split?.cnTitle || meta?.cnTitle || '',
+      region: split?.region || '',
+      rawTitle: split?.rawTitle || item.title,
+      poster: item.poster || meta?.poster || '',
+      intro: meta?.intro || '',
+      rating: item.rating || meta?.rating || '',
+      pushed: state.pushedIds.has(item.id),
+    };
+  }
+
+  async function enrichMeta(items) {
+    const cfg = loadConfig();
+    if (!cfg.siteCookie || state.enriching) return;
+    const todo = items.filter((i) => i.torrentId && !metaCache[i.torrentId]).slice(0, 60);
+    if (todo.length === 0) return;
+    state.enriching = true;
+    const base = cfg.siteUrl.replace(/\/+$/, '');
+    try {
+      // 低并发 + 间隔，避免给 PT 站造成压力
+      const queue = [...todo];
+      const worker = async () => {
+        while (queue.length) {
+          const it = queue.shift();
+          try {
+            const res = await fetch(`${base}/details.php?id=${it.torrentId}`, {
+              headers: { Cookie: cfg.siteCookie, 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130.0 Safari/537.36', Referer: `${base}/torrents.php` },
+              signal: AbortSignal.timeout(15000),
+            });
+            if (res.ok) {
+              metaCache[it.torrentId] = { ...parseDetailHtml(await res.text(), base), at: Date.now() };
+              saveMeta();
+            }
+          } catch {}
+          await new Promise((r) => setTimeout(r, 400));
+        }
+      };
+      await Promise.all([worker(), worker()]);
+    } finally {
+      state.enriching = false;
+    }
+  }
+
+  async function proxyImage(res, url) {
+    if (!/^https?:\/\//i.test(url)) {
+      res.writeHead(400);
+      return res.end();
+    }
+    const key = crypto.createHash('sha1').update(url).digest('hex');
+    const file = path.join(IMG_DIR, key);
+    if (fs.existsSync(file) && fs.existsSync(`${file}.type`)) {
+      res.writeHead(200, { 'Content-Type': fs.readFileSync(`${file}.type`, 'utf8'), 'Cache-Control': 'public, max-age=2592000' });
+      return fs.createReadStream(file).pipe(res);
+    }
+    const cfg = loadConfig();
+    const headers = { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130.0 Safari/537.36' };
+    const siteHost = new URL(cfg.siteUrl).host;
+    if (new URL(url).host === siteHost && cfg.siteCookie) headers.Cookie = cfg.siteCookie;
+    const upstream = await fetch(url, { headers, signal: AbortSignal.timeout(15000) });
+    const type = upstream.headers.get('content-type') || '';
+    if (!upstream.ok || !type.startsWith('image/')) {
+      res.writeHead(502);
+      return res.end();
+    }
+    const buf = Buffer.from(await upstream.arrayBuffer());
+    try {
+      fs.mkdirSync(IMG_DIR, { recursive: true });
+      fs.writeFileSync(file, buf);
+      fs.writeFileSync(`${file}.type`, type);
+    } catch {}
+    res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'public, max-age=2592000' });
+    res.end(buf);
+  }
 
   async function fetchRssFeed(feed) {
     const res = await fetch(feed.url, {
@@ -235,6 +327,10 @@ export function createPTDeckServer() {
         return sendJson(res, 200, { ok: true, config: sanitizeConfigForClient(saved) });
       }
 
+      if (pathname === '/api/img' && req.method === 'GET') {
+        return await proxyImage(res, urlObj.searchParams.get('u') || '');
+      }
+
       if (pathname === '/api/torrents' && req.method === 'GET') {
         const force = urlObj.searchParams.get('refresh') === '1';
         const remoteSearch = (urlObj.searchParams.get('remoteSearch') || '').trim();
@@ -244,11 +340,13 @@ export function createPTDeckServer() {
         if (remoteSearch && cfg.siteCookie) {
           try {
             const list = await fetchSiteHtml(cfg, { search: remoteSearch });
+            enrichMeta(list).catch(() => {});
             return sendJson(res, 200, {
               isDemo: false,
               isRemoteSearch: true,
               query: remoteSearch,
-              items: list.map((item) => ({ ...item, pushed: state.pushedIds.has(item.id) })),
+              items: list.map(decorate),
+              enriching: state.enriching,
               lastUpdated: Date.now(),
               errors: [],
               newCount: 0,
@@ -259,6 +357,14 @@ export function createPTDeckServer() {
         }
 
         const data = await refreshAll(force);
+        if (!data.isDemo) {
+          enrichMeta(data.items).catch(() => {});
+          return sendJson(res, 200, {
+            ...data,
+            items: data.items.map(decorate),
+            enriching: state.enriching,
+          });
+        }
         return sendJson(res, 200, data);
       }
 

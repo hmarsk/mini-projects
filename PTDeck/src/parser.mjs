@@ -223,99 +223,78 @@ function extractRating(text = '') {
  */
 export function parseNexusPhpHtml(html, siteUrl = 'https://tjupt.org', siteName = 'TJUPT') {
   const baseUrl = siteUrl.replace(/\/+$/, '');
+  const abs = (u) => (u.startsWith('http') ? u : `${baseUrl}/${u.replace(/^\/+/, '')}`);
   const items = [];
+  const s = String(html);
+  const tblIdx = s.search(/<table[^>]*class=["'][^"']*\btorrents\b/i);
+  const scope = tblIdx >= 0 ? s.slice(tblIdx) : s;
 
-  // 定位 torrents 主表格
-  const tableMatch = String(html).match(/<table[^>]*class=["'][^"']*\btorrents\b[^"']*["'][^>]*>([\s\S]*?)<\/table>/i);
-  const scope = tableMatch ? tableMatch[1] : String(html);
+  // 每个种子行都以「分类单元格（含 ?cat=）」开头；种子名在嵌套的 torrentname 表格里
+  const chunks = scope.split(/(?=<tr\b[^>]*>\s*<td\b[^>]*>\s*<a\s+href=["'][^"']*\?cat=\d+)/i).slice(1);
 
-  // 匹配包含 details.php?id= 的行
-  const rowRegex = /<tr\b([^>]*)>([\s\S]*?)<\/tr>/gi;
-  let m;
-  while ((m = rowRegex.exec(scope)) !== null) {
-    const trAttrs = m[1] || '';
-    const trBody = m[2] || '';
-    const detailMatch = trBody.match(/href=["']([^"']*details\.php\?id=(\d+)[^"']*)["']/i);
-    if (!detailMatch) continue;
+  for (const chunk of chunks) {
+    const linkM = chunk.match(/<a\b[^>]*\btitle=["']([^"']+)["'][^>]*href=["']([^"']*details\.php\?id=(\d+)[^"']*)["']/i)
+      || chunk.match(/<a\b[^>]*href=["']([^"']*details\.php\?id=(\d+)[^"']*)["'][^>]*\btitle=["']([^"']+)["']/i);
+    if (!linkM) continue;
+    const isTitleFirst = linkM[3] && /^\d+$/.test(linkM[3]);
+    const title = decodeHtml(isTitleFirst ? linkM[1] : linkM[3]);
+    const torrentId = isTitleFirst ? linkM[3] : linkM[2];
+    const detailUrl = abs(decodeHtml(isTitleFirst ? linkM[2] : linkM[1]));
 
-    const detailRel = decodeHtml(detailMatch[1]);
-    const torrentId = detailMatch[2];
-    const detailUrl = detailRel.startsWith('http') ? detailRel : `${baseUrl}/${detailRel.replace(/^\/+/, '')}`;
+    const catM = chunk.match(/\?cat=\d+[^>]*>\s*<img\b[^>]*\balt=["']([^"']+)["']/i);
+    const categoryRaw = catM ? decodeHtml(catM[1]) : '';
 
-    // 主标题（通常在 details.php 的 <a> 的 title 属性或文本中）
-    const anchorMatch = trBody.match(/<a[^>]*href=["'][^"']*details\.php\?id=\d+[^"']*["'][^>]*>([\s\S]*?)<\/a>/i);
-    const titleAttrMatch = anchorMatch?.[0].match(/\btitle=["']([^"']+)["']/i);
-    const title = titleAttrMatch ? decodeHtml(titleAttrMatch[1]) : stripTags(anchorMatch?.[1] || '');
-    if (!title) continue;
-
-    // 副标题（通常是 details 链接所在 td 里 <br> 之后或 class="subtitle" / 最后一行文字）
+    // 种子名所在单元格：主链接之后、<br> 之后的文字作为副标题
     let subtitle = '';
-    const subSpan = trBody.match(/class=["'][^"']*subtitle[^"']*["'][^>]*>([\s\S]*?)<\//i);
-    if (subSpan) {
-      subtitle = stripTags(subSpan[1]);
-    } else {
-      const nameTdMatch = trBody.match(/<td[^>]*class=["'][^"']*embedded[^"']*["'][^>]*>([\s\S]*?)<\/td>/i);
-      if (nameTdMatch) {
-        const parts = nameTdMatch[1].split(/<br\s*\/?>/i);
-        if (parts.length > 1) {
-          subtitle = stripTags(parts[parts.length - 1]);
-        }
-      }
-    }
+    const nameCell = chunk.slice(chunk.indexOf(linkM[0]));
+    const cellEnd = nameCell.search(/<\/td>/i);
+    const cell = cellEnd > 0 ? nameCell.slice(0, cellEnd) : '';
+    const brIdx = cell.search(/<br\s*\/?>/i);
+    if (brIdx > 0) subtitle = stripTags(cell.slice(brIdx));
 
-    // 分类
-    let categoryRaw = '';
-    const catImg = trBody.match(/<img[^>]+(?:alt|title)=["']([^"']+)["'][^>]*class=["'][^"']*cat|c_/i)
-      || trBody.match(/<a[^>]+href=["'][^"']*cat=\d+[^"']*["'][^>]*>[\s\S]*?(?:alt|title)=["']([^"']+)["']/i);
-    if (catImg) categoryRaw = decodeHtml(catImg[1]);
-
-    // 优惠标签
+    // 优惠：兼容 TJUPT（font class）与标准 NexusPHP（img pro_*）
     let promo = '';
-    if (/pro_free2up|2xfree/i.test(trBody)) promo = '2xFree';
-    else if (/pro_free\b|free\.gif|免费/i.test(trBody)) promo = 'Free';
-    else if (/pro_50pctdown2up/i.test(trBody)) promo = '2x50%';
-    else if (/pro_30pctdown/i.test(trBody)) promo = '30%';
-    else if (/pro_50pctdown/i.test(trBody)) promo = '50%';
-    else if (/pro_2up/i.test(trBody)) promo = '2x';
+    if (/twoupfree|pro_free2up/i.test(chunk)) promo = '2xFree';
+    else if (/class=["']free["']|pro_free\b/i.test(chunk)) promo = 'Free';
+    else if (/twouphalfdown|pro_50pctdown2up/i.test(chunk)) promo = '2x50%';
+    else if (/thirtypercent|pro_30pctdown/i.test(chunk)) promo = '30%';
+    else if (/halfdown|pro_50pctdown/i.test(chunk)) promo = '50%';
+    else if (/class=["']twoup["']|pro_2up/i.test(chunk)) promo = '2x';
 
-    const sticky = /sticky|置顶/i.test(trAttrs) || /class=["'][^"']*sticky/i.test(trBody);
+    const sticky = /sticky_bg|class=["']sticky_\d|alt=["']Sticky["']/i.test(chunk);
 
-    // 抓取所有 <td> 单元格提取时间、体积、做种数、下载数、完成数
-    const tds = [...trBody.matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/gi)].map((x) => stripTags(x[1]));
+    // torrentname 嵌套表结束后的 rowfollow 单元格：评论/时间/大小/做种/下载/完成/发布者
+    const tailIdx = chunk.indexOf('</table>', chunk.indexOf(linkM[0]));
+    const tail = tailIdx > 0 ? chunk.slice(tailIdx) : chunk;
+    const tds = [...tail.matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/gi)].map((x) => stripTags(x[1].replace(/<br\s*\/?>/gi, ' ')));
     let sizeBytes = 0;
     let sizeText = '未知';
     let seeders = null;
     let leechers = null;
     let snatched = null;
-    let publishedAt = Date.now();
-
-    // 找体积列（如 12.34 GB），紧接着通常是 seeders / leechers / snatched
+    const toInt = (v) => {
+      const n = parseInt(String(v || '').replace(/,/g, ''), 10);
+      return Number.isFinite(n) ? n : null;
+    };
     const sizeIdx = tds.findIndex((t) => /^[\d.,]+\s*(B|KB|MB|GB|TB|KiB|MiB|GiB|TiB)$/i.test(t));
     if (sizeIdx !== -1) {
-      sizeText = tds[sizeIdx];
-      sizeBytes = parseSizeToBytes(sizeText);
-      const toInt = (s) => {
-        if (!s) return null;
-        const n = parseInt(s.replace(/,/g, ''), 10);
-        return Number.isFinite(n) ? n : null;
-      };
+      sizeText = tds[sizeIdx].replace(/iB$/i, 'B');
+      sizeBytes = parseSizeToBytes(tds[sizeIdx]);
       seeders = toInt(tds[sizeIdx + 1]);
       leechers = toInt(tds[sizeIdx + 2]);
       snatched = toInt(tds[sizeIdx + 3]);
     }
 
-    // 尝试找时间（如 2026-12-09 22:10:00）
-    const dateMatch = trBody.match(/(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})/);
-    if (dateMatch) {
-      const ts = new Date(dateMatch[1].replace(' ', 'T') + '+08:00').getTime();
+    let publishedAt = Date.now();
+    const tailText = tds.join(' ');
+    const dateM = tailText.match(/(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})/) || chunk.match(/title=["'](\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})["']/);
+    if (dateM) {
+      const ts = new Date(`${dateM[1]}T${dateM[2]}+08:00`).getTime();
       if (Number.isFinite(ts)) publishedAt = ts;
     }
 
-    // 下载链接
-    const dlMatch = trBody.match(/href=["']([^"']*download\.php\?id=\d+[^"']*)["']/i);
-    const downloadUrl = dlMatch
-      ? (decodeHtml(dlMatch[1]).startsWith('http') ? decodeHtml(dlMatch[1]) : `${baseUrl}/${decodeHtml(dlMatch[1]).replace(/^\/+/, '')}`)
-      : `${baseUrl}/download.php?id=${torrentId}`;
+    const dlM = chunk.match(/href=["']([^"']*download\.php\?id=\d+[^"']*)["']/i);
+    const downloadUrl = dlM ? abs(decodeHtml(dlM[1])) : `${baseUrl}/download.php?id=${torrentId}`;
 
     items.push({
       id: `t-${torrentId}`,
@@ -343,6 +322,48 @@ export function parseNexusPhpHtml(html, siteUrl = 'https://tjupt.org', siteName 
   }
 
   return items;
+}
+
+/**
+ * 解析种子详情页：提取海报、简介、豆瓣评分、中文片名
+ */
+export function parseDetailHtml(html = '', siteUrl = 'https://tjupt.org') {
+  const s = String(html);
+  const start = s.search(/id=["']kdescr["']/);
+  const scope = start >= 0 ? s.slice(start, start + 60000) : '';
+  const base = siteUrl.replace(/\/+$/, '');
+  let poster = '';
+  for (const m of scope.matchAll(/<img\b[^>]*>/gi)) {
+    const tag = m[0];
+    const src = (tag.match(/\bdata-src=["']([^"']+)["']/i) || tag.match(/\bsrc=["']([^"']+)["']/i) || [])[1];
+    if (!src || /^\/?pic\/|\.svg(\?|$)|\.gif(\?|$)|smilies|attachments\/.*thumb/i.test(src)) continue;
+    poster = decodeHtml(src);
+    if (poster.startsWith('/')) poster = `${base}${poster}`;
+    if (/^https?:\/\//i.test(poster)) break;
+    poster = '';
+  }
+  const text = scope.replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, ' ');
+  const field = (re) => {
+    const m = text.match(re);
+    return m ? decodeHtml(m[1]).replace(/\s+/g, ' ').trim() : '';
+  };
+  const intro = field(/◎\s*简\s*介\s*([\s\S]{4,600}?)(?:\n|◎|$)/);
+  const rating = field(/◎\s*豆瓣评分\s*([0-9]\.[0-9])/) || field(/◎\s*IMDb评分\s*([0-9]\.[0-9])/);
+  const cnTitle = field(/◎\s*(?:译\s*名|片\s*名)\s*([^\n/]{1,40})/);
+  return { poster, intro: intro.slice(0, 220), rating, cnTitle };
+}
+
+/**
+ * 拆分 TJUPT 风格标题：[地区][中文名][英文原始标题]
+ */
+export function splitBracketTitle(title = '') {
+  const t = String(title).trim();
+  if (!/^(\[[^\]]+\])+$/.test(t)) return null;
+  const groups = [...t.matchAll(/\[([^\]]+)\]/g)].map((m) => m[1]);
+  if (groups.length === 3) return { region: groups[0], cnTitle: groups[1], rawTitle: groups[2] };
+  // 动漫等多段标题：取第一个含中文的段作为片名
+  const cn = groups.slice(1).find((g) => /[\u4e00-\u9fa5]/.test(g) && !/^\d{4}年/.test(g));
+  return cn ? { region: '', cnTitle: cn, rawTitle: t } : null;
 }
 
 /**

@@ -113,6 +113,7 @@ async function loadTorrents({ force = false, remoteSearch = '' } = {}) {
     renderBanner(data);
     renderCategories();
     renderList();
+    schedulePosterPoll(data.enriching, remoteSearch);
 
     if (force && data.newCount > 0) {
       showToast(`✨ 发现 ${data.newCount} 个新发布资源`);
@@ -125,6 +126,21 @@ async function loadTorrents({ force = false, remoteSearch = '' } = {}) {
     icon.classList.remove('spinning');
     $('refreshBtn').disabled = false;
   }
+}
+
+function schedulePosterPoll(enriching, remoteSearch) {
+  clearTimeout(schedulePosterPoll._t);
+  if (!enriching) return;
+  schedulePosterPoll._t = setTimeout(async () => {
+    try {
+      const params = new URLSearchParams();
+      if (remoteSearch) params.set('remoteSearch', remoteSearch);
+      const data = await api(`/api/torrents?${params.toString()}`);
+      appState.items = data.items || [];
+      renderList();
+      schedulePosterPoll(data.enriching, remoteSearch);
+    } catch {}
+  }, 4000);
 }
 
 function renderBanner(data) {
@@ -233,51 +249,45 @@ function renderList() {
     .map((item) => {
       const catCls = knownCats.has(item.category) ? `cat-${item.category}` : 'cat-默认';
       const isFree = /free/i.test(item.promo || '');
-      const coverStyle = item.poster ? `style="background-image:url('${escapeHtml(item.poster)}')"` : '';
-      const displayTitle = item.subtitle || item.title;
-      const rawTitle = item.subtitle ? item.title : '';
+      const mainTitle = item.displayTitle || item.subtitle || item.title;
+      const subTitle = item.rawTitle && item.rawTitle !== mainTitle ? item.rawTitle : (item.subtitle ? item.title : '');
       const tagsHtml = (item.tags || [])
+        .slice(0, 4)
         .map((t) => `<span class="media-tag t-${escapeHtml(t.kind)}">${escapeHtml(t.label)}</span>`)
         .join('');
-      const seedHtml = item.seeders !== null && item.seeders !== undefined
-        ? `<span>⬆ <strong>${item.seeders}</strong> / ⬇ ${item.leechers ?? 0}</span>`
+      const seedText = item.seeders !== null && item.seeders !== undefined ? `⬆${item.seeders} ⬇${item.leechers ?? 0}` : '';
+      const metaLine = [item.region, item.category, formatRelativeTime(item.publishedAt)].filter(Boolean).join(' · ');
+      const imgHtml = item.poster
+        ? `<img src="/api/img?u=${encodeURIComponent(item.poster)}" alt="" loading="lazy" referrerpolicy="no-referrer" onload="this.classList.add('loaded')" onerror="this.remove()" />`
         : '';
 
       return `
         <article class="card ${isFree ? 'is-free' : ''}" data-id="${escapeHtml(item.id)}">
-          <div class="card-cover ${catCls} ${item.poster ? 'has-poster' : ''}" ${coverStyle}>
-            <div class="cover-top">
-              <span class="cover-cat">${escapeHtml(item.category)}${item.sticky ? ' · 置顶' : ''}</span>
-              <div class="badges-right">
-                ${item.isNew ? '<span class="new-badge">NEW</span>' : ''}
-                ${item.rating ? `<span class="rating-badge">★ ${escapeHtml(item.rating)}</span>` : ''}
-                ${promoBadgeHtml(item.promo)}
-              </div>
+          <a class="poster" href="${escapeHtml(item.detailUrl || '#')}" target="_blank" rel="noopener">
+            <div class="poster-fallback ${catCls}">
+              <div class="fb-title">${escapeHtml(mainTitle)}</div>
+              <div class="fb-sub">${escapeHtml(item.category || '')}</div>
             </div>
-            <div class="cover-bottom">
-              <span>${escapeHtml(item.sourceName || '')}</span>
-              <span>${formatRelativeTime(item.publishedAt)}</span>
+            ${imgHtml}
+            ${item.intro ? `<div class="poster-intro">${escapeHtml(item.intro)}</div>` : ''}
+            <div class="poster-top">
+              <div class="left">${promoBadgeHtml(item.promo)}${item.isNew ? '<span class="new-badge">NEW</span>' : ''}</div>
+              <div class="right">${item.rating ? `<span class="rating-badge">★ ${escapeHtml(item.rating)}</span>` : ''}</div>
             </div>
-          </div>
+            <div class="poster-bottom">
+              <span>${escapeHtml(item.sizeText || '')}</span>
+              <span>${escapeHtml(seedText)}</span>
+            </div>
+          </a>
 
           <div class="card-body">
-            <div class="list-inline-badges">
-              <span class="media-tag">${escapeHtml(item.category)}</span>
-              ${promoBadgeHtml(item.promo)}
-              ${item.rating ? `<span class="media-tag">★ ${escapeHtml(item.rating)}</span>` : ''}
-            </div>
-            <a class="card-title-main" href="${escapeHtml(item.detailUrl || '#')}" target="_blank" rel="noopener">
-              ${escapeHtml(displayTitle)}
-            </a>
-            ${rawTitle ? `<div class="card-title-raw">${escapeHtml(rawTitle)}</div>` : ''}
+            <a class="card-title-main" href="${escapeHtml(item.detailUrl || '#')}" target="_blank" rel="noopener" title="${escapeHtml(item.title)}">${escapeHtml(mainTitle)}</a>
+            <div class="card-title-raw" title="${escapeHtml(subTitle)}">${escapeHtml(metaLine)}</div>
+            <div class="list-meta">${promoBadgeHtml(item.promo)}<span>💾 ${escapeHtml(item.sizeText || '')}</span>${seedText ? `<span>${escapeHtml(seedText)}</span>` : ''}${item.rating ? `<span>★ ${escapeHtml(item.rating)}</span>` : ''}</div>
             ${tagsHtml ? `<div class="tag-list">${tagsHtml}</div>` : ''}
           </div>
 
           <div class="card-foot">
-            <div class="meta-pills">
-              <span>💾 <strong>${escapeHtml(item.sizeText || '未知')}</strong></span>
-              ${seedHtml}
-            </div>
             <button class="btn btn-push ${item.pushed ? 'pushed' : ''}" data-push-id="${escapeHtml(item.id)}" type="button">
               ${item.pushed ? '✓ 已推送' : '🚀 推到 NAS'}
             </button>

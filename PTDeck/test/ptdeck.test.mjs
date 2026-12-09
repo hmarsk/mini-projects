@@ -8,7 +8,7 @@ import path from 'node:path';
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ptdeck-test-'));
 process.env.PTDECK_DATA_DIR = tmpDir;
 
-const { parseRssXml, parseNexusPhpHtml, extractMediaTags, mergeTorrents } = await import('../src/parser.mjs');
+const { parseRssXml, parseNexusPhpHtml, extractMediaTags, mergeTorrents, parseDetailHtml, splitBracketTitle } = await import('../src/parser.mjs');
 const { saveConfig, loadConfig, sanitizeConfigForClient } = await import('../src/config.mjs');
 const { createPTDeckServer } = await import('../src/server.mjs');
 
@@ -39,20 +39,19 @@ test('RSS XML 解析：正确提取标题、大小、Free 标记、下载链接�
 
 test('NexusPHP HTML 解析：提取优惠、体积、做种数/下载数、副标题', () => {
   const html = `
-  <table class="torrents">
-    <tr class="sticky_top">
-      <td><a href="?cat=401"><img alt="电影" class="c_movies" /></a></td>
-      <td class="embedded">
-        <a title="Interstellar.2014.2160p.DV.HDR" href="details.php?id=654321&amp;hit=1"><b>Interstellar</b></a>
-        <img class="pro_free2up" alt="2X Free" />
-        <br />星际穿越 | 国语/中英双字 | 豆瓣 9.4
-      </td>
-      <td><a href="download.php?id=654321">DL</a></td>
-      <td>2026-12-09 20:00:00</td>
-      <td>52.30 GB</td>
-      <td>215</td>
-      <td>38</td>
-      <td>1900</td>
+  <table class="torrents"><tr><td class="colhead">类型</td></tr>
+    <tr class="triple_sticky_bg"><td class="rowfollow nowrap" valign="middle"><a href="?cat=401"><img class="c_movies" src="pic/cattrans.gif" alt="电影" /></a></td>
+      <td class="rowfollow"><table class="torrentname"><tr><td class="embedded"><img class='sticky_3' alt='Sticky' /></td>
+        <td class="embedded"><a title="Interstellar.2014.2160p.DV.HDR" href="details.php?id=654321&amp;hit=1"><b>Interstellar</b></a><br />星际穿越 | 国语/中英双字 | 豆瓣 9.4</td>
+        <td class="embedded"><a href='/download.php?id=654321'>DL</a></td></tr>
+        <tr><td class='embedded' align='center'>[<font class='twoupfree'>2X免费</font>]</td></tr></table></td>
+      <td class="rowfollow"><a href="#">2</a></td>
+      <td class="rowfollow nowrap">2026-12-09<br />20:00:00</td>
+      <td class="rowfollow">52.30<br />GiB</td>
+      <td class="rowfollow"><b><a href="#">215</a></b></td>
+      <td class="rowfollow">38</td>
+      <td class="rowfollow"><a href="#"><b>1,900</b></a></td>
+      <td class="rowfollow">uploader</td>
     </tr>
   </table>`;
 
@@ -65,6 +64,8 @@ test('NexusPHP HTML 解析：提取优惠、体积、做种数/下载数、副�
   assert.equal(items[0].leechers, 38);
   assert.equal(items[0].snatched, 1900);
   assert.equal(items[0].rating, '9.4');
+  assert.equal(items[0].category, '电影');
+  assert.equal(items[0].sizeText, '52.30 GB');
   assert.ok(items[0].subtitle.includes('星际穿越'));
 });
 
@@ -84,6 +85,20 @@ test('媒体徽章提取与合并去重逻辑', () => {
   assert.equal(merged[0].promo, 'Free');
   assert.equal(merged[0].seeders, 42);
   assert.ok(merged[0].downloadUrl.includes('passkey=abc'));
+});
+
+test('详情页海报/简介提取 & TJUPT 标题拆分', () => {
+  const html = `<div id='kdescr'><img src="/pic/Infinity-1.2s-64px.svg" data-src="https://img9.doubanio.com/p1.webp" /><br />
+  ◎译 名 宝珠 / Taming<br />◎豆瓣评分 7.6/10<br />◎简 介 一个古装爱情故事。<br /></div>`;
+  const meta = parseDetailHtml(html);
+  assert.equal(meta.poster, 'https://img9.doubanio.com/p1.webp');
+  assert.equal(meta.cnTitle, '宝珠');
+  assert.equal(meta.rating, '7.6');
+  assert.equal(meta.intro, '一个古装爱情故事。');
+
+  const sp = splitBracketTitle('[大陆][宝珠][Taming.the.Husband.S01.2026.2160p.WEB-DL]');
+  assert.deepEqual(sp, { region: '大陆', cnTitle: '宝珠', rawTitle: 'Taming.the.Husband.S01.2026.2160p.WEB-DL' });
+  assert.equal(splitBracketTitle('[TV][mawen1250][青空][AIR][1080p]').cnTitle, '青空');
 });
 
 test('配置持久化与脱敏：支持 __KEEP__ 保留密码和已有 RSS', () => {
