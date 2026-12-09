@@ -64,7 +64,10 @@ export function saveConfig(patch) {
         if (!f) return null;
         const id = String(f.id || `rss-${idx + 1}`);
         const prev = existingById.get(id);
-        const url = f.url === '__KEEP__' ? (prev?.url || '') : String(f.url || '').trim();
+        const rawUrl = f.url === '__KEEP__' ? (prev?.url || '') : String(f.url || '').trim();
+        // 防止不小心粘贴两遍 URL 拼在一起
+        const dupIdx = rawUrl.indexOf('http', 8);
+        const url = dupIdx > 0 ? rawUrl.slice(0, dupIdx).trim() : rawUrl;
         if (!url) return null;
         return {
           id,
@@ -120,5 +123,5 @@ export function sanitizeConfigForClient(cfg) {
 
 export function maskPasskeyInUrl(url) {
   if (!url) return '';
-  return url.replace(/(passkey=)([^&]+)/i, '$1******');
+  return url.replace(/(passkey=)([^&]+)/gi, '$1******');
 }

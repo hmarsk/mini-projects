@@ -150,12 +150,27 @@ export function createPTDeckServer() {
     return parseRssXml(xml, feed);
   }
 
+  function extractCatParamsFromRss(cfg) {
+    const cats = new Set();
+    for (const feed of cfg.rssFeeds || []) {
+      const matches = String(feed.url || '').matchAll(/[?&](cat\d+)=1\b/gi);
+      for (const m of matches) cats.add(m[1].toLowerCase());
+    }
+    return [...cats];
+  }
+
   async function fetchSiteHtml(cfg, { search = '', page = 0, promoOnly = false } = {}) {
     const base = cfg.siteUrl.replace(/\/+$/, '');
     const params = new URLSearchParams();
     if (search) params.set('search', search);
     if (page > 0) params.set('page', String(page));
     if (promoOnly) params.set('spstate', '2'); // NexusPHP 标准: 2=Free
+    // 如果用户在 RSS 中限定了分类（如 cat401=1 / cat402=1），列表与翻页自动同步只抓这些分类
+    if (!search) {
+      for (const catKey of extractCatParamsFromRss(cfg)) {
+        params.set(catKey, '1');
+      }
+    }
     const url = `${base}/torrents.php${params.toString() ? `?${params.toString()}` : ''}`;
 
     const res = await fetch(url, {
