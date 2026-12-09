@@ -49,12 +49,14 @@ export function createPTDeckServer() {
   function decorate(item) {
     const split = splitBracketTitle(item.title);
     const meta = item.torrentId ? metaCache[item.torrentId] : null;
+    const cleanSubtitle = item.subtitle && !/^https?:\/\/\S+$/i.test(item.subtitle.trim()) ? item.subtitle : '';
     return {
       ...item,
+      subtitle: cleanSubtitle,
       displayTitle: split?.cnTitle || meta?.cnTitle || '',
       region: split?.region || '',
       rawTitle: split?.rawTitle || item.title,
-      episode: extractEpisodeLabel(item.title, item.subtitle, item.category),
+      episode: extractEpisodeLabel(item.title, cleanSubtitle, item.category),
       poster: item.poster || meta?.poster || '',
       intro: meta?.intro || '',
       rating: item.rating || meta?.rating || '',
@@ -341,21 +343,47 @@ export function createPTDeckServer() {
 
       if (pathname === '/api/torrents' && req.method === 'GET') {
         const force = urlObj.searchParams.get('refresh') === '1';
+        const page = Math.max(0, parseInt(urlObj.searchParams.get('page') || '0', 10) || 0);
         const remoteSearch = (urlObj.searchParams.get('remoteSearch') || '').trim();
         const cfg = loadConfig();
 
         // 如果用户明确发起站内实时搜索且配了 Cookie
         if (remoteSearch && cfg.siteCookie) {
           try {
-            const list = await fetchSiteHtml(cfg, { search: remoteSearch });
+            const list = await fetchSiteHtml(cfg, { search: remoteSearch, page });
             enrichMeta(list).catch(() => {});
             return sendJson(res, 200, {
               isDemo: false,
               isRemoteSearch: true,
               query: remoteSearch,
+              page,
+              hasMore: list.length >= 20,
               items: list.map(decorate),
               enriching: state.enriching,
               lastUpdated: Date.now(),
+              errors: [],
+              newCount: 0,
+            });
+          } catch (err) {
+            return sendJson(res, 502, { ok: false, error: err.message });
+          }
+        }
+
+        // 加载下一页（page >= 1），直接抓取站点对应页并合并进缓存
+        if (page > 0 && cfg.siteCookie) {
+          try {
+            const nextList = await fetchSiteHtml(cfg, { page });
+            const merged = mergeTorrents([state.items, nextList]);
+            state.items = merged.map((it) => ({ ...it, pushed: state.pushedIds.has(it.id) }));
+            enrichMeta(nextList).catch(() => {});
+            return sendJson(res, 200, {
+              isDemo: false,
+              page,
+              addedCount: nextList.length,
+              hasMore: nextList.length >= 20,
+              items: state.items.map(decorate),
+              enriching: state.enriching,
+              lastUpdated: state.lastUpdated || Date.now(),
               errors: [],
               newCount: 0,
             });
@@ -369,6 +397,8 @@ export function createPTDeckServer() {
           enrichMeta(data.items).catch(() => {});
           return sendJson(res, 200, {
             ...data,
+            page: 0,
+            hasMore: Boolean(cfg.siteCookie),
             items: data.items.map(decorate),
             enriching: state.enriching,
           });

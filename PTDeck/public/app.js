@@ -6,6 +6,8 @@ const appState = {
   isDemo: false,
   isRemoteSearch: false,
   remoteQuery: '',
+  currentPage: 0,
+  hasMore: false,
   qbStatus: null,
   filters: {
     q: '',
@@ -105,6 +107,8 @@ async function loadTorrents({ force = false, remoteSearch = '' } = {}) {
     appState.isDemo = Boolean(data.isDemo);
     appState.isRemoteSearch = Boolean(data.isRemoteSearch);
     appState.remoteQuery = data.query || '';
+    appState.currentPage = data.page || 0;
+    appState.hasMore = Boolean(data.hasMore);
 
     $('clearRemoteBtn').classList.toggle('hidden', !appState.isRemoteSearch);
     $('updateMeta').textContent = appState.isDemo
@@ -244,9 +248,13 @@ function renderList() {
   if (items.length === 0) {
     grid.innerHTML = '';
     $('emptyState').classList.remove('hidden');
+    $('loadMoreWrap').classList.add('hidden');
     return;
   }
   $('emptyState').classList.add('hidden');
+  $('loadMoreWrap').classList.toggle('hidden', appState.isDemo);
+  $('loadMoreBtn').classList.toggle('hidden', !appState.hasMore);
+  $('loadMoreBtn').textContent = `加载第 ${appState.currentPage + 2} 页更多资源`;
 
   const knownCats = new Set(['电影', '剧集', '动漫', '纪录片', '综艺']);
 
@@ -272,6 +280,11 @@ function renderList() {
         ? `<img src="/api/img?u=${encodeURIComponent(item.poster)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()" />`
         : '';
 
+      const cleanSub = item.subtitle && !/^https?:\/\/\S+$/i.test(item.subtitle.trim()) ? item.subtitle : '';
+      const subRowHtml = cleanSub
+        ? `<div class="card-subtitle" title="${escapeHtml(cleanSub)}">${escapeHtml(cleanSub)}</div>`
+        : `<div class="card-title-raw" title="${escapeHtml(subTitle)}">${escapeHtml(metaLine)}</div>`;
+
       return `
         <article class="card ${isFree ? 'is-free' : ''}" data-id="${escapeHtml(item.id)}">
           <a class="poster" href="${escapeHtml(item.detailUrl || '#')}" target="_blank" rel="noopener">
@@ -293,12 +306,12 @@ function renderList() {
 
           <div class="card-body">
             <a class="card-title-main" href="${escapeHtml(item.detailUrl || '#')}" target="_blank" rel="noopener" title="${escapeHtml(item.title)}">${escapeHtml(mainTitle)}${item.episode ? `<span class="ep-inline">${escapeHtml(item.episode)}</span>` : ''}</a>
-            ${item.subtitle ? `<div class="card-subtitle" title="${escapeHtml(item.subtitle)}">${escapeHtml(item.subtitle)}</div>` : `<div class="card-title-raw" title="${escapeHtml(subTitle)}">${escapeHtml(metaLine)}</div>`}
+            ${subRowHtml}
             <div class="peer-bar">
               ${peerHtml}
               <span class="peer-size">${escapeHtml(item.sizeText || '')}</span>
             </div>
-            ${tagsHtml ? `<div class="tag-list">${tagsHtml}</div>` : ''}
+            <div class="tag-list">${tagsHtml}</div>
           </div>
 
           <div class="card-foot">
@@ -450,6 +463,39 @@ function openQbDrawer() {
 /* ========== 事件绑定 ========== */
 function bindEvents() {
   $('refreshBtn').onclick = () => loadTorrents({ force: true });
+  $('bottomRefreshBtn').onclick = () => {
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    loadTorrents({ force: true });
+  };
+  $('backTopBtn').onclick = () => window.scrollTo({ top: 0, behavior: 'smooth' });
+  $('loadMoreBtn').onclick = async () => {
+    const btn = $('loadMoreBtn');
+    const nextPage = appState.currentPage + 1;
+    btn.disabled = true;
+    btn.textContent = `正在加载第 ${nextPage + 1} 页...`;
+    try {
+      const params = new URLSearchParams({ page: String(nextPage) });
+      if (appState.isRemoteSearch && appState.remoteQuery) params.set('remoteSearch', appState.remoteQuery);
+      const data = await api(`/api/torrents?${params.toString()}`);
+      if (appState.isRemoteSearch) {
+        const seen = new Set(appState.items.map((i) => i.id));
+        const extra = (data.items || []).filter((i) => !seen.has(i.id));
+        appState.items = [...appState.items, ...extra];
+      } else {
+        appState.items = data.items || appState.items;
+      }
+      appState.currentPage = nextPage;
+      appState.hasMore = Boolean(data.hasMore);
+      renderCategories();
+      renderList();
+      schedulePosterPoll(data.enriching, appState.isRemoteSearch ? appState.remoteQuery : '');
+      showToast(`已加载第 ${nextPage + 1} 页，当前共 ${appState.items.length} 条`);
+    } catch (err) {
+      showToast(`加载下一页失败：${err.message}`, 4000);
+    } finally {
+      btn.disabled = false;
+    }
+  };
   $('settingsBtn').onclick = openSettings;
   $('qbStatusBtn').onclick = () => { loadQbStatus().then(openQbDrawer); };
 

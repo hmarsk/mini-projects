@@ -35,6 +35,9 @@ test('RSS XML 解析：正确提取标题、大小、Free 标记、下载链接�
   assert.ok(items[0].tags.some((t) => t.label === '4K'));
   assert.ok(items[0].tags.some((t) => t.label === 'REMUX'));
   assert.ok(items[0].tags.some((t) => t.label === '中字'));
+
+  const urlDescXml = `<rss><channel><item><title>Test</title><description><![CDATA[https://tjupt.org/details.php?id=99]]></description></item></channel></rss>`;
+  assert.equal(parseRssXml(urlDescXml)[0].subtitle, '');
 });
 
 test('NexusPHP HTML 解析：提取优惠、体积、做种数/下载数、副标题', () => {

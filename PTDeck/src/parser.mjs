@@ -199,9 +199,9 @@ export function parseRssXml(xml, feedMeta = {}) {
     if (sizeInTitle && !sizeBytes) {
       sizeBytes = parseSizeToBytes(sizeInTitle[1]);
     }
-    // 有些 NexusPHP RSS 把副标题放在 title 末尾括号或 description 里
+    // 有些 NexusPHP RSS 把副标题放在 description 里，但 TJUPT 放的是纯详情页 URL，需过滤掉
     const descText = stripTags(descRaw);
-    if (!subtitle && descText && descText.length < 220 && descText !== rawTitle) {
+    if (!subtitle && descText && descText.length < 220 && descText !== rawTitle && !/^https?:\/\/\S+$/i.test(descText)) {
       subtitle = descText;
     }
 
