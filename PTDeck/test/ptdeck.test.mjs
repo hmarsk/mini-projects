@@ -87,14 +87,17 @@ test('媒体徽章提取与合并去重逻辑', () => {
   assert.ok(merged[0].downloadUrl.includes('passkey=abc'));
 });
 
-test('详情页海报/简介提取 & TJUPT 标题拆分', () => {
+test('详情页海报/简介/做种数提取 & TJUPT 标题拆分', () => {
   const html = `<div id='kdescr'><img src="/pic/Infinity-1.2s-64px.svg" data-src="https://img9.doubanio.com/p1.webp" /><br />
-  ◎译 名 宝珠 / Taming<br />◎豆瓣评分 7.6/10<br />◎简 介 一个古装爱情故事。<br /></div>`;
+  ◎译 名 宝珠 / Taming<br />◎豆瓣评分 7.6/10<br />◎简 介 一个古装爱情故事。<br /></div>
+  <div id="peercount"><b>12个做种者</b> | <b>3个下载者</b></div>`;
   const meta = parseDetailHtml(html);
   assert.equal(meta.poster, 'https://img9.doubanio.com/p1.webp');
   assert.equal(meta.cnTitle, '宝珠');
   assert.equal(meta.rating, '7.6');
   assert.equal(meta.intro, '一个古装爱情故事。');
+  assert.equal(meta.seeders, 12);
+  assert.equal(meta.leechers, 3);
 
   const sp = splitBracketTitle('[大陆][宝珠][Taming.the.Husband.S01.2026.2160p.WEB-DL]');
   assert.deepEqual(sp, { region: '大陆', cnTitle: '宝珠', rawTitle: 'Taming.the.Husband.S01.2026.2160p.WEB-DL' });

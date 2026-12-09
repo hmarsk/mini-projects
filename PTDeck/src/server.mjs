@@ -57,6 +57,8 @@ export function createPTDeckServer() {
       poster: item.poster || meta?.poster || '',
       intro: meta?.intro || '',
       rating: item.rating || meta?.rating || '',
+      seeders: item.seeders ?? meta?.seeders ?? null,
+      leechers: item.leechers ?? meta?.leechers ?? null,
       pushed: state.pushedIds.has(item.id),
     };
   }
@@ -64,7 +66,12 @@ export function createPTDeckServer() {
   async function enrichMeta(items) {
     const cfg = loadConfig();
     if (!cfg.siteCookie || state.enriching) return;
-    const todo = items.filter((i) => i.torrentId && !metaCache[i.torrentId]).slice(0, 60);
+    const todo = items.filter((i) => {
+      if (!i.torrentId) return false;
+      const m = metaCache[i.torrentId];
+      if (!m) return true;
+      return i.seeders === null && m.seeders === undefined;
+    }).slice(0, 60);
     if (todo.length === 0) return;
     state.enriching = true;
     const base = cfg.siteUrl.replace(/\/+$/, '');

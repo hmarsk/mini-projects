@@ -350,7 +350,13 @@ export function parseDetailHtml(html = '', siteUrl = 'https://tjupt.org') {
   const intro = field(/◎\s*简\s*介\s*([\s\S]{4,600}?)(?:\n|◎|$)/);
   const rating = field(/◎\s*豆瓣评分\s*([0-9]\.[0-9])/) || field(/◎\s*IMDb评分\s*([0-9]\.[0-9])/);
   const cnTitle = field(/◎\s*(?:译\s*名|片\s*名)\s*([^\n/]{1,40})/);
-  return { poster, intro: intro.slice(0, 220), rating, cnTitle };
+  const peerMatch = s.match(/id=["']peercount["'][^>]*>([\s\S]*?)<\/div>/i);
+  const peerText = peerMatch ? stripTags(peerMatch[1]) : '';
+  const seedM = peerText.match(/(\d+)\s*(?:个做种者|seeder)/i);
+  const leechM = peerText.match(/(\d+)\s*(?:个下载者|leecher)/i);
+  const seeders = seedM ? parseInt(seedM[1], 10) : null;
+  const leechers = leechM ? parseInt(leechM[1], 10) : null;
+  return { poster, intro: intro.slice(0, 220), rating, cnTitle, seeders, leechers };
 }
 
 /**

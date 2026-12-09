@@ -255,7 +255,13 @@ function renderList() {
         .slice(0, 4)
         .map((t) => `<span class="media-tag t-${escapeHtml(t.kind)}">${escapeHtml(t.label)}</span>`)
         .join('');
-      const seedText = item.seeders !== null && item.seeders !== undefined ? `⬆${item.seeders} ⬇${item.leechers ?? 0}` : '';
+      const hasPeers = item.seeders !== null && item.seeders !== undefined;
+      const upSvg = '<svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V3M4 7l4-4 4 4"/></svg>';
+      const downSvg = '<svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v10M4 9l4 4 4-4"/></svg>';
+      const sendSvg = '<svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2L7 9"/><path d="M14 2l-4.5 12-2.5-5-5-2.5L14 2z"/></svg>';
+      const peerHtml = hasPeers
+        ? `<span class="peer-nums"><span class="peer-up" title="做种/上传人数">${upSvg}${item.seeders}</span><span class="peer-down" title="下载人数">${downSvg}${item.leechers ?? 0}</span></span>`
+        : `<span class="peer-nums muted">人数同步中</span>`;
       const metaLine = [item.region, item.category, formatRelativeTime(item.publishedAt)].filter(Boolean).join(' · ');
       const imgHtml = item.poster
         ? `<img src="/api/img?u=${encodeURIComponent(item.poster)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()" />`
@@ -276,20 +282,23 @@ function renderList() {
             </div>
             <div class="poster-bottom">
               <span>${escapeHtml(item.sizeText || '')}</span>
-              <span>${escapeHtml(seedText)}</span>
+              <span>${hasPeers ? `↑${item.seeders} ↓${item.leechers ?? 0}` : ''}</span>
             </div>
           </a>
 
           <div class="card-body">
             <a class="card-title-main" href="${escapeHtml(item.detailUrl || '#')}" target="_blank" rel="noopener" title="${escapeHtml(item.title)}">${escapeHtml(mainTitle)}</a>
             <div class="card-title-raw" title="${escapeHtml(subTitle)}">${escapeHtml(metaLine)}</div>
-            <div class="list-meta">${promoBadgeHtml(item.promo)}<span>💾 ${escapeHtml(item.sizeText || '')}</span>${seedText ? `<span>${escapeHtml(seedText)}</span>` : ''}${item.rating ? `<span>★ ${escapeHtml(item.rating)}</span>` : ''}</div>
+            <div class="peer-bar">
+              ${peerHtml}
+              <span class="peer-size">${escapeHtml(item.sizeText || '')}</span>
+            </div>
             ${tagsHtml ? `<div class="tag-list">${tagsHtml}</div>` : ''}
           </div>
 
           <div class="card-foot">
             <button class="btn btn-push ${item.pushed ? 'pushed' : ''}" data-push-id="${escapeHtml(item.id)}" type="button">
-              ${item.pushed ? '✓ 已推送' : '🚀 推到 NAS'}
+              ${item.pushed ? '✓ 已推送' : `${sendSvg}<span>推到 NAS</span>`}
             </button>
           </div>
         </article>
