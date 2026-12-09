@@ -150,13 +150,16 @@ export function createPTDeckServer() {
     return parseRssXml(xml, feed);
   }
 
-  function extractCatParamsFromRss(cfg) {
-    const cats = new Set();
-    for (const feed of cfg.rssFeeds || []) {
-      const matches = String(feed.url || '').matchAll(/[?&](cat\d+)=1\b/gi);
-      for (const m of matches) cats.add(m[1].toLowerCase());
+  function extractCatIds(cfg) {
+    const ids = new Set();
+    if (Array.isArray(cfg.siteCategories)) {
+      for (const id of cfg.siteCategories) if (/^\d+$/.test(String(id))) ids.add(String(id));
     }
-    return [...cats];
+    for (const feed of cfg.rssFeeds || []) {
+      const matches = String(feed.url || '').matchAll(/[?&]cat(\d+)=1\b/gi);
+      for (const m of matches) ids.add(m[1]);
+    }
+    return [...ids];
   }
 
   async function fetchSiteHtml(cfg, { search = '', page = 0, promoOnly = false } = {}) {
@@ -165,10 +168,10 @@ export function createPTDeckServer() {
     if (search) params.set('search', search);
     if (page > 0) params.set('page', String(page));
     if (promoOnly) params.set('spstate', '2'); // NexusPHP 标准: 2=Free
-    // 如果用户在 RSS 中限定了分类（如 cat401=1 / cat402=1），列表与翻页自动同步只抓这些分类
+    // 兼容 TJUPT 网页版分类筛选参数：cat[]=401&cat[]=402
     if (!search) {
-      for (const catKey of extractCatParamsFromRss(cfg)) {
-        params.set(catKey, '1');
+      for (const catId of extractCatIds(cfg)) {
+        params.append('cat[]', catId);
       }
     }
     const url = `${base}/torrents.php${params.toString() ? `?${params.toString()}` : ''}`;
