@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -19,6 +20,8 @@ export const DEFAULT_CONFIG = {
   qbCategory: '',
   qbTags: 'PTDeck',
   qbSavePath: '',
+  accessPassword: '',
+  authSecret: '',
   refreshMinutes: 10,
   autoRefresh: true,
 };
@@ -91,6 +94,12 @@ export function saveConfig(patch) {
   if (typeof patch.qbCategory === 'string') next.qbCategory = patch.qbCategory.trim();
   if (typeof patch.qbTags === 'string') next.qbTags = patch.qbTags.trim();
   if (typeof patch.qbSavePath === 'string') next.qbSavePath = patch.qbSavePath.trim();
+  if (typeof patch.accessPassword === 'string' && patch.accessPassword !== '__KEEP__') {
+    next.accessPassword = patch.accessPassword.trim();
+  }
+  if (!next.authSecret) {
+    next.authSecret = crypto.randomBytes(32).toString('hex');
+  }
   if (patch.refreshMinutes !== undefined) {
     const n = Number(patch.refreshMinutes);
     next.refreshMinutes = Number.isFinite(n) ? Math.min(120, Math.max(2, Math.round(n))) : 10;
@@ -121,6 +130,7 @@ export function sanitizeConfigForClient(cfg) {
     qbCategory: cfg.qbCategory,
     qbTags: cfg.qbTags,
     qbSavePath: cfg.qbSavePath,
+    hasAccessPassword: Boolean(process.env.PTDECK_ACCESS_PASS || cfg.accessPassword),
     refreshMinutes: cfg.refreshMinutes,
     autoRefresh: cfg.autoRefresh,
     isConfigured: Boolean(cfg.siteCookie || cfg.rssFeeds.length > 0),

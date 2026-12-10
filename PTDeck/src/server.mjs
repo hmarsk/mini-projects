@@ -340,6 +340,46 @@ export function createPTDeckServer() {
     res.end(JSON.stringify(data));
   }
 
+  const SESSION_COOKIE = 'ptdeck_session';
+  const SESSION_TTL_SEC = 30 * 24 * 3600;
+  let fallbackSecret = crypto.randomBytes(32).toString('hex');
+
+  function getActivePassword(cfg) {
+    return (process.env.PTDECK_ACCESS_PASS || cfg.accessPassword || '').trim();
+  }
+
+  function getAuthSecret(cfg) {
+    return cfg.authSecret || fallbackSecret;
+  }
+
+  function signSession(cfg) {
+    const exp = Math.floor(Date.now() / 1000) + SESSION_TTL_SEC;
+    const payload = `${exp}`;
+    const sig = crypto.createHmac('sha256', getAuthSecret(cfg)).update(`${payload}:${getActivePassword(cfg)}`).digest('hex');
+    return `${payload}.${sig}`;
+  }
+
+  function verifySession(req, cfg) {
+    const pwd = getActivePassword(cfg);
+    if (!pwd) return true;
+    const cookieHeader = req.headers.cookie || '';
+    const m = cookieHeader.match(new RegExp(`(?:^|;\\s*)${SESSION_COOKIE}=([^;]+)`));
+    if (!m) return false;
+    const [expStr, sig] = m[1].split('.');
+    const exp = Number(expStr);
+    if (!exp || !sig || exp < Math.floor(Date.now() / 1000)) return false;
+    const expected = crypto.createHmac('sha256', getAuthSecret(cfg)).update(`${expStr}:${pwd}`).digest('hex');
+    const a = Buffer.from(sig, 'utf8');
+    const b = Buffer.from(expected, 'utf8');
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
+
+  function checkPasswordEqual(input, expected) {
+    const a = crypto.createHash('sha256').update(String(input || '')).digest();
+    const b = crypto.createHash('sha256').update(String(expected || '')).digest();
+    return crypto.timingSafeEqual(a, b);
+  }
+
   const server = http.createServer(async (req, res) => {
     try {
       const urlObj = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
@@ -348,6 +388,46 @@ export function createPTDeckServer() {
       // API 路由
       if (pathname === '/api/health' && req.method === 'GET') {
         return sendJson(res, 200, { ok: true, version: '1.0.0', uptime: Math.round(process.uptime()) });
+      }
+
+      if (pathname === '/api/auth/status' && req.method === 'GET') {
+        const cfg = loadConfig();
+        const enabled = Boolean(getActivePassword(cfg));
+        return sendJson(res, 200, { enabled, authenticated: !enabled || verifySession(req, cfg) });
+      }
+
+      if (pathname === '/api/auth/login' && req.method === 'POST') {
+        const cfg = loadConfig();
+        const pwd = getActivePassword(cfg);
+        if (!pwd) return sendJson(res, 200, { ok: true });
+        const body = await readJsonBody(req);
+        if (!checkPasswordEqual(body.password, pwd)) {
+          return sendJson(res, 401, { ok: false, error: '访问密码错误' });
+        }
+        const token = signSession(cfg);
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Set-Cookie': `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_TTL_SEC}`,
+          'Cache-Control': 'no-store',
+        });
+        return res.end(JSON.stringify({ ok: true }));
+      }
+
+      if (pathname === '/api/auth/logout' && req.method === 'POST') {
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Set-Cookie': `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`,
+          'Cache-Control': 'no-store',
+        });
+        return res.end(JSON.stringify({ ok: true }));
+      }
+
+      // 除白名单外，其余所有 /api/* 路由在开启密码后强制校验登录态
+      if (pathname.startsWith('/api/')) {
+        const cfg = loadConfig();
+        if (!verifySession(req, cfg)) {
+          return sendJson(res, 401, { ok: false, needAuth: true, error: '请先输入访问密码' });
+        }
       }
 
       if (pathname === '/api/config' && req.method === 'GET') {
@@ -360,7 +440,16 @@ export function createPTDeckServer() {
         // 清理旧缓存以便立即按新配置拉取
         state.lastUpdated = 0;
         scheduleBackgroundRefresh();
-        return sendJson(res, 200, { ok: true, config: sanitizeConfigForClient(saved) });
+        const headers = {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+        };
+        // 如果刚刚设置了新的访问密码，自动为当前浏览器签发会话 Cookie，避免自己被踢出
+        if (getActivePassword(saved)) {
+          headers['Set-Cookie'] = `${SESSION_COOKIE}=${signSession(saved)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_TTL_SEC}`;
+        }
+        res.writeHead(200, headers);
+        return res.end(JSON.stringify({ ok: true, config: sanitizeConfigForClient(saved) }));
       }
 
       if (pathname === '/api/img' && req.method === 'GET') {

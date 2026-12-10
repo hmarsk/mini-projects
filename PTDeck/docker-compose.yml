@@ -10,3 +10,17 @@ services:
     environment:
       - TZ=Asia/Shanghai
       - PORT=8795
+      # 可选：也可以直接通过环境变量设置外网访问密码
+      # - PTDECK_ACCESS_PASS=your-strong-password
+
+  # 可选：Cloudflare Tunnel 穿透（填好 CF_TUNNEL_TOKEN 后执行 docker compose --profile tunnel up -d）
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: ptdeck-tunnel
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      - TUNNEL_TOKEN=${CF_TUNNEL_TOKEN}
+    depends_on:
+      - ptdeck

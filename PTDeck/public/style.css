@@ -878,6 +878,54 @@ html, body {
   background: var(--primary);
 }
 
+/* 外网密码锁 */
+.auth-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: rgba(245, 246, 250, 0.88);
+  backdrop-filter: blur(18px);
+}
+.auth-card {
+  width: 100%;
+  max-width: 360px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  padding: 28px 24px 24px;
+  box-shadow: 0 24px 60px rgba(15, 23, 42, 0.14);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  text-align: center;
+}
+.auth-logo {
+  width: 52px;
+  height: 52px;
+  border-radius: 16px;
+  display: grid;
+  place-items: center;
+  font-size: 26px;
+  background: linear-gradient(135deg, #2563eb, #4f46e5);
+  box-shadow: 0 8px 20px rgba(37, 99, 235, 0.28);
+}
+.auth-card h2 { margin: 4px 0 0; font-size: 18px; }
+.auth-card p { margin: 0 0 6px; }
+.auth-card input {
+  width: 100%;
+  padding: 11px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  font-size: 14px;
+  outline: none;
+}
+.auth-card input:focus { border-color: var(--primary); }
+.auth-error { color: var(--red); font-size: 13px; }
+
 /* Toast */
 .toast {
   position: fixed;

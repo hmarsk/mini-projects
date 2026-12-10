@@ -161,6 +161,30 @@ test('HTTP 服务接口联调：健康检查、页面渲染、配置与演示数
     const torrents = await fetch(`${base}/api/torrents`).then((r) => r.json());
     assert.equal(torrents.isDemo, true);
     assert.ok(torrents.items.length >= 4);
+
+    // 开启外网访问密码后，未登录应返回 401，登录后带 Cookie 可正常访问
+    saveConfig({ accessPassword: 'test-pass-123' });
+    const unauth = await fetch(`${base}/api/torrents`);
+    assert.equal(unauth.status, 401);
+
+    const badLogin = await fetch(`${base}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'wrong' }),
+    });
+    assert.equal(badLogin.status, 401);
+
+    const okLogin = await fetch(`${base}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'test-pass-123' }),
+    });
+    assert.equal(okLogin.status, 200);
+    const cookie = (okLogin.headers.get('set-cookie') || '').split(';')[0];
+    assert.ok(cookie.startsWith('ptdeck_session='));
+
+    const authed = await fetch(`${base}/api/torrents`, { headers: { Cookie: cookie } });
+    assert.equal(authed.status, 200);
   } finally {
     server.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

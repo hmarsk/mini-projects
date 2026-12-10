@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+SC:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/style.css?v=7" />
+  <link rel="stylesheet" href="/style.css?v=8" />
 </head>
 <body>
   <!-- 顶部导航 -->
@@ -31,6 +31,7 @@
           <span>刷新</span>
         </button>
         <button id="settingsBtn" class="btn btn-primary" type="button">⚙ 配置源</button>
+        <button id="logoutBtn" class="btn btn-ghost hidden" type="button" title="退出登录">锁定</button>
       </div>
     </div>
   </header>
@@ -216,6 +217,14 @@
             <button id="testQbBtn" class="btn btn-soft" type="button">🔌 测试连接 NAS qB</button>
             <span id="testQbMsg" class="muted"></span>
           </div>
+
+          <hr style="border:none;border-top:1px solid var(--border);margin:4px 0" />
+
+          <label class="field">
+            <span>外网访问密码（配置 Cloudflare Tunnel 穿透前强烈建议设置）</span>
+            <input id="cfgAccessPass" type="password" placeholder="设置后外网访问需输入此密码；留空保持不变" />
+            <small id="accessPassHint" class="field-hint"></small>
+          </label>
         </div>
 
         <div class="modal-foot">
@@ -226,9 +235,21 @@
     </div>
   </div>
 
+  <!-- 外网访问密码锁 -->
+  <div id="authGate" class="auth-gate hidden" role="dialog" aria-modal="true">
+    <form id="authForm" class="auth-card">
+      <div class="auth-logo">🎬</div>
+      <h2>PTDeck 已启用访问保护</h2>
+      <p class="muted">请输入访问密码以解锁你的个人找片看板</p>
+      <input id="authPasswordInput" type="password" placeholder="输入访问密码" autocomplete="current-password" required />
+      <div id="authError" class="auth-error hidden"></div>
+      <button id="authSubmitBtn" class="btn btn-primary" type="submit" style="width:100%;padding:10px">解锁进入</button>
+    </form>
+  </div>
+
   <!-- Toast 通知 -->
   <div id="toast" class="toast hidden"></div>
 
-  <script src="/app.js?v=7"></script>
+  <script src="/app.js?v=8"></script>
 </body>
 </html>

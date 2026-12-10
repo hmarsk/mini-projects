@@ -75,8 +75,17 @@ async function api(path, options = {}) {
     ...options,
   });
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && data.needAuth) {
+    showAuthGate();
+    throw new Error(data.error || '请先输入访问密码');
+  }
   if (!res.ok) throw new Error(data.error || `请求失败 (${res.status})`);
   return data;
+}
+
+function showAuthGate() {
+  $('authGate').classList.remove('hidden');
+  setTimeout(() => $('authPasswordInput').focus(), 50);
 }
 
 async function loadConfig() {
@@ -402,6 +411,8 @@ function openSettings() {
   $('cfgQbTags').value = cfg.qbTags || 'PTDeck';
   $('cfgQbCategory').value = cfg.qbCategory || '';
   $('cfgQbSavePath').value = cfg.qbSavePath || '';
+  $('cfgAccessPass').value = '';
+  $('accessPassHint').textContent = cfg.hasAccessPassword ? '✓ 已开启外网访问密码保护（留空保持不变）' : '当前未设密码，暴露到公网前建议设置';
   $('testQbMsg').textContent = '';
 
   appState.catDraft = new Set(cfg.siteCategories && cfg.siteCategories.length ? cfg.siteCategories : ['401', '402']);
@@ -643,6 +654,7 @@ function bindEvents() {
         qbTags: $('cfgQbTags').value.trim(),
         qbCategory: $('cfgQbCategory').value.trim(),
         qbSavePath: $('cfgQbSavePath').value.trim(),
+        accessPassword: $('cfgAccessPass').value.trim() || '__KEEP__',
       };
 
       // 保留已有 RSS（用 __KEEP__），同时支持新增、编辑与删除
@@ -666,14 +678,54 @@ function bindEvents() {
       btn.disabled = false;
     }
   };
+  $('logoutBtn').onclick = async () => {
+    await api('/api/auth/logout', { method: 'POST' });
+    $('logoutBtn').classList.add('hidden');
+    showAuthGate();
+  };
+
+  $('authForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const errBox = $('authError');
+    errBox.classList.add('hidden');
+    $('authSubmitBtn').disabled = true;
+    try {
+      await api('/api/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ password: $('authPasswordInput').value }),
+      });
+      $('authPasswordInput').value = '';
+      $('authGate').classList.add('hidden');
+      $('logoutBtn').classList.remove('hidden');
+      await bootstrapApp();
+    } catch (err) {
+      errBox.textContent = err.message || '密码错误';
+      errBox.classList.remove('hidden');
+    } finally {
+      $('authSubmitBtn').disabled = false;
+    }
+  };
+}
+
+async function bootstrapApp() {
+  await loadConfig();
+  $('logoutBtn').classList.toggle('hidden', !appState.config?.hasAccessPassword);
+  await Promise.all([loadTorrents(), loadQbStatus()]);
 }
 
 async function init() {
   bindEvents();
-  await loadConfig();
-  await Promise.all([loadTorrents(), loadQbStatus()]);
+  const auth = await api('/api/auth/status');
+  if (auth.enabled && !auth.authenticated) {
+    showAuthGate();
+  } else {
+    $('logoutBtn').classList.toggle('hidden', !auth.enabled);
+    await bootstrapApp();
+  }
   // 每 30 秒静默刷新一次 qB 速率
-  setInterval(loadQbStatus, 30000);
+  setInterval(() => {
+    if ($('authGate').classList.contains('hidden')) loadQbStatus();
+  }, 30000);
 }
 
 init();
