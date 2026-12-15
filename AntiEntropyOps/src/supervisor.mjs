@@ -119,7 +119,7 @@ export class ServiceSupervisor {
     return args;
   }
 
-  startService(id) {
+  startService(id, source = 'boot') {
     const svc = this.bus.state.services[id];
     const rt = this.bus.state.runtime[id];
     if (!svc || !rt) return false;
@@ -148,12 +148,14 @@ export class ServiceSupervisor {
       windowsHide: true,
     });
 
+    const childStartedAt = Date.now();
     this.children.set(id, child);
     rt.status = 'running';
     rt.pid = child.pid;
-    rt.startedAt = Date.now();
+    rt.startedAt = childStartedAt;
     rt.lastError = '';
-    this.bus.appendLog(id, `Started PID=${child.pid}`);
+    this.bus.recordLifecycle(id, { type: 'start', source, pid: child.pid });
+    this.bus.appendLog(id, `[LIFECYCLE] start pid=${child.pid} source=${source}`);
 
     const onChunk = (prefix) => (buf) => {
       const lines = buf.toString('utf8').split(/\r?\n/);
@@ -165,27 +167,44 @@ export class ServiceSupervisor {
     child.stderr?.on('data', onChunk('[ERR] '));
 
     child.on('exit', (code, signal) => {
-      if (this.children.get(id) === child) this.children.delete(id);
+      const isActive = this.children.get(id) === child;
+      const uptimeSec = Number(((Date.now() - childStartedAt) / 1000).toFixed(1));
+      this.bus.recordLifecycle(id, {
+        type: 'exit',
+        source: isActive ? 'unexpected' : 'replaced',
+        pid: child.pid,
+        code,
+        signal: signal || 'none',
+        uptimeSec,
+      });
+      this.bus.appendLog(id, `[LIFECYCLE] exit pid=${child.pid} uptime=${uptimeSec}s code=${code} signal=${signal || 'none'} active=${isActive}`);
+
+      // 旧进程迟到的 exit 回调绝不能覆盖新进程 pid/status 或误触发自愈重启
+      if (!isActive) {
+        this.bus.save();
+        return;
+      }
+
+      this.children.delete(id);
       rt.pid = null;
-      this.bus.appendLog(id, `Exited code=${code} signal=${signal || 'none'}`);
       if (this.stopping || svc.knobs?.enabled === false) {
         rt.status = 'stopped';
         this.bus.save();
         return;
       }
-      this._scheduleRestart(id, `process exited (code=${code})`);
+      this._scheduleRestart(id, `process exited (code=${code}, uptime=${uptimeSec}s)`);
     });
 
     child.on('error', (err) => {
-      rt.lastError = err.message;
-      this.bus.appendLog(id, `Spawn error: ${err.message}`);
+      if (this.children.get(id) === child) rt.lastError = err.message;
+      this.bus.appendLog(id, `Spawn error (pid=${child.pid || '-'}): ${err.message}`);
     });
 
     this.bus.save();
     return true;
   }
 
-  async stopService(id) {
+  async stopService(id, reason = 'stop') {
     const timer = this.restartTimers.get(id);
     if (timer) {
       clearTimeout(timer);
@@ -195,11 +214,16 @@ export class ServiceSupervisor {
     this.children.delete(id);
     const rt = this.bus.state.runtime[id];
     const pid = child?.pid || rt?.pid;
-    if (pid) await killProcessTree(pid);
+    if (pid) {
+      await killProcessTree(pid);
+      // 给 Windows 短暂时间释放监听端口，防止紧接着重启撞上 EADDRINUSE
+      await new Promise((r) => setTimeout(r, 350));
+    }
     if (rt) {
       rt.pid = null;
       rt.status = 'stopped';
-      this.bus.appendLog(id, 'Stopped cleanly');
+      this.bus.recordLifecycle(id, { type: 'stop', source: reason, pid: pid || null });
+      this.bus.appendLog(id, `[LIFECYCLE] stop pid=${pid || '-'} reason=${reason}`);
     }
     this.bus.save();
   }
@@ -235,9 +259,9 @@ export class ServiceSupervisor {
       rt.consecutiveFails = 0;
       this.bus.appendLog(id, `Restart requested (${reason})`);
     }
-    await this.stopService(id);
+    await this.stopService(id, `restart:${reason}`);
     if (svc && svc.knobs?.enabled !== false) {
-      this.startService(id);
+      this.startService(id, reason);
     }
   }
 
@@ -272,7 +296,7 @@ export class ServiceSupervisor {
     const timer = setTimeout(() => {
       this.restartTimers.delete(id);
       if (!this.stopping && svc.knobs?.enabled !== false) {
-        this.startService(id);
+        this.startService(id, `auto-heal:${reason}`);
       }
     }, delay);
     if (typeof timer.unref === 'function') timer.unref();

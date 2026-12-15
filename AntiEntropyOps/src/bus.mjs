@@ -9,6 +9,7 @@ export const DATA_DIR = process.env.AEOPS_DATA_DIR || path.resolve(__dirname, '.
 export const STATE_PATH = path.join(DATA_DIR, 'daemon.state.json');
 
 const MAX_LOG_LINES = 80;       // 单服务定长日志环（防爆盘与内存膨胀）
+const MAX_LIFECYCLE_EVENTS = 20;// 单服务定长结构化生命周期事件环
 const MAX_PROPOSALS = 30;       // G-1/G-2/G-3 周期记录定长上限
 const MAX_COGNITION_RULES = 20; // G-4 自认知先验定长上限
 const MAX_METRICS_WINDOW = 30;  // 单服务健康采样滑动窗口
@@ -203,8 +204,11 @@ export class StateBusG {
           lastLatencyMs: null,
           lastError: '',
           metrics: [],       // sliding window { ok, ms, at }
+          lifecycle: [],     // structured lifecycle events { type, source, pid, code, signal, uptimeSec, at }
           logs: [],          // ring buffer
         };
+      } else if (!Array.isArray(this.state.runtime[id].lifecycle)) {
+        this.state.runtime[id].lifecycle = [];
       }
     }
   }
@@ -234,6 +238,16 @@ export class StateBusG {
     const stamp = new Date().toISOString().slice(11, 19);
     rt.logs.push(`[${stamp}] ${text.slice(0, 300)}`);
     if (rt.logs.length > MAX_LOG_LINES) rt.logs.splice(0, rt.logs.length - MAX_LOG_LINES);
+  }
+
+  recordLifecycle(serviceId, event) {
+    this._ensureRuntimeSlots();
+    const rt = this.state.runtime[serviceId];
+    if (!rt) return;
+    rt.lifecycle.push({ ...event, at: Date.now() });
+    if (rt.lifecycle.length > MAX_LIFECYCLE_EVENTS) {
+      rt.lifecycle.splice(0, rt.lifecycle.length - MAX_LIFECYCLE_EVENTS);
+    }
   }
 
   recordHealth(serviceId, { ok, ms, error = '' }) {

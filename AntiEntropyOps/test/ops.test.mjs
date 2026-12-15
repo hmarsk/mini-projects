@@ -184,6 +184,38 @@ test('MCP stdio 探活：真实握手校验 mcp-multi-llm 与 mcp-codex 工具�
   assert.equal(rtCodex.status, 'standby');
   assert.equal(rtCodex.lastHealthOk, true);
   assert.ok(rtCodex.tools.includes('codex_exec'));
+});
 
-  fs.rmSync(tmpDir, { recursive: true, force: true });
+test('生命周期追踪与重启竞态修复：restart 不被旧进程 exit 覆盖 pid', async () => {
+  const bus = new StateBusG(path.join(tmpDir, 'bus7.json'));
+  bus.state.services.sleeper = {
+    id: 'sleeper',
+    name: 'Test Sleeper',
+    command: process.execPath,
+    args: ['-e', 'setInterval(()=>{}, 1000)'],
+    cwd: process.cwd(),
+    healthUrl: '',
+    knobs: { enabled: true, healthIntervalMs: 60000, healthTimeoutMs: 4000, restartBackoffMs: 3000, maxRestartsPer10m: 5 },
+  };
+  bus._ensureRuntimeSlots();
+
+  const sup = new ServiceSupervisor(bus);
+  try {
+    sup.startService('sleeper', 'boot');
+    const firstPid = bus.state.runtime.sleeper.pid;
+    assert.ok(firstPid > 0);
+
+    await sup.restartService('sleeper', 'proposal:test');
+    await new Promise((r) => setTimeout(r, 250));
+
+    const rt = bus.state.runtime.sleeper;
+    assert.equal(rt.status, 'running');
+    assert.ok(rt.pid > 0 && rt.pid !== firstPid, 'restart 后必须保留新进程 PID 不被旧进程覆盖');
+    assert.equal(rt.totalRestarts, 0, '人工/提案正常重启不应误触发异常自愈计数');
+    assert.ok(rt.lifecycle.some((e) => e.type === 'start' && e.source === 'proposal:test'));
+    assert.ok(rt.lifecycle.some((e) => e.type === 'stop' && e.source === 'restart:proposal:test'));
+  } finally {
+    await sup.stopService('sleeper', 'test-cleanup');
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

@@ -25,6 +25,7 @@ const AI_TIMEOUT_MS = Number(process.env.AEOPS_AI_TIMEOUT_MS || 90000);
 
 function buildDiagnosisPrompt({ svc, rt, cognition, reason }) {
   const recentLogs = (rt.logs || []).slice(-35).join('\n') || '(无日志)';
+  const lifecycleText = (rt.lifecycle || []).slice(-10).map((e) => JSON.stringify(e)).join('\n') || '(无)';
   const dismissed = (cognition.dismissedPatterns || []).map((d) => `${d.patternKey}: ${d.reason}`).join('; ') || '无';
   const playbooks = (cognition.provenPlaybooks || []).map((p) => p.title).join('; ') || '无';
 
@@ -42,6 +43,9 @@ G-4 历史自认知先验：
 - 摘要: ${cognition.summary || '无'}
 - 已固化先验: ${playbooks}
 - 人工驳回免打扰边界: ${dismissed}
+
+最近结构化生命周期事件（最多 10 条）：
+${lifecycleText}
 
 最近定长日志（最多 35 行）：
 ${recentLogs}
