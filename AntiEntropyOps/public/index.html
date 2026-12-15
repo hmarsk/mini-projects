@@ -3,269 +3,412 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>AntiEntropyOps · 反熵增双循环与 RSI 全链路可视化中枢</title>
+  <title>反熵增守护中枢 · AntiEntropyOps</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+SC:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <style>
     :root {
-      --bg:#07090f; --bg2:#0c101b; --card:#101523; --card-hi:#141b2d;
-      --border:#1e2940; --border-hi:#2d3d5e;
-      --text:#eef2fb; --muted:#8c9cb8; --dim:#62718c;
-      --ok:#10b981; --cyan:#06b6d4; --amber:#f59e0b; --purple:#8b5cf6; --err:#ef4444; --blue:#3b82f6;
+      --bg: #09090b;
+      --surface: #111216;
+      --surface-2: #16181f;
+      --surface-hover: #1b1e27;
+      --border: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.14);
+      --text: #fafafa;
+      --text-2: #a1a1aa;
+      --text-3: #71717a;
+      --accent: #6366f1;
+      --accent-soft: rgba(99, 102, 241, 0.14);
+      --ok: #10b981;
+      --ok-soft: rgba(16, 185, 129, 0.12);
+      --warn: #f59e0b;
+      --warn-soft: rgba(245, 158, 11, 0.12);
+      --err: #ef4444;
+      --err-soft: rgba(239, 68, 68, 0.12);
+      --cyan: #22d3ee;
+      --cyan-soft: rgba(34, 211, 238, 0.12);
     }
-    * { box-sizing:border-box; }
-    html { scroll-behavior:smooth; }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
     body {
-      margin:0; min-height:100vh; color:var(--text);
+      margin: 0;
+      min-height: 100vh;
       background:
-        radial-gradient(900px 420px at 15% -10%, rgba(99,102,241,.16), transparent 60%),
-        radial-gradient(760px 380px at 88% -5%, rgba(6,182,212,.12), transparent 60%),
+        radial-gradient(1000px 480px at 50% -180px, rgba(99, 102, 241, 0.12), transparent 70%),
         var(--bg);
-      font-family:"Inter","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
-      padding:22px 24px 48px;
+      color: var(--text);
+      font-family: "Inter", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      -webkit-font-smoothing: antialiased;
+      padding: 28px 28px 64px;
     }
-    .wrap { max-width:1360px; margin:0 auto; }
 
-    /* Header */
-    .topbar {
-      display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:14px;
-      padding:16px 20px; border-radius:16px;
-      background:rgba(16,21,35,.86); backdrop-filter:blur(12px);
-      border:1px solid var(--border); margin-bottom:18px;
+    .container { max-width: 1220px; margin: 0 auto; }
+
+    /* 顶部极简导航栏 */
+    .header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 20px;
+      padding-bottom: 24px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 28px;
     }
-    .brand { display:flex; align-items:center; gap:12px; }
-    .logo {
-      width:38px; height:38px; border-radius:11px; display:grid; place-items:center; font-size:18px;
-      background:linear-gradient(135deg,#4f46e5,#06b6d4); box-shadow:0 6px 20px rgba(79,70,229,.32);
+    .brand { display: flex; align-items: center; gap: 14px; }
+    .brand-mark {
+      width: 40px; height: 40px; border-radius: 12px;
+      background: linear-gradient(145deg, rgba(99,102,241,.28), rgba(34,211,238,.12));
+      border: 1px solid rgba(255,255,255,.14);
+      display: grid; place-items: center;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
     }
-    .brand h1 { margin:0; font-size:18px; font-weight:700; letter-spacing:.2px; }
-    .brand .sub { font-size:12px; color:var(--muted); margin-top:3px; }
-    .kpi-row { display:flex; flex-wrap:wrap; gap:10px; align-items:center; }
-    .kpi {
-      background:var(--bg2); border:1px solid var(--border); border-radius:10px;
-      padding:7px 12px; min-width:110px;
+    .brand-mark svg { width: 20px; height: 20px; stroke: #e0e7ff; }
+    .brand h1 { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.02em; }
+    .brand p { margin: 3px 0 0; font-size: 13px; color: var(--text-2); }
+
+    .header-right { display: flex; flex-wrap: wrap; align-items: center; gap: 20px; }
+    .metrics-inline {
+      display: flex; align-items: center; gap: 22px;
+      padding: 8px 18px; border-radius: 12px;
+      background: var(--surface); border: 1px solid var(--border);
     }
-    .kpi .k { font-size:11px; color:var(--muted); }
-    .kpi .v { font-size:14px; font-weight:700; margin-top:2px; font-variant-numeric:tabular-nums; }
+    .mi { display: flex; flex-direction: column; gap: 2px; }
+    .mi .label { font-size: 11px; color: var(--text-3); }
+    .mi .val { font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--text); }
+    .mi-div { width: 1px; height: 24px; background: var(--border); }
+
+    /* 按钮体系 */
     .btn {
-      background:#182035; color:var(--text); border:1px solid var(--border-hi);
-      padding:8px 13px; border-radius:9px; cursor:pointer; font-size:12px; font-weight:600;
-      transition:all .15s ease;
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      height: 36px; padding: 0 15px; border-radius: 9px;
+      background: var(--surface-2); color: var(--text);
+      border: 1px solid var(--border-strong);
+      font-size: 13px; font-weight: 500; cursor: pointer;
+      transition: background .15s, border-color .15s, opacity .15s;
     }
-    .btn:hover:not(:disabled) { border-color:var(--purple); background:#1f2942; transform:translateY(-1px); }
-    .btn:disabled { opacity:.55; cursor:wait; }
-    .btn.primary { background:linear-gradient(135deg,#6366f1,#4f46e5); border-color:#6366f1; color:#fff; }
-    .btn.ok { background:rgba(16,185,129,.16); border-color:rgba(16,185,129,.55); color:#6ee7b7; }
-    .btn.danger { background:rgba(239,68,68,.14); border-color:rgba(239,68,68,.5); color:#fca5a5; }
-    .btn.sm { padding:5px 10px; font-size:11.5px; border-radius:7px; }
+    .btn:hover:not(:disabled) { background: var(--surface-hover); border-color: rgba(255,255,255,.24); }
+    .btn:disabled { opacity: .5; cursor: wait; }
+    .btn.primary { background: var(--text); color: #09090b; border-color: var(--text); font-weight: 600; }
+    .btn.primary:hover:not(:disabled) { background: #e4e4e7; border-color: #e4e4e7; }
+    .btn.accent { background: var(--accent-soft); color: #c7d2fe; border-color: rgba(99,102,241,.4); }
+    .btn.accent:hover:not(:disabled) { background: rgba(99,102,241,.24); }
+    .btn.ok { background: var(--ok-soft); color: #6ee7b7; border-color: rgba(16,185,129,.35); }
+    .btn.ok:hover:not(:disabled) { background: rgba(16,185,129,.22); }
+    .btn.danger { background: var(--err-soft); color: #fca5a5; border-color: rgba(239,68,68,.35); }
+    .btn.danger:hover:not(:disabled) { background: rgba(239,68,68,.22); }
+    .btn.sm { height: 30px; padding: 0 11px; font-size: 12px; border-radius: 7px; }
+    .btn.ghost { background: transparent; border-color: transparent; color: var(--text-2); }
+    .btn.ghost:hover:not(:disabled) { background: rgba(255,255,255,.06); color: var(--text); }
 
-    /* Section Header */
-    .sec-head {
-      display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px;
-      margin:22px 0 12px;
+    /* 区块标题 */
+    .section { margin-top: 34px; }
+    .section-head {
+      display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between;
+      gap: 12px; margin-bottom: 14px;
     }
-    .sec-head h2 { margin:0; font-size:14px; font-weight:700; letter-spacing:.3px; display:flex; align-items:center; gap:8px; }
-    .tag {
-      font-size:11px; padding:2px 8px; border-radius:999px; font-weight:600;
-      background:rgba(99,102,241,.16); color:#a5b4fc; border:1px solid rgba(99,102,241,.32);
+    .section-head h2 { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: -0.01em; color: var(--text); }
+    .section-head .hint { font-size: 12.5px; color: var(--text-3); }
+
+    /* 1. 极简三段式运转全景图 */
+    .loop-grid {
+      display: grid;
+      grid-template-columns: 1fr 24px 1fr 24px 1fr;
+      align-items: stretch;
+      gap: 6px;
+    }
+    .loop-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px 20px;
+      cursor: pointer;
+      transition: border-color .18s, background .18s;
+      display: flex; flex-direction: column; justify-content: space-between; gap: 12px;
+    }
+    .loop-card:hover { border-color: var(--border-strong); background: var(--surface-2); }
+    .loop-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .loop-eyebrow { font-size: 11px; font-weight: 600; color: var(--text-3); letter-spacing: .04em; text-transform: uppercase; }
+    .loop-title { font-size: 15px; font-weight: 600; margin-top: 4px; }
+    .loop-desc { font-size: 12.5px; color: var(--text-2); line-height: 1.6; }
+    .loop-stats { display: flex; flex-wrap: wrap; gap: 8px; }
+    .stat-chip {
+      font-size: 12px; font-weight: 500; padding: 4px 10px; border-radius: 999px;
+      background: rgba(255,255,255,.04); border: 1px solid var(--border); color: var(--text-2);
+    }
+    .stat-chip.ok { background: var(--ok-soft); border-color: rgba(16,185,129,.25); color: #6ee7b7; }
+    .stat-chip.warn { background: var(--warn-soft); border-color: rgba(245,158,11,.28); color: #fcd34d; }
+    .stat-chip.accent { background: var(--accent-soft); border-color: rgba(99,102,241,.3); color: #c7d2fe; }
+    .loop-arrow {
+      display: grid; place-items: center; color: var(--text-3); font-size: 15px; user-select: none;
     }
 
-    /* Live Anti-Entropy Architecture Topology */
-    .topo {
-      background:var(--card); border:1px solid var(--border); border-radius:16px;
-      padding:16px 18px; display:flex; flex-direction:column; gap:12px;
+    /* 2. 服务卡片（两列精致布局） */
+    .svc-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
     }
-    .topo-layer {
-      border-radius:12px; padding:12px 14px; border:1px solid var(--border);
-      background:rgba(12,16,27,.75);
+    .svc-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 20px;
+      transition: border-color .18s;
+      display: flex; flex-direction: column; gap: 14px;
     }
-    .topo-layer.inner { border-color:rgba(59,130,246,.35); background:linear-gradient(90deg,rgba(59,130,246,.08),rgba(6,182,212,.05)); }
-    .topo-layer.bus   { border-color:rgba(245,158,11,.45); background:linear-gradient(90deg,rgba(245,158,11,.10),rgba(245,158,11,.04)); }
-    .topo-layer.outer { border-color:rgba(139,92,246,.38); background:linear-gradient(90deg,rgba(139,92,246,.08),rgba(16,185,129,.05)); }
-    .layer-title { font-size:11.5px; font-weight:700; color:var(--muted); margin-bottom:10px; display:flex; justify-content:space-between; align-items:center; }
-    .flow-row { display:grid; grid-template-columns:repeat(4, minmax(0,1fr)); gap:10px; }
-    .flow-row.three { grid-template-columns:1fr auto 1.4fr auto 1fr; align-items:center; }
-    .node-box {
-      background:var(--card); border:1px solid var(--border); border-radius:10px; padding:10px 12px;
-      cursor:pointer; transition:border-color .15s, transform .15s;
-    }
-    .node-box:hover { border-color:var(--border-hi); transform:translateY(-1px); }
-    .node-box .nt { font-size:12px; font-weight:700; display:flex; justify-content:space-between; align-items:center; }
-    .node-box .nd { font-size:11px; color:var(--muted); margin-top:4px; line-height:1.45; }
-    .arrow { color:var(--dim); font-size:16px; text-align:center; user-select:none; }
-    .connector-bar {
-      display:flex; justify-content:space-around; font-size:11px; color:var(--amber);
-      margin:-4px 0; user-select:none; opacity:.85;
-    }
-    .num-pill {
-      font-size:11px; font-weight:700; padding:1px 7px; border-radius:999px;
-      background:rgba(255,255,255,.07); color:var(--text); font-variant-numeric:tabular-nums;
-    }
-    .num-pill.ok { background:rgba(16,185,129,.18); color:#34d399; }
-    .num-pill.warn { background:rgba(245,158,11,.2); color:#fbbf24; }
-    .num-pill.purple { background:rgba(139,92,246,.22); color:#c4b5fd; }
+    .svc-card:hover { border-color: var(--border-strong); }
 
-    /* Service Cards */
-    .svc-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(390px,1fr)); gap:14px; }
-    .card {
-      background:var(--card); border:1px solid var(--border); border-radius:14px; padding:16px;
-      display:flex; flex-direction:column; gap:10px;
-    }
-    .row { display:flex; align-items:center; justify-content:space-between; gap:8px; }
-    .svc-title { display:flex; align-items:center; gap:9px; font-size:14px; font-weight:700; }
-    .dot { width:9px; height:9px; border-radius:50%; flex:none; }
-    .dot.running { background:var(--ok); box-shadow:0 0 10px var(--ok); }
-    .dot.standby { background:var(--cyan); box-shadow:0 0 10px var(--cyan); }
-    .dot.degraded { background:var(--amber); box-shadow:0 0 10px var(--amber); }
-    .dot.stopped { background:var(--dim); }
-    .dot.circuit_open { background:var(--err); box-shadow:0 0 10px var(--err); }
-    .badge { font-size:11px; padding:2px 9px; border-radius:999px; font-weight:600; }
-    .badge.running { background:rgba(16,185,129,.16); color:#34d399; }
-    .badge.standby { background:rgba(6,182,212,.16); color:#22d3ee; }
-    .badge.degraded { background:rgba(245,158,11,.18); color:#fbbf24; }
-    .badge.stopped { background:rgba(148,163,184,.16); color:#94a3b8; }
-    .badge.circuit_open { background:rgba(239,68,68,.2); color:#f87171; }
+    .svc-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+    .svc-name-wrap { display: flex; align-items: center; gap: 10px; }
+    .status-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+    .status-dot.running { background: var(--ok); box-shadow: 0 0 0 4px rgba(16,185,129,.16); }
+    .status-dot.standby { background: var(--cyan); box-shadow: 0 0 0 4px rgba(34,211,238,.16); }
+    .status-dot.degraded { background: var(--warn); box-shadow: 0 0 0 4px rgba(245,158,11,.16); }
+    .status-dot.circuit_open { background: var(--err); box-shadow: 0 0 0 4px rgba(239,68,68,.18); }
+    .status-dot.stopped { background: var(--text-3); }
 
-    .metrics-strip {
-      display:grid; grid-template-columns:1fr 140px; gap:10px; align-items:center;
-      background:var(--bg2); border:1px solid var(--border); border-radius:10px; padding:9px 11px;
-    }
-    .m-stats { font-size:11.5px; color:var(--muted); line-height:1.65; }
-    .m-stats b { color:var(--text); font-weight:600; }
-    .spark-wrap { text-align:right; }
-    .spark-cap { font-size:10px; color:var(--dim); margin-top:2px; }
+    .svc-name { font-size: 15px; font-weight: 600; letter-spacing: -0.01em; }
+    .svc-sub { font-size: 12px; color: var(--text-3); margin-top: 3px; }
 
-    .knobs { display:flex; flex-wrap:wrap; gap:6px; }
-    .knob-chip {
-      font-size:11px; padding:3px 8px; border-radius:6px;
-      background:#151d30; border:1px solid var(--border); color:#b9c7e0;
-      font-family:Consolas,"JetBrains Mono",monospace;
+    .status-pill {
+      font-size: 12px; font-weight: 500; padding: 3px 10px; border-radius: 999px; white-space: nowrap;
     }
-    .knob-chip span { color:var(--dim); }
+    .status-pill.running { background: var(--ok-soft); color: #6ee7b7; }
+    .status-pill.standby { background: var(--cyan-soft); color: #67e8f9; }
+    .status-pill.degraded { background: var(--warn-soft); color: #fcd34d; }
+    .status-pill.circuit_open { background: var(--err-soft); color: #fca5a5; }
+    .status-pill.stopped { background: rgba(255,255,255,.06); color: var(--text-2); }
 
-    /* Tabs inside service card */
-    .tabs { display:flex; gap:6px; border-bottom:1px solid var(--border); padding-bottom:6px; }
-    .tab-btn {
-      background:transparent; border:none; color:var(--muted); font-size:11.5px; font-weight:600;
-      padding:4px 9px; border-radius:6px; cursor:pointer;
+    .svc-telemetry {
+      display: flex; align-items: center; justify-content: space-between; gap: 14px;
+      padding: 12px 14px; border-radius: 10px;
+      background: rgba(255,255,255,.025); border: 1px solid var(--border);
     }
-    .tab-btn.active { background:rgba(99,102,241,.2); color:#c7d2fe; }
-    .tab-panel {
-      background:#090d16; border:1px solid var(--border); border-radius:9px;
-      padding:9px 10px; font-size:11.5px; min-height:102px; max-height:145px; overflow:auto;
-    }
-    .log-pre { font-family:Consolas,"JetBrains Mono",monospace; color:#9eb0ce; white-space:pre-wrap; margin:0; line-height:1.5; }
-    .lc-item { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:4px 0; border-bottom:1px dashed rgba(255,255,255,.06); }
-    .lc-item:last-child { border-bottom:none; }
-    .lc-type { font-size:10.5px; font-weight:700; padding:1px 6px; border-radius:4px; }
-    .lc-start { background:rgba(16,185,129,.18); color:#34d399; }
-    .lc-stop  { background:rgba(148,163,184,.18); color:#cbd5e1; }
-    .lc-exit  { background:rgba(245,158,11,.2); color:#fbbf24; }
-    .meta-kv { font-family:Consolas,"JetBrains Mono",monospace; font-size:11px; color:#9eb0ce; line-height:1.6; word-break:break-all; }
+    .tel-nums { display: flex; gap: 20px; flex-wrap: wrap; }
+    .tel-item .k { font-size: 11px; color: var(--text-3); }
+    .tel-item .v { font-size: 13.5px; font-weight: 600; margin-top: 2px; font-variant-numeric: tabular-nums; }
+    .spark-box { display: flex; flex-direction: column; align-items: flex-end; gap: 3px; }
+    .spark-note { font-size: 10.5px; color: var(--text-3); }
 
-    /* Proposals Pipeline */
-    .filter-bar { display:flex; flex-wrap:wrap; gap:6px; }
-    .filter-btn {
-      background:var(--bg2); border:1px solid var(--border); color:var(--muted);
-      padding:4px 10px; border-radius:999px; font-size:11.5px; cursor:pointer;
+    .knob-line {
+      font-size: 12px; color: var(--text-2);
+      display: flex; flex-wrap: wrap; gap: 6px 14px; line-height: 1.5;
     }
-    .filter-btn.active { background:rgba(139,92,246,.22); border-color:var(--purple); color:#ddd6fe; }
+    .knob-line span b { color: var(--text); font-weight: 500; }
+
+    .svc-footer {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding-top: 4px;
+    }
+    .svc-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+
+    /* 抽屉式详情（默认清爽，点开看启停/日志/配置） */
+    .drawer {
+      border-top: 1px solid var(--border);
+      padding-top: 12px;
+      display: flex; flex-direction: column; gap: 10px;
+    }
+    .seg-tabs { display: inline-flex; gap: 4px; background: rgba(255,255,255,.03); padding: 3px; border-radius: 8px; width: fit-content; }
+    .seg-tab {
+      background: transparent; border: none; color: var(--text-3);
+      font-size: 12px; font-weight: 500; padding: 5px 11px; border-radius: 6px; cursor: pointer;
+    }
+    .seg-tab.active { background: var(--surface-hover); color: var(--text); }
+    .drawer-body {
+      background: #0b0c10; border: 1px solid var(--border); border-radius: 10px;
+      padding: 12px 14px; max-height: 170px; overflow: auto; font-size: 12px; line-height: 1.65;
+    }
+    .log-text {
+      margin: 0; font-family: "JetBrains Mono", Consolas, monospace;
+      font-size: 11.5px; color: #a1a1aa; white-space: pre-wrap;
+    }
+    .lc-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 5px 0; border-bottom: 1px solid rgba(255,255,255,.05);
+    }
+    .lc-row:last-child { border-bottom: none; }
+    .lc-tag { font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 5px; }
+    .lc-tag.start { background: var(--ok-soft); color: #6ee7b7; }
+    .lc-tag.stop  { background: rgba(255,255,255,.07); color: var(--text-2); }
+    .lc-tag.exit  { background: var(--warn-soft); color: #fcd34d; }
+
+    /* 3. 提案与审批流 */
+    .filter-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+    .pill-btn {
+      background: transparent; border: 1px solid var(--border); color: var(--text-2);
+      padding: 5px 12px; border-radius: 999px; font-size: 12px; font-weight: 500; cursor: pointer;
+      transition: all .15s;
+    }
+    .pill-btn:hover { border-color: var(--border-strong); color: var(--text); }
+    .pill-btn.active { background: var(--text); border-color: var(--text); color: #09090b; font-weight: 600; }
+
+    .prop-list { display: flex; flex-direction: column; gap: 14px; }
     .prop-card {
-      background:var(--card); border:1px solid var(--border); border-radius:14px;
-      padding:16px 18px; margin-bottom:12px;
+      background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+      padding: 20px 22px;
     }
-    .prop-card.verifying { border-color:rgba(245,158,11,.55); }
-    .prop-card.proposed  { border-color:rgba(139,92,246,.55); }
-    .prop-card.solidified { border-color:rgba(16,185,129,.45); }
-    .prop-card.rolled_back { border-color:rgba(239,68,68,.5); }
+    .prop-card.proposed { border-color: rgba(99,102,241,.45); }
+    .prop-card.verifying { border-color: rgba(245,158,11,.42); }
+    .prop-card.solidified { border-color: rgba(16,185,129,.32); }
 
-    .stepper { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; margin:12px 0; }
-    .step {
-      padding:6px 9px; border-radius:8px; font-size:11px; text-align:center; font-weight:600;
-      background:#0c101b; border:1px solid var(--border); color:var(--dim);
+    .prop-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+    .prop-title-group { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .prop-title { font-size: 15px; font-weight: 600; }
+    .prop-time { font-size: 12px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+
+    /* 4步横向进度点 */
+    .timeline {
+      display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px;
+      margin: 16px 0;
     }
-    .step.done { background:rgba(16,185,129,.14); border-color:rgba(16,185,129,.4); color:#6ee7b7; }
-    .step.active { background:rgba(245,158,11,.18); border-color:rgba(245,158,11,.55); color:#fde68a; }
-    .step.fail { background:rgba(239,68,68,.16); border-color:rgba(239,68,68,.5); color:#fca5a5; }
-
-    .progress-bar { height:7px; background:#151d30; border-radius:999px; overflow:hidden; margin-top:6px; }
-    .progress-fill { height:100%; background:linear-gradient(90deg,#f59e0b,#10b981); transition:width .4s ease; }
-
-    .prop-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(280px,1fr)); gap:10px; margin-top:10px; }
-    .sub-box { background:var(--bg2); border:1px solid var(--border); border-radius:10px; padding:10px 12px; font-size:12px; line-height:1.6; color:#cbd5e1; }
-    .sub-box h4 { margin:0 0 6px; font-size:11.5px; color:var(--muted); text-transform:uppercase; letter-spacing:.4px; }
-    .diff-line { font-family:Consolas,"JetBrains Mono",monospace; font-size:11.5px; }
-    .diff-old { color:#fca5a5; text-decoration:line-through; margin-right:6px; }
-    .diff-new { color:#6ee7b7; font-weight:700; }
-
-    /* G-4 Cognition */
-    .cog-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(360px,1fr)); gap:14px; }
-    .cog-item {
-      background:var(--bg2); border:1px solid var(--border); border-radius:10px;
-      padding:10px 12px; margin-top:8px; font-size:12px; line-height:1.55;
+    .tl-step {
+      display: flex; align-items: center; gap: 8px;
+      padding: 8px 12px; border-radius: 9px;
+      background: rgba(255,255,255,.025); border: 1px solid var(--border);
+      font-size: 12px; color: var(--text-3);
     }
+    .tl-step .n {
+      width: 18px; height: 18px; border-radius: 50%; display: grid; place-items: center;
+      font-size: 11px; font-weight: 700; background: rgba(255,255,255,.06); color: var(--text-3); flex: none;
+    }
+    .tl-step.done { border-color: rgba(16,185,129,.28); color: #a7f3d0; }
+    .tl-step.done .n { background: var(--ok); color: #052e16; }
+    .tl-step.active { border-color: rgba(245,158,11,.45); color: #fde68a; background: var(--warn-soft); }
+    .tl-step.active .n { background: var(--warn); color: #451a03; }
+    .tl-step.fail { border-color: rgba(239,68,68,.38); color: #fecaca; background: var(--err-soft); }
+    .tl-step.fail .n { background: var(--err); color: #450a0a; }
 
-    @media (max-width: 900px) {
-      .flow-row { grid-template-columns:1fr 1fr; }
-      .flow-row.three { grid-template-columns:1fr; }
-      .arrow { display:none; }
-      .svc-grid { grid-template-columns:1fr; }
+    .verify-banner {
+      padding: 12px 14px; border-radius: 10px; margin-bottom: 14px;
+      background: rgba(245,158,11,.08); border: 1px solid rgba(245,158,11,.28);
+      font-size: 12.5px;
+    }
+    .bar-track { height: 5px; border-radius: 999px; background: rgba(255,255,255,.08); overflow: hidden; margin-top: 8px; }
+    .bar-fill { height: 100%; background: linear-gradient(90deg, #f59e0b, #10b981); border-radius: 999px; }
+
+    .prop-cols {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 14px; margin-top: 8px;
+    }
+    .info-block {
+      background: rgba(255,255,255,.02); border: 1px solid var(--border);
+      border-radius: 10px; padding: 13px 15px; font-size: 13px; line-height: 1.65; color: #d4d4d8;
+    }
+    .info-block .ib-title { font-size: 11.5px; font-weight: 600; color: var(--text-3); margin-bottom: 6px; }
+    .diff-old { color: #fca5a5; text-decoration: line-through; margin-right: 6px; }
+    .diff-new { color: #6ee7b7; font-weight: 600; }
+
+    /* 4. 经验沉淀双栏 */
+    .cog-summary {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+      padding: 14px 18px; font-size: 13px; color: var(--text-2);
+      display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px; margin-bottom: 14px;
+    }
+    .cog-summary strong { color: var(--text); }
+    .cog-cols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+    .cog-panel {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 18px 20px;
+    }
+    .cog-panel-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+    .cog-panel-head h3 { margin: 0; font-size: 14px; font-weight: 600; }
+    .cog-row {
+      padding: 11px 0; border-top: 1px solid var(--border); font-size: 13px; line-height: 1.6;
+    }
+    .cog-row:first-of-type { border-top: none; padding-top: 2px; }
+    .empty-tip { font-size: 12.5px; color: var(--text-3); padding: 10px 0; }
+
+    @media (max-width: 960px) {
+      .loop-grid { grid-template-columns: 1fr; }
+      .loop-arrow { display: none; }
+      .svc-grid, .cog-cols, .timeline { grid-template-columns: 1fr; }
     }
   </style>
 </head>
 <body>
-<div class="wrap">
-  <!-- Top Bar -->
-  <div class="topbar">
+<div class="container">
+  <!-- 顶部极简栏 -->
+  <header class="header">
     <div class="brand">
-      <div class="logo">🛡️</div>
+      <div class="brand-mark">
+        <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 2L3 7v6c0 5 3.8 8.6 9 10 5.2-1.4 9-5 9-10V7l-9-5z"/>
+          <path d="M9 12l2 2 4-4"/>
+        </svg>
+      </div>
       <div>
-        <h1>AntiEntropyOps · 反熵增双循环与 RSI 全链路中枢</h1>
-        <div class="sub" id="subline">正在连接策略总线 G...</div>
+        <h1>反熵增守护中枢</h1>
+        <p id="subline">正在连接策略总线…</p>
       </div>
     </div>
-    <div class="kpi-row">
-      <div class="kpi"><div class="k">本机时间</div><div class="v" id="kpi-clock">--:--:--</div></div>
-      <div class="kpi"><div class="k">节点健康</div><div class="v" id="kpi-health">- / -</div></div>
-      <div class="kpi"><div class="k">下次 RSI 巡检</div><div class="v" id="kpi-next-rsi">--:--</div></div>
-      <div class="kpi"><div class="k">守护运行时长</div><div class="v" id="kpi-uptime">-</div></div>
-      <button class="btn" onclick="refresh()">刷新</button>
-      <button class="btn primary" id="btn-run-rsi" onclick="runRsi(this)">立即执行 RSI 闭环</button>
+
+    <div class="header-right">
+      <div class="metrics-inline">
+        <div class="mi"><span class="label">节点在线</span><span class="val" id="kpi-health">- / -</span></div>
+        <div class="mi-div"></div>
+        <div class="mi"><span class="label">下次自动巡检</span><span class="val" id="kpi-next-rsi">--:--</span></div>
+        <div class="mi-div"></div>
+        <div class="mi"><span class="label">已稳定运行</span><span class="val" id="kpi-uptime">-</span></div>
+        <div class="mi-div"></div>
+        <div class="mi"><span class="label">本机时间</span><span class="val" id="kpi-clock">--:--:--</span></div>
+      </div>
+      <button class="btn primary" onclick="runRsi(this)">执行一轮巡检</button>
     </div>
-  </div>
+  </header>
 
-  <!-- 1. Interactive Live Anti-Entropy Architecture Topology -->
-  <div class="sec-head">
-    <h2>⚡ 反熵增双循环实时拓扑（点击任意节点直达对应模块） <span class="tag">内循环 × 总线 G × 外循环 RSI</span></h2>
-  </div>
-  <div class="topo" id="topology"></div>
-
-  <!-- 2. Inner Loop: Daemons & MCP Plugins -->
-  <div class="sec-head" id="sec-services">
-    <h2>🔧 内循环 · 托管节点、实时波形与多态开关（Knobs） <span class="tag" id="svc-count-tag">加载中</span></h2>
-  </div>
-  <div class="svc-grid" id="services"></div>
-
-  <!-- 3. Bus G Proposals Pipeline -->
-  <div class="sec-head" id="sec-proposals">
-    <h2>🧬 总线 G · 外循环 RSI 提案全生命周期（G-1 提案 → G-2 裁决 → G-3 去噪验真 → G-4 固化）</h2>
-    <div class="filter-bar" id="prop-filters"></div>
-  </div>
-  <div id="proposals"></div>
-
-  <!-- 4. G-4 Self-Cognition Base -->
-  <div class="sec-head" id="sec-cognition">
-    <h2>🧠 G-4 · 自认知进化底座（定长蒸馏 ≤ 20 条）</h2>
-  </div>
-  <div class="card" id="cognition-summary" style="margin-bottom:12px;font-size:13px;color:#cbd5e1;"></div>
-  <div class="cog-grid">
-    <div class="card">
-      <div class="row"><strong>🟢 已固化高胜率先验（Proven Playbooks）</strong><span class="num-pill ok" id="cnt-playbooks">0</span></div>
-      <div id="playbooks-list"></div>
+  <!-- 1. 三段式运转全景 -->
+  <section class="section" style="margin-top:0;">
+    <div class="section-head">
+      <h2>系统运转全景</h2>
+      <span class="hint">高频确定性守护 × 唯一策略总线 × 受控自进化闭环（点击任意环节跳转）</span>
     </div>
-    <div class="card">
-      <div class="row"><strong>🚫 人工驳回免打扰边界（Dismissed Patterns）</strong><span class="num-pill warn" id="cnt-dismissed">0</span></div>
-      <div id="dismissed-list"></div>
+    <div class="loop-grid" id="loop-overview"></div>
+  </section>
+
+  <!-- 2. 托管服务与 MCP 插件 -->
+  <section class="section" id="sec-services">
+    <div class="section-head">
+      <h2>托管服务与 MCP 插件</h2>
+      <span class="hint" id="svc-hint">每 60 秒自动健康探活 · MCP 插件每 5 分钟握手自检</span>
     </div>
-  </div>
+    <div class="svc-grid" id="services"></div>
+  </section>
+
+  <!-- 3. 进化提案与审批 -->
+  <section class="section" id="sec-proposals">
+    <div class="section-head">
+      <h2>进化提案与去噪验真</h2>
+      <div class="filter-pills" id="prop-filters"></div>
+    </div>
+    <div class="prop-list" id="proposals"></div>
+  </section>
+
+  <!-- 4. 经验沉淀库 -->
+  <section class="section" id="sec-cognition">
+    <div class="section-head">
+      <h2>长期经验沉淀库</h2>
+      <span class="hint">定长压缩上限 20 条 · 只保留高价值先验与免打扰规则</span>
+    </div>
+    <div class="cog-summary" id="cognition-summary"></div>
+    <div class="cog-cols">
+      <div class="cog-panel">
+        <div class="cog-panel-head">
+          <h3>已验证有效的经验</h3>
+          <span class="stat-chip ok" id="cnt-playbooks">0 条</span>
+        </div>
+        <div id="playbooks-list"></div>
+      </div>
+      <div class="cog-panel">
+        <div class="cog-panel-head">
+          <h3>已屏蔽的免打扰边界</h3>
+          <span class="stat-chip warn" id="cnt-dismissed">0 条</span>
+        </div>
+        <div id="dismissed-list"></div>
+      </div>
+    </div>
+  </section>
 </div>
 
 <script>
@@ -279,18 +422,57 @@ const fmtTime = (ts) => {
 const fmtDateTime = (ts) => {
   if (!ts) return '-';
   const d = new Date(ts);
-  return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${fmtTime(ts)}`;
+  return `${pad(d.getMonth()+1)}-${pad(d.getDate())} ${fmtTime(ts)}`;
 };
 const fmtDuration = (sec) => {
   const s = Math.max(0, Math.floor(sec || 0));
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const r = s % 60;
-  if (h > 0) return `${h}h ${m}m`;
-  if (m > 0) return `${m}m ${r}s`;
-  return `${r}s`;
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+  if (h > 0) return `${h} 小时 ${m} 分`;
+  if (m > 0) return `${m} 分 ${r} 秒`;
+  return `${r} 秒`;
 };
 
+const STATUS_LABEL = {
+  running: '运行中',
+  standby: '按需就绪',
+  degraded: '状态波动',
+  circuit_open: '已熔断保护',
+  stopped: '已停止',
+};
+const STAGE_LABEL = {
+  proposed: '待你拍板',
+  verifying: '去噪观察中',
+  solidified: '已验证固化',
+  rolled_back: '已自动回滚',
+  rejected: '已驳回',
+};
+const KNOB_LABEL = {
+  healthIntervalMs: '探活间隔',
+  healthTimeoutMs: '超时阈值',
+  restartBackoffMs: '重启退避',
+  maxRestartsPer10m: '10分钟熔断上限',
+  edgeBindAddress: '绑定物理网卡',
+  enabled: '启用状态',
+};
+const fmtKnobVal = (k, v) => {
+  if (k.endsWith('Ms')) return `${Math.round(Number(v) / 1000)} 秒`;
+  if (k === 'maxRestartsPer10m') return `${v} 次`;
+  if (typeof v === 'boolean') return v ? '开启' : '关闭';
+  return String(v);
+};
+const fmtSource = (src = '') => {
+  if (src === 'boot') return '守护启动';
+  if (src === 'manual-ui' || src === 'restart:manual-ui') return '手动操作';
+  if (src === 'unexpected') return '异常退出';
+  if (src === 'replaced') return '平滑替换';
+  if (src.startsWith('proposal:') || src.startsWith('restart:proposal:')) return '提案生效重启';
+  if (src.startsWith('rollback:')) return '自动回滚重启';
+  if (src.startsWith('auto-heal:')) return '自动自愈拉起';
+  return src || '系统调度';
+};
+const LC_TYPE_LABEL = { start: '启动', stop: '停止', exit: '退出' };
+
+const openDrawerBySvc = {};
 const activeTabBySvc = {};
 let activePropFilter = 'all';
 let latestPayload = null;
@@ -307,7 +489,7 @@ async function ctl(id, action) {
 
 async function runRsi(btn) {
   const prev = btn.textContent;
-  btn.disabled = true; btn.textContent = '执行中...';
+  btn.disabled = true; btn.textContent = '巡检中…';
   try {
     await api('/api/rsi/run', { method: 'POST' });
     await refresh();
@@ -318,7 +500,7 @@ async function runRsi(btn) {
 
 async function diagnose(id, btn) {
   const prev = btn.textContent;
-  btn.disabled = true; btn.textContent = 'Codex 诊断中...';
+  btn.disabled = true; btn.textContent = 'Codex 诊断中…';
   try {
     const res = await api(`/api/services/${id}/diagnose`, { method: 'POST' });
     if (!res.ok) alert(res.error || '诊断失败');
@@ -331,7 +513,7 @@ async function diagnose(id, btn) {
 
 async function decide(id, decision) {
   const reason = decision === 'No'
-    ? (prompt('填写驳回理由（将沉淀进 G-4 免打扰常识，避免重复提醒）：', '符合预期，暂不调整') || '人工驳回')
+    ? (prompt('请填写驳回原因（系统会记住这条边界，以后不再重复打扰）：', '当前符合预期，暂不调整') || '人工驳回')
     : '人工确认批准';
   await api(`/api/proposals/${id}/decide`, { method: 'POST', body: JSON.stringify({ decision, reason }) });
   await refresh();
@@ -342,8 +524,14 @@ async function undismiss(patternKey) {
   await refresh();
 }
 
-function switchTab(svcId, tab) {
-  activeTabBySvc[svcId] = tab;
+function toggleDrawer(id) {
+  openDrawerBySvc[id] = !openDrawerBySvc[id];
+  if (latestPayload) renderServices(latestPayload.state);
+}
+
+function switchTab(id, tab) {
+  openDrawerBySvc[id] = true;
+  activeTabBySvc[id] = tab;
   if (latestPayload) renderServices(latestPayload.state);
 }
 
@@ -354,22 +542,22 @@ function setPropFilter(f) {
 
 function buildSparkline(metrics = []) {
   const list = metrics.slice(-24);
-  if (!list.length) return `<svg width="132" height="32"><text x="66" y="20" text-anchor="middle" fill="#62718c" font-size="10">等待采样</text></svg>`;
+  if (!list.length) return `<svg width="112" height="26"><text x="56" y="17" text-anchor="middle" fill="#71717a" font-size="10">等待采样</text></svg>`;
   const maxMs = Math.max(20, ...list.map((m) => m.ms || 1));
-  const w = 132, h = 32, gap = 1.5;
+  const w = 112, h = 26, gap = 1.5;
   const barW = Math.max(2.5, (w - gap * (list.length - 1)) / list.length);
   const bars = list.map((m, i) => {
-    const ratio = m.ok ? Math.max(0.18, Math.min(1, (m.ms || 2) / maxMs)) : 1;
-    const bh = Math.round(ratio * (h - 4));
+    const ratio = m.ok ? Math.max(0.22, Math.min(1, (m.ms || 2) / maxMs)) : 1;
+    const bh = Math.round(ratio * (h - 2));
     const x = (i * (barW + gap)).toFixed(1);
     const y = h - bh;
     const fill = m.ok ? (m.ms > 1500 ? '#f59e0b' : '#10b981') : '#ef4444';
-    return `<rect x="${x}" y="${y}" width="${barW.toFixed(1)}" height="${bh}" rx="1.2" fill="${fill}" opacity="0.9"><title>${fmtTime(m.at)} · ${m.ok ? 'OK' : 'FAIL'} · ${m.ms}ms</title></rect>`;
+    return `<rect x="${x}" y="${y}" width="${barW.toFixed(1)}" height="${bh}" rx="1.2" fill="${fill}" opacity="0.88"><title>${fmtTime(m.at)} · ${m.ok ? '正常' : '异常'} · ${m.ms}ms</title></rect>`;
   }).join('');
   return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">${bars}</svg>`;
 }
 
-function renderTopology(payload) {
+function renderOverview(payload) {
   const st = payload.state;
   const svcs = Object.values(st.services);
   const healthy = svcs.filter((s) => {
@@ -377,181 +565,158 @@ function renderTopology(payload) {
     return rt && (rt.status === 'running' || rt.status === 'standby') && rt.lastHealthOk !== false;
   }).length;
   const props = st.proposals || [];
-  const cntProposed = props.filter((p) => p.stage === 'proposed').length;
-  const cntVerifying = props.filter((p) => p.stage === 'verifying').length;
+  const cntPending = props.filter((p) => p.stage === 'proposed').length;
+  const cntVerify = props.filter((p) => p.stage === 'verifying').length;
   const cntSolid = props.filter((p) => p.stage === 'solidified').length;
-  const cntRollback = props.filter((p) => p.stage === 'rolled_back').length;
   const cog = st.cognition || {};
+  const rsiMin = Math.round((payload.schedule?.rsiIntervalMs || 900000) / 60000);
+  const winMin = Math.round((payload.schedule?.verifyWindowMs || 600000) / 60000);
 
-  document.getElementById('topology').innerHTML = `
-    <div class="topo-layer inner">
-      <div class="layer-title">
-        <span>【内循环】高频确定性托管与自愈主环（每 60s 探活 · MCP 每 5m 握手自检）</span>
-        <span class="num-pill ok">${healthy} / ${svcs.length} 健康</span>
+  document.getElementById('loop-overview').innerHTML = `
+    <div class="loop-card" onclick="document.getElementById('sec-services').scrollIntoView()">
+      <div>
+        <div class="loop-eyebrow">第一层 · 实时守护内循环</div>
+        <div class="loop-title">高频探活与故障自愈</div>
+        <div class="loop-desc">独立常驻守护 4 个本地服务与 2 个 MCP 插件；异常自动退避重启，连续故障自动熔断。</div>
       </div>
-      <div class="flow-row three">
-        <div class="node-box" onclick="document.getElementById('sec-services').scrollIntoView()">
-          <div class="nt"><span>输入 In · 本机环境</span><span class="num-pill">${esc(payload.detectedLanIp)}</span></div>
-          <div class="nd">物理 WLAN IP 探测 · 进程信号 · 端口与隧道状态</div>
-        </div>
-        <div class="arrow">➜</div>
-        <div class="node-box" onclick="document.getElementById('sec-services').scrollIntoView()">
-          <div class="nt"><span>旋钮序列 Knobs (6 托管节点)</span><span class="num-pill ok">4 常驻 + 2 MCP</span></div>
-          <div class="nd">多态开关：enabled · healthTimeoutMs · restartBackoffMs · edgeBindAddress</div>
-        </div>
-        <div class="arrow">➜</div>
-        <div class="node-box" onclick="document.getElementById('sec-services').scrollIntoView()">
-          <div class="nt"><span>输出 Out & 真值 R</span><span class="num-pill">30 窗 / 80 日志</span></div>
-          <div class="nd">实时延迟波形 · 结构化生命周期事件 · 10m 熔断计数</div>
-        </div>
+      <div class="loop-stats">
+        <span class="stat-chip ok">${healthy} / ${svcs.length} 健康</span>
+        <span class="stat-chip">物理网卡 ${esc(payload.detectedLanIp)}</span>
       </div>
     </div>
 
-    <div class="connector-bar">
-      <span>▲ 受控下发开关补丁</span>
-      <span>▼ Out/R 真值回流总线 G</span>
-      <span>▲ 失败自动回滚 prevKnobs</span>
-    </div>
+    <div class="loop-arrow">→</div>
 
-    <div class="topo-layer bus">
-      <div class="layer-title">
-        <span>【唯一星型总线 G】原子持久化 daemon.state.json（临时文件替换 + .bak 快照）</span>
-        <span class="num-pill warn">更新于 ${fmtTime(st.updatedAt)}</span>
+    <div class="loop-card" onclick="document.getElementById('sec-proposals').scrollIntoView()">
+      <div>
+        <div class="loop-eyebrow">第二层 · 策略总线与去噪验真</div>
+        <div class="loop-title">分级决策与 ${winMin} 分钟观察窗</div>
+        <div class="loop-desc">每 ${rsiMin} 分钟自动巡检。参数微调自动观察验真，代码级建议由 Codex 诊断并交由你拍板。</div>
       </div>
-      <div class="flow-row">
-        <div class="node-box" onclick="setPropFilter('proposed');document.getElementById('sec-proposals').scrollIntoView()">
-          <div class="nt"><span>G-1 提案区</span><span class="num-pill purple">${cntProposed} 待审</span></div>
-          <div class="nd">M1 产出的 L1 开关调优 / L2 Codex 深度诊断提案</div>
-        </div>
-        <div class="node-box" onclick="setPropFilter('verifying');document.getElementById('sec-proposals').scrollIntoView()">
-          <div class="nt"><span>G-2 裁决与实施</span><span class="num-pill warn">${cntVerifying} 观察中</span></div>
-          <div class="nd">Yes/No 裁决记录 · 变更前 prevKnobs 快照留底</div>
-        </div>
-        <div class="node-box" onclick="setPropFilter('all');document.getElementById('sec-proposals').scrollIntoView()">
-          <div class="nt"><span>G-3 去噪验真区</span><span class="num-pill ok">${cntSolid} 固化 / ${cntRollback} 回滚</span></div>
-          <div class="nd">10 分钟观察窗对比基线：稳则固化，恶化自动回滚</div>
-        </div>
-        <div class="node-box" onclick="document.getElementById('sec-cognition').scrollIntoView()">
-          <div class="nt"><span>G-4 自认知积累库</span><span class="num-pill">${(cog.provenPlaybooks||[]).length} 先验 · ${(cog.dismissedPatterns||[]).length} 免打扰</span></div>
-          <div class="nd">定长蒸馏 ≤ 20 条，反哺下一轮 M1 参谋降噪</div>
-        </div>
+      <div class="loop-stats">
+        ${cntPending ? `<span class="stat-chip accent">${cntPending} 条待拍板</span>` : '<span class="stat-chip">0 待拍板</span>'}
+        ${cntVerify ? `<span class="stat-chip warn">${cntVerify} 条观察中</span>` : ''}
+        <span class="stat-chip ok">${cntSolid} 条已固化</span>
       </div>
     </div>
 
-    <div class="topo-layer outer">
-      <div class="layer-title">
-        <span>【外循环】四大零耦合 RSI 模块（每 ${Math.round((payload.schedule?.rsiIntervalMs || 900000)/60000)} 分钟巡检 · 100% 经总线 G 路由）</span>
-        <span class="num-pill purple">阶段二 · Codex 只读参谋在线</span>
+    <div class="loop-arrow">→</div>
+
+    <div class="loop-card" onclick="document.getElementById('sec-cognition').scrollIntoView()">
+      <div>
+        <div class="loop-eyebrow">第三层 · 定长自认知底座</div>
+        <div class="loop-title">复利沉淀与防膨胀</div>
+        <div class="loop-desc">只保留验证通过的有效策略与你驳回的免打扰边界，上限 20 条，越跑越懂你的本机环境。</div>
       </div>
-      <div class="flow-row">
-        <div class="node-box" onclick="document.getElementById('sec-proposals').scrollIntoView()">
-          <div class="nt"><span>M1 旁路诊断参谋</span><span class="num-pill purple">规则 + Codex</span></div>
-          <div class="nd">识别网卡漂移/探活超时/熔断，30m 冷却防烧额度</div>
-        </div>
-        <div class="node-box" onclick="setPropFilter('proposed');document.getElementById('sec-proposals').scrollIntoView()">
-          <div class="nt"><span>M2 分级人在环路网关</span><span class="num-pill ok">L1自动 / L2人工</span></div>
-          <div class="nd">L1 开关自动验真；L2 代码级建议强制人工 Yes/No</div>
-        </div>
-        <div class="node-box" onclick="setPropFilter('verifying');document.getElementById('sec-proposals').scrollIntoView()">
-          <div class="nt"><span>M3 去噪验证器</span><span class="num-pill warn">${Math.round((payload.schedule?.verifyWindowMs || 600000)/60000)}m 观察窗</span></div>
-          <div class="nd">生效前后失败率与熔断对比，绝不带病固化</div>
-        </div>
-        <div class="node-box" onclick="document.getElementById('sec-cognition').scrollIntoView()">
-          <div class="nt"><span>M4 定长自认知底座</span><span class="num-pill">更新 ${fmtTime(cog.lastDistilledAt)}</span></div>
-          <div class="nd">按 patternKey 去重压缩，只涨智力密度不涨噪音</div>
-        </div>
+      <div class="loop-stats">
+        <span class="stat-chip ok">${(cog.provenPlaybooks||[]).length} 条有效经验</span>
+        <span class="stat-chip">${(cog.dismissedPatterns||[]).length} 条免打扰</span>
       </div>
     </div>`;
 }
 
 function renderServices(st) {
   const svcs = Object.values(st.services);
-  document.getElementById('svc-count-tag').textContent = `${svcs.length} 个托管节点`;
   document.getElementById('services').innerHTML = svcs.map((svc) => {
     const rt = st.runtime[svc.id] || {};
     const status = rt.status || 'stopped';
     const isMcp = svc.kind === 'mcp-stdio';
-    const tab = activeTabBySvc[svc.id] || (isMcp ? 'logs' : 'lifecycle');
     const metrics = rt.metrics || [];
     const okRate = metrics.length ? Math.round((metrics.filter((m) => m.ok).length / metrics.length) * 100) : null;
-    const avgMs = metrics.length ? Math.round(metrics.reduce((a, b) => a + (b.ms || 0), 0) / metrics.length) : null;
     const k = svc.knobs || {};
+    const isOpen = Boolean(openDrawerBySvc[svc.id]);
+    const tab = activeTabBySvc[svc.id] || (isMcp ? 'logs' : 'lifecycle');
 
-    let tabBody = '';
-    if (tab === 'lifecycle') {
-      const evs = [...(rt.lifecycle || [])].reverse();
-      tabBody = evs.length ? evs.map((e) => `
-        <div class="lc-item">
-          <div>
-            <span class="lc-type lc-${esc(e.type)}">${esc(e.type)}</span>
-            <span style="color:#cbd5e1;margin-left:6px;">${esc(e.source || '-')}</span>
-            <span style="color:var(--dim);margin-left:6px;">PID=${esc(e.pid ?? '-')}${e.uptimeSec != null ? ` · 运行 ${e.uptimeSec}s` : ''}${e.code != null ? ` · code=${e.code}` : ''}</span>
+    let drawerHtml = '';
+    if (isOpen) {
+      let body = '';
+      if (tab === 'lifecycle') {
+        const evs = [...(rt.lifecycle || [])].reverse();
+        body = evs.length ? evs.map((e) => `
+          <div class="lc-row">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span class="lc-tag ${esc(e.type)}">${esc(LC_TYPE_LABEL[e.type] || e.type)}</span>
+              <span>${esc(fmtSource(e.source))}</span>
+              <span style="color:var(--text-3);">进程 ${esc(e.pid ?? '-')}${e.uptimeSec != null ? ` · 持续 ${e.uptimeSec} 秒` : ''}${e.code != null ? ` · 退出码 ${e.code}` : ''}</span>
+            </div>
+            <span style="color:var(--text-3);font-variant-numeric:tabular-nums;">${fmtTime(e.at)}</span>
+          </div>`).join('') : '<div class="empty-tip">暂无启停记录</div>';
+      } else if (tab === 'logs') {
+        const logs = (rt.logs || []).slice(-20).join('\n');
+        body = `<pre class="log-text">${esc(logs || '暂无运行日志')}</pre>`;
+      } else {
+        body = `<div style="color:var(--text-2);word-break:break-all;">
+          ${isMcp && rt.tools?.length ? `<div style="margin-bottom:6px;"><strong style="color:var(--text)">已开放工具：</strong>${esc(rt.tools.join('、'))}</div>` : ''}
+          <div style="margin-bottom:4px;"><strong style="color:var(--text)">工作目录：</strong>${esc(svc.cwd || '-')}</div>
+          <div style="margin-bottom:4px;"><strong style="color:var(--text)">探活方式：</strong>${esc(svc.healthUrl || (isMcp ? 'MCP 标准握手与工具清单校验' : '子进程存活检测'))}</div>
+          <div><strong style="color:var(--text)">启动命令：</strong>${esc(svc.command)} ${esc((svc.args || []).join(' '))}</div>
+        </div>`;
+      }
+
+      drawerHtml = `
+        <div class="drawer">
+          <div class="seg-tabs">
+            <button class="seg-tab ${tab==='lifecycle'?'active':''}" onclick="switchTab('${svc.id}','lifecycle')">启停记录 (${(rt.lifecycle||[]).length})</button>
+            <button class="seg-tab ${tab==='logs'?'active':''}" onclick="switchTab('${svc.id}','logs')">运行日志 (${(rt.logs||[]).length})</button>
+            <button class="seg-tab ${tab==='meta'?'active':''}" onclick="switchTab('${svc.id}','meta')">${isMcp ? `工具清单 (${(rt.tools||[]).length})` : '启动配置'}</button>
           </div>
-          <span style="color:var(--dim);font-family:Consolas,monospace;">${fmtTime(e.at)}</span>
-        </div>`).join('') : '<div style="color:var(--dim)">暂无生命周期事件（下次启停自动记录）</div>';
-    } else if (tab === 'logs') {
-      const logs = (rt.logs || []).slice(-18).join('\n');
-      tabBody = `<pre class="log-pre">${esc(logs || '(暂无日志)')}</pre>`;
-    } else {
-      const toolsLine = isMcp && rt.tools?.length ? `<div><b>暴露工具 (${rt.tools.length})：</b>${esc(rt.tools.join(', '))}</div>` : '';
-      tabBody = `<div class="meta-kv">
-        ${toolsLine}
-        <div><b>工作目录：</b>${esc(svc.cwd || '-')}</div>
-        <div><b>启动命令：</b>${esc(svc.command)} ${esc((svc.args || []).join(' '))}</div>
-        <div><b>探活地址：</b>${esc(svc.healthUrl || (isMcp ? 'MCP stdio JSON-RPC initialize + tools/list' : '进程存活检测'))}</div>
-      </div>`;
+          <div class="drawer-body">${body}</div>
+        </div>`;
     }
 
     return `
-      <div class="card">
-        <div class="row">
-          <div class="svc-title">
-            <span class="dot ${esc(status)}"></span>
-            <span>${esc(svc.name)}</span>
+      <div class="svc-card">
+        <div class="svc-head">
+          <div class="svc-name-wrap">
+            <span class="status-dot ${esc(status)}"></span>
+            <div>
+              <div class="svc-name">${esc(svc.name)}</div>
+              <div class="svc-sub">${isMcp ? '按需拉起插件 · 已提供 ' + (rt.tools?.length || 0) + ' 个工具' : `常驻进程 · PID ${esc(rt.pid || '-')} · 异常重启 ${esc(rt.totalRestarts || 0)} 次`}</div>
+            </div>
           </div>
-          <span class="badge ${esc(status)}">${esc(isMcp && status === 'standby' ? '按需就绪' : status)}</span>
+          <span class="status-pill ${esc(status)}">${esc(STATUS_LABEL[status] || status)}</span>
         </div>
 
-        <div class="metrics-strip">
-          <div class="m-stats">
-            ${isMcp ? '模式: <b>stdio 按需拉起</b>' : `PID: <b>${esc(rt.pid || '-')}</b> · 异常重启: <b>${esc(rt.totalRestarts || 0)}</b>`}<br/>
-            探活: <b>${rt.lastHealthOk === true ? '✅ 正常' : rt.lastHealthOk === false ? '❌ 异常' : '待检测'}</b>
-            ${rt.lastLatencyMs != null ? `(${rt.lastLatencyMs}ms)` : ''} · 成功率: <b>${okRate != null ? okRate + '%' : '-'}</b>${avgMs != null ? ` (均 ${avgMs}ms)` : ''}<br/>
-            最近检测: <b>${fmtTime(rt.lastHealthAt)}</b>
-            ${rt.lastError ? `<br/><span style="color:#f87171">报错: ${esc(rt.lastError)}</span>` : ''}
+        <div class="svc-telemetry">
+          <div class="tel-nums">
+            <div class="tel-item">
+              <div class="k">最近响应</div>
+              <div class="v">${rt.lastHealthOk === true ? (rt.lastLatencyMs != null ? rt.lastLatencyMs + ' ms' : '正常') : rt.lastHealthOk === false ? '异常' : '待检测'}</div>
+            </div>
+            <div class="tel-item">
+              <div class="k">近窗可用率</div>
+              <div class="v">${okRate != null ? okRate + '%' : '-'}</div>
+            </div>
+            <div class="tel-item">
+              <div class="k">上次检测</div>
+              <div class="v">${fmtTime(rt.lastHealthAt)}</div>
+            </div>
           </div>
-          <div class="spark-wrap">
+          <div class="spark-box">
             ${buildSparkline(metrics)}
-            <div class="spark-cap">近 ${Math.min(24, metrics.length)} 次探活波形</div>
+            <span class="spark-note">近 ${Math.min(24, metrics.length)} 次健康波形</span>
           </div>
         </div>
 
-        <div class="knobs">
-          <div class="knob-chip"><span>interval</span> ${Math.round((k.healthIntervalMs||60000)/1000)}s</div>
-          <div class="knob-chip"><span>timeout</span> ${k.healthTimeoutMs||4000}ms</div>
-          <div class="knob-chip"><span>backoff</span> ${k.restartBackoffMs||3000}ms</div>
-          <div class="knob-chip"><span>max10m</span> ${k.maxRestartsPer10m||5}</div>
-          ${k.edgeBindAddress ? `<div class="knob-chip"><span>bind</span> ${esc(k.edgeBindAddress)}</div>` : ''}
+        <div class="knob-line">
+          <span>探活间隔 <b>${Math.round((k.healthIntervalMs||60000)/1000)} 秒</b></span>
+          <span>超时阈值 <b>${Math.round((k.healthTimeoutMs||4000)/1000)} 秒</b></span>
+          ${!isMcp ? `<span>重启退避 <b>${Math.round((k.restartBackoffMs||3000)/1000)} 秒</b></span>` : ''}
+          ${k.edgeBindAddress ? `<span>物理网卡 <b>${esc(k.edgeBindAddress)}</b></span>` : ''}
         </div>
+        ${rt.lastError ? `<div style="font-size:12px;color:#fca5a5;">最近异常：${esc(rt.lastError)}</div>` : ''}
 
-        <div class="tabs">
-          <button class="tab-btn ${tab==='lifecycle'?'active':''}" onclick="switchTab('${svc.id}','lifecycle')">生命周期 (${(rt.lifecycle||[]).length})</button>
-          <button class="tab-btn ${tab==='logs'?'active':''}" onclick="switchTab('${svc.id}','logs')">实时日志 (${(rt.logs||[]).length})</button>
-          <button class="tab-btn ${tab==='meta'?'active':''}" onclick="switchTab('${svc.id}','meta')">${isMcp ? `工具 (${(rt.tools||[]).length})` : '配置详情'}</button>
-        </div>
-        <div class="tab-panel">${tabBody}</div>
-
-        <div class="row" style="margin-top:2px;">
-          <div style="display:flex;gap:7px;">
-            <button class="btn sm" onclick="ctl('${svc.id}','restart')">${isMcp ? '立即握手自检' : '平滑重启'}</button>
-            <button class="btn sm primary" onclick="diagnose('${svc.id}', this)">🤖 AI 深度诊断</button>
-          </div>
-          <div>
+        <div class="svc-footer">
+          <div class="svc-actions">
+            <button class="btn sm" onclick="ctl('${svc.id}','restart')">${isMcp ? '握手自检' : '平滑重启'}</button>
+            <button class="btn sm accent" onclick="diagnose('${svc.id}', this)">AI 深度诊断</button>
             ${isMcp ? '' : (status === 'stopped'
               ? `<button class="btn sm ok" onclick="ctl('${svc.id}','start')">启动</button>`
               : `<button class="btn sm danger" onclick="ctl('${svc.id}','stop')">停止</button>`)}
           </div>
+          <button class="btn sm ghost" onclick="toggleDrawer('${svc.id}')">${isOpen ? '收起详情 ▲' : '日志与记录 ▼'}</button>
         </div>
+        ${drawerHtml}
       </div>`;
   }).join('');
 }
@@ -562,93 +727,95 @@ function renderProposals(payload) {
   const verifyWin = payload.schedule?.verifyWindowMs || 600000;
 
   const filters = [
-    ['all', `全部 (${all.length})`],
-    ['proposed', `待审批 (${all.filter(p=>p.stage==='proposed').length})`],
-    ['verifying', `观察验真 (${all.filter(p=>p.stage==='verifying').length})`],
-    ['solidified', `已固化 (${all.filter(p=>p.stage==='solidified').length})`],
-    ['rolled_back', `已回滚 (${all.filter(p=>p.stage==='rolled_back').length})`],
-    ['rejected', `已驳回 (${all.filter(p=>p.stage==='rejected').length})`],
+    ['all', `全部 ${all.length}`],
+    ['proposed', `待拍板 ${all.filter(p=>p.stage==='proposed').length}`],
+    ['verifying', `观察中 ${all.filter(p=>p.stage==='verifying').length}`],
+    ['solidified', `已固化 ${all.filter(p=>p.stage==='solidified').length}`],
+    ['rolled_back', `已回滚 ${all.filter(p=>p.stage==='rolled_back').length}`],
+    ['rejected', `已驳回 ${all.filter(p=>p.stage==='rejected').length}`],
   ];
   document.getElementById('prop-filters').innerHTML = filters.map(([k, label]) =>
-    `<button class="filter-btn ${activePropFilter===k?'active':''}" onclick="setPropFilter('${k}')">${label}</button>`
+    `<button class="pill-btn ${activePropFilter===k?'active':''}" onclick="setPropFilter('${k}')">${label}</button>`
   ).join('');
 
   const list = activePropFilter === 'all' ? all : all.filter((p) => p.stage === activePropFilter);
   const el = document.getElementById('proposals');
   if (!list.length) {
-    el.innerHTML = `<div class="card" style="color:var(--muted);font-size:13px;">当前筛选下暂无提案。你可以点击任意服务卡片上的「🤖 AI 深度诊断」立即生成一条真实 Codex 诊断提案。</div>`;
+    el.innerHTML = `<div class="prop-card" style="color:var(--text-2);font-size:13px;">当前没有符合筛选条件的提案。你可以点击任意服务的「AI 深度诊断」，让 Codex 结合运行日志产出一条诊断建议。</div>`;
     return;
   }
 
   el.innerHTML = list.map((p) => {
+    const svcName = st.services[p.serviceId]?.name || p.serviceId;
     const s1 = 'done';
     const s2 = p.stage === 'proposed' ? 'active' : (p.stage === 'rejected' ? 'fail' : 'done');
     const s3 = p.stage === 'verifying' ? 'active' : (p.stage === 'solidified' ? 'done' : (p.stage === 'rolled_back' ? 'fail' : ''));
     const s4 = p.stage === 'solidified' ? 'done' : (p.stage === 'rolled_back' || p.stage === 'rejected' ? 'fail' : '');
 
-    let verifyBlock = '';
+    let verifyBanner = '';
     if (p.stage === 'verifying' && p.appliedAt) {
       const elapsed = Date.now() - p.appliedAt;
       const pct = Math.min(100, Math.round((elapsed / verifyWin) * 100));
       const remSec = Math.max(0, Math.ceil((verifyWin - elapsed) / 1000));
-      verifyBlock = `
-        <div class="sub-box" style="border-color:rgba(245,158,11,.45);margin-top:10px;">
-          <div class="row">
-            <strong>⏳ M3 去噪验证观察窗进行中（${pct}%）</strong>
-            <span style="color:#fde68a;font-size:11.5px;">${remSec > 0 ? `剩余约 ${fmtDuration(remSec)}，满窗后下轮 RSI 自动裁定` : '已满观察窗，点击右上角“立即执行 RSI 闭环”或等下轮自动固化'}</span>
+      verifyBanner = `
+        <div class="verify-banner">
+          <div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+            <strong style="color:#fde68a;">正在进行去噪验证观察（已完成 ${pct}%）</strong>
+            <span style="color:var(--text-2);">${remSec > 0 ? `还需观察 ${fmtDuration(remSec)}，稳定后自动固化` : '已满观察时间，等待下轮巡检自动固化（也可点右上角立即巡检）'}</span>
           </div>
-          <div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div>
+          <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
         </div>`;
     }
 
     const diffLines = Object.entries(p.knobPatch || {}).map(([k, v]) => {
-      const oldVal = p.prevKnobs ? p.prevKnobs[k] : undefined;
-      return `<div class="diff-line">${esc(k)}: ${oldVal !== undefined ? `<span class="diff-old">${esc(oldVal)}</span>→ ` : ''}<span class="diff-new">${esc(v)}</span></div>`;
-    }).join('') || '<div style="color:var(--dim)">无开关变更</div>';
+      const label = KNOB_LABEL[k] || k;
+      const oldVal = p.prevKnobs && p.prevKnobs[k] !== undefined ? fmtKnobVal(k, p.prevKnobs[k]) : null;
+      return `<div>${esc(label)}：${oldVal ? `<span class="diff-old">${esc(oldVal)}</span>→ ` : ''}<span class="diff-new">${esc(fmtKnobVal(k, v))}</span></div>`;
+    }).join('') || '<div style="color:var(--text-3)">无参数变更</div>';
 
     return `
       <div class="prop-card ${esc(p.stage)}">
-        <div class="row">
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-            <span class="num-pill purple">${esc(p.level)}</span>
-            <span class="num-pill">${esc(p.serviceId)}</span>
-            <strong style="font-size:14px;">${esc(p.title)}</strong>
+        <div class="prop-top">
+          <div class="prop-title-group">
+            <span class="stat-chip ${p.level==='L2'?'accent':'ok'}">${p.level === 'L2' ? '人工审批' : '自动参数调优'}</span>
+            <span class="stat-chip">${esc(svcName)}</span>
+            <span class="prop-title">${esc(p.title.replace(/^\[AI\]\s*/,''))}</span>
           </div>
-          <span style="font-size:11.5px;color:var(--muted);">${fmtDateTime(p.createdAt)}</span>
+          <span class="prop-time">${fmtDateTime(p.createdAt)} · ${esc(STAGE_LABEL[p.stage] || p.stage)}</span>
         </div>
 
-        <div class="stepper">
-          <div class="step ${s1}">G-1 提案生成</div>
-          <div class="step ${s2}">G-2 ${p.decision ? `${p.decision.decision} (${p.decision.actor})` : '待人工裁决'}</div>
-          <div class="step ${s3}">G-3 去噪验真</div>
-          <div class="step ${s4}">G-4 ${p.stage === 'solidified' ? '🟢 已固化' : p.stage === 'rolled_back' ? '🔴 已回滚' : p.stage === 'rejected' ? '🚫 已驳回' : '沉淀认知'}</div>
+        <div class="timeline">
+          <div class="tl-step ${s1}"><span class="n">1</span><span>发现与诊断</span></div>
+          <div class="tl-step ${s2}"><span class="n">2</span><span>${p.decision ? (p.decision.decision === 'Yes' ? '已批准实施' : '已驳回') : '等待拍板'}</span></div>
+          <div class="tl-step ${s3}"><span class="n">3</span><span>去噪观察窗</span></div>
+          <div class="tl-step ${s4}"><span class="n">4</span><span>${p.stage === 'solidified' ? '验证通过已固化' : p.stage === 'rolled_back' ? '恶化已自动回滚' : p.stage === 'rejected' ? '已记入免打扰' : '待沉淀经验'}</span></div>
         </div>
 
-        ${verifyBlock}
+        ${verifyBanner}
 
-        <div class="prop-grid">
-          <div class="sub-box">
-            <h4>🔍 根因归因 ${p.aiReport ? `· ${esc(p.aiReport.advisor)} (${esc(p.aiReport.elapsedSec)}s)` : ''}</h4>
+        <div class="prop-cols">
+          <div class="info-block">
+            <div class="ib-title">根因判断${p.aiReport ? ` · Codex 只读分析（${esc(p.aiReport.elapsedSec)} 秒）` : ''}</div>
             <div>${esc(p.diagnosis)}</div>
           </div>
-          <div class="sub-box">
-            <h4>🎛️ 开关补丁 Diff & 基线</h4>
+          <div class="info-block">
+            <div class="ib-title">参数调整与验证对比</div>
             ${diffLines}
-            ${p.baselineStats ? `<div style="margin-top:6px;color:var(--muted);font-size:11.5px;">生效前基线：采样 ${p.baselineStats.count} 次 · 失败率 ${Math.round(p.baselineStats.failRate*100)}% · 均耗时 ${p.baselineStats.avgMs}ms</div>` : ''}
-            ${p.verification ? `<div style="margin-top:4px;color:#6ee7b7;font-size:11.5px;">验真结果：<b>${esc(p.verification.verdict)}</b> · 采样 ${p.verification.post?.count ?? 0} 次 · 失败率 ${Math.round((p.verification.post?.failRate||0)*100)}%（${esc(p.verification.note)}）</div>` : ''}
+            ${p.baselineStats ? `<div style="margin-top:8px;font-size:12px;color:var(--text-2);">改动前基线：采样 ${p.baselineStats.count} 次 · 失败率 ${Math.round(p.baselineStats.failRate*100)}% · 平均响应 ${p.baselineStats.avgMs} ms</div>` : ''}
+            ${p.verification ? `<div style="margin-top:4px;font-size:12px;color:#6ee7b7;">验真结论：采样 ${p.verification.post?.count ?? 0} 次 · 失败率 ${Math.round((p.verification.post?.failRate||0)*100)}%（${esc(p.verification.note)}）</div>` : ''}
           </div>
           ${p.aiReport ? `
-          <div class="sub-box">
-            <h4>🛠️ Codex 代码/架构修复建议</h4>
+          <div class="info-block">
+            <div class="ib-title">AI 工程优化建议（只读参考）</div>
             <div>${esc(p.aiReport.patchPlan)}</div>
-            <div style="margin-top:6px;color:var(--muted);font-size:11.5px;"><b>验证/回滚条件：</b>${esc(p.aiReport.verifySteps)}</div>
+            <div style="margin-top:8px;font-size:12px;color:var(--text-2);">验证与回滚建议：${esc(p.aiReport.verifySteps)}</div>
           </div>` : ''}
         </div>
 
         ${p.stage === 'proposed' ? `
-        <div style="display:flex;gap:10px;margin-top:12px;">
-          <button class="btn ok" onclick="decide('${p.id}','Yes')">✅ Yes · 批准实施并进入 10 分钟验真</button>
-          <button class="btn danger" onclick="decide('${p.id}','No')">🚫 No · 驳回并沉淀至 G-4 免打扰</button>
+        <div style="display:flex;gap:10px;margin-top:16px;">
+          <button class="btn ok" onclick="decide('${p.id}','Yes')">批准生效并开始观察</button>
+          <button class="btn danger" onclick="decide('${p.id}','No')">驳回并记住此边界</button>
         </div>` : ''}
       </div>`;
   }).join('');
@@ -657,29 +824,34 @@ function renderProposals(payload) {
 function renderCognition(st) {
   const cog = st.cognition || {};
   document.getElementById('cognition-summary').innerHTML = `
-    <div class="row">
-      <div><strong>蒸馏摘要：</strong>${esc(cog.summary || '暂无')}</div>
-      <span style="font-size:11.5px;color:var(--muted);">最近蒸馏：${fmtDateTime(cog.lastDistilledAt)}</span>
-    </div>`;
+    <div><strong>系统进化摘要：</strong>${esc(cog.summary || '尚无记录')}</div>
+    <div style="color:var(--text-3);font-size:12px;">最近蒸馏整理：${fmtDateTime(cog.lastDistilledAt)}</div>`;
 
   const pbs = [...(cog.provenPlaybooks || [])].reverse();
-  document.getElementById('cnt-playbooks').textContent = pbs.length;
-  document.getElementById('playbooks-list').innerHTML = pbs.length ? pbs.map((x) => `
-    <div class="cog-item">
-      <div class="row"><strong>${esc(x.title)}</strong><span style="font-size:11px;color:var(--dim)">${fmtDateTime(x.solidifiedAt)}</span></div>
-      <div style="color:var(--muted);font-size:11.5px;margin-top:4px;">服务：<code>${esc(x.serviceId)}</code> · 固化开关：<code>${esc(JSON.stringify(x.knobPatch))}</code></div>
-    </div>`).join('') : '<div style="color:var(--dim);font-size:12px;margin-top:8px;">暂无已固化先验（提案通过 M3 验证窗后自动沉淀）</div>';
+  document.getElementById('cnt-playbooks').textContent = `${pbs.length} 条`;
+  document.getElementById('playbooks-list').innerHTML = pbs.length ? pbs.map((x) => {
+    const svcName = st.services[x.serviceId]?.name || x.serviceId;
+    const patchDesc = Object.entries(x.knobPatch || {}).map(([k, v]) => `${KNOB_LABEL[k] || k} → ${fmtKnobVal(k, v)}`).join('，');
+    return `
+      <div class="cog-row">
+        <div style="display:flex;justify-content:space-between;gap:10px;">
+          <strong>${esc(x.title.replace(/^\[AI\]\s*/,''))}</strong>
+          <span style="color:var(--text-3);font-size:11.5px;white-space:nowrap;">${fmtDateTime(x.solidifiedAt)}</span>
+        </div>
+        <div style="color:var(--text-2);font-size:12px;margin-top:4px;">对象：${esc(svcName)} · 固化参数：${esc(patchDesc || '无')}</div>
+      </div>`;
+  }).join('') : '<div class="empty-tip">暂无已固化经验，提案通过 10 分钟观察窗后会自动沉淀到这里。</div>';
 
   const dis = [...(cog.dismissedPatterns || [])].reverse();
-  document.getElementById('cnt-dismissed').textContent = dis.length;
+  document.getElementById('cnt-dismissed').textContent = `${dis.length} 条`;
   document.getElementById('dismissed-list').innerHTML = dis.length ? dis.map((x) => `
-    <div class="cog-item">
-      <div class="row">
-        <strong>${esc(x.patternKey)}</strong>
-        <button class="btn sm" onclick="undismiss('${esc(x.patternKey)}')">解除免打扰</button>
+    <div class="cog-row">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
+        <strong>${esc(x.reason || '人工驳回项')}</strong>
+        <button class="btn sm ghost" onclick="undismiss('${esc(x.patternKey)}')">恢复提醒</button>
       </div>
-      <div style="color:var(--muted);font-size:11.5px;margin-top:4px;">驳回理由：${esc(x.reason)} · ${fmtDateTime(x.at)}</div>
-    </div>`).join('') : '<div style="color:var(--dim);font-size:12px;margin-top:8px;">暂无免打扰边界（驳回提案时自动沉淀）</div>';
+      <div style="color:var(--text-3);font-size:12px;margin-top:3px;">关联服务：${esc(st.services[x.serviceId]?.name || x.serviceId)} · 记录于 ${fmtDateTime(x.at)}</div>
+    </div>`).join('') : '<div class="empty-tip">暂无屏蔽规则，驳回不想要的提案后会自动记入此处。</div>';
 }
 
 function updateLiveTimers() {
@@ -701,11 +873,11 @@ async function refresh() {
   }).length;
 
   document.getElementById('subline').textContent =
-    `物理局域网 IP: ${payload.detectedLanIp} · 总线 G 最近落盘: ${fmtDateTime(st.updatedAt)} · 模式: 分级受控 RSI (L1 自动 / L2 人工)`;
+    `独立常驻运行 · 本机网卡 ${payload.detectedLanIp} · 最近同步 ${fmtTime(st.updatedAt)}`;
   document.getElementById('kpi-health').textContent = `${healthy} / ${svcs.length}`;
   document.getElementById('kpi-uptime').textContent = fmtDuration(payload.uptimeSec);
 
-  renderTopology(payload);
+  renderOverview(payload);
   renderServices(st);
   renderProposals(payload);
   renderCognition(st);
