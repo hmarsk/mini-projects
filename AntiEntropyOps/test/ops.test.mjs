@@ -9,6 +9,7 @@ process.env.AEOPS_DATA_DIR = tmpDir;
 process.env.AEOPS_VERIFY_WINDOW_MS = '50';
 
 const { StateBusG } = await import('../src/bus.mjs');
+const { ServiceSupervisor } = await import('../src/supervisor.mjs');
 const { RsiEngine } = await import('../src/rsi.mjs');
 const { createOpsApp } = await import('../src/server.mjs');
 
@@ -142,6 +143,24 @@ test('HTTP 控制面接口联调：/api/health、/api/state、看板 HTML 与审
     assert.equal(decRes.proposal.stage, 'verifying');
   } finally {
     server.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('MCP stdio 探活：真实握手校验 mcp-multi-llm 与 mcp-codex 工具列表', async () => {
+  const bus = new StateBusG(path.join(tmpDir, 'bus6.json'));
+  const sup = new ServiceSupervisor(bus);
+  await sup.probeSingleMcp('mcp-multi-llm');
+  await sup.probeSingleMcp('mcp-codex');
+
+  const rtMulti = bus.state.runtime['mcp-multi-llm'];
+  const rtCodex = bus.state.runtime['mcp-codex'];
+  assert.equal(rtMulti.status, 'standby');
+  assert.equal(rtMulti.lastHealthOk, true);
+  assert.ok(rtMulti.tools.includes('council_review'));
+
+  assert.equal(rtCodex.status, 'standby');
+  assert.equal(rtCodex.lastHealthOk, true);
+  assert.ok(rtCodex.tools.includes('codex_exec'));
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
 });

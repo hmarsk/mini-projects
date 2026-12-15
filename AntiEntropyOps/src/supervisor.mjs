@@ -17,6 +17,59 @@ function killProcessTree(pid) {
   });
 }
 
+function probeMcpStdio(svc) {
+  return new Promise((resolve) => {
+    if (!fs.existsSync(svc.command) || (svc.args?.[0] && !fs.existsSync(svc.args[0]))) {
+      return resolve({ ok: false, ms: 0, error: 'MCP executable or script not found' });
+    }
+    const t0 = Date.now();
+    const timeoutMs = Number(svc.knobs?.healthTimeoutMs || 6000);
+    const child = spawn(svc.command, svc.args || [], {
+      cwd: svc.cwd && fs.existsSync(svc.cwd) ? svc.cwd : process.cwd(),
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let done = false;
+    let buf = '';
+    let errText = '';
+    const finish = (result) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { child.kill(); } catch {}
+      resolve(result);
+    };
+    const timer = setTimeout(() => {
+      finish({ ok: false, ms: Date.now() - t0, error: `MCP handshake timeout (${timeoutMs}ms)` });
+    }, timeoutMs);
+
+    child.stderr?.on('data', (d) => { errText += d.toString('utf8'); });
+    child.on('error', (err) => finish({ ok: false, ms: Date.now() - t0, error: err.message }));
+    child.stdout?.on('data', (d) => {
+      buf += d.toString('utf8');
+      const lines = buf.split('\n');
+      buf = lines.pop() || '';
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        try {
+          const msg = JSON.parse(line);
+          if (msg.id === 2 && Array.isArray(msg.result?.tools)) {
+            const tools = msg.result.tools.map((t) => t.name);
+            return finish({ ok: true, ms: Date.now() - t0, tools });
+          }
+        } catch {}
+      }
+    });
+    child.on('exit', () => {
+      if (!done) finish({ ok: false, ms: Date.now() - t0, error: errText.trim() || 'MCP exited before handshake' });
+    });
+
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'aeops-probe', version: '1.0' } } }) + '\n');
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) + '\n');
+  });
+}
+
 export class ServiceSupervisor {
   constructor(bus) {
     this.bus = bus;
@@ -70,6 +123,14 @@ export class ServiceSupervisor {
     const svc = this.bus.state.services[id];
     const rt = this.bus.state.runtime[id];
     if (!svc || !rt) return false;
+    if (svc.kind === 'mcp-stdio') {
+      rt.status = 'standby';
+      rt.pid = null;
+      this.bus.appendLog(id, 'MCP stdio on-demand mode ready; scheduling initial handshake probe');
+      this.bus.save();
+      this.probeSingleMcp(id).catch(() => {});
+      return true;
+    }
     if (this.children.has(id)) return true;
 
     if (!fs.existsSync(svc.command)) {
@@ -143,14 +204,38 @@ export class ServiceSupervisor {
     this.bus.save();
   }
 
-  async restartService(id, reason = 'manual') {
+  async probeSingleMcp(id) {
+    const svc = this.bus.state.services[id];
     const rt = this.bus.state.runtime[id];
+    if (!svc || !rt || svc.kind !== 'mcp-stdio') return;
+    const res = await probeMcpStdio(svc);
+    this.bus.recordHealth(id, { ok: res.ok, ms: res.ms, error: res.error || '' });
+    if (res.ok) {
+      rt.status = 'standby';
+      rt.consecutiveFails = 0;
+      rt.tools = res.tools || [];
+      this.bus.appendLog(id, `MCP handshake OK (${res.ms}ms, tools=${rt.tools.join(',')})`);
+    } else {
+      rt.status = 'degraded';
+      rt.consecutiveFails = (rt.consecutiveFails || 0) + 1;
+      this.bus.appendLog(id, `MCP handshake FAILED: ${res.error}`);
+    }
+    this.bus.save();
+  }
+
+  async restartService(id, reason = 'manual') {
+    const svc = this.bus.state.services[id];
+    const rt = this.bus.state.runtime[id];
+    if (svc?.kind === 'mcp-stdio') {
+      if (rt) this.bus.appendLog(id, `Manual MCP handshake probe (${reason})`);
+      await this.probeSingleMcp(id);
+      return;
+    }
     if (rt) {
       rt.consecutiveFails = 0;
       this.bus.appendLog(id, `Restart requested (${reason})`);
     }
     await this.stopService(id);
-    const svc = this.bus.state.services[id];
     if (svc && svc.knobs?.enabled !== false) {
       this.startService(id);
     }
@@ -203,8 +288,13 @@ export class ServiceSupervisor {
       const rt = this.bus.state.runtime[id];
       if (!rt || svc.knobs?.enabled === false) continue;
 
-      const interval = Number(svc.knobs?.healthIntervalMs || 15000);
+      const interval = Number(svc.knobs?.healthIntervalMs || 60000);
       if (now - (rt.lastHealthAt || 0) < interval - 1000) continue;
+
+      if (svc.kind === 'mcp-stdio') {
+        await this.probeSingleMcp(id);
+        continue;
+      }
 
       // 无 healthUrl 的服务（如 ESPBridge）检查子进程存活即可
       if (!svc.healthUrl) {

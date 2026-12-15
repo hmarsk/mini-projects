@@ -22,6 +22,7 @@
     .row { display:flex; align-items:center; justify-content:space-between; gap:8px; }
     .badge { font-size:11px; padding:2px 8px; border-radius:999px; font-weight:600; }
     .running { background:rgba(16,185,129,.18); color:#34d399; }
+    .standby { background:rgba(6,182,212,.18); color:#22d3ee; }
     .degraded { background:rgba(245,158,11,.18); color:#fbbf24; }
     .stopped { background:rgba(139,155,180,.18); color:#94a3b8; }
     .circuit_open { background:rgba(239,68,68,.2); color:#f87171; }
@@ -91,26 +92,28 @@ async function refresh() {
   svcEl.innerHTML = Object.values(st.services).map((svc) => {
     const rt = st.runtime[svc.id] || {};
     const status = rt.status || 'stopped';
+    const isMcp = svc.kind === 'mcp-stdio';
     const logs = (rt.logs || []).slice(-6).join('\n');
+    const toolsText = isMcp && Array.isArray(rt.tools) && rt.tools.length ? `<br/>已暴露工具: <b>${esc(rt.tools.join(', '))}</b>` : '';
     return `
       <div class="card">
         <div class="row">
           <strong>${esc(svc.name)}</strong>
-          <span class="badge ${esc(status)}">${esc(status)}</span>
+          <span class="badge ${esc(status)}">${esc(isMcp && status === 'standby' ? '按需就绪' : status)}</span>
         </div>
         <div class="kv">
-          PID: <b>${esc(rt.pid || '-')}</b> · 重启次数: <b>${esc(rt.totalRestarts || 0)}</b><br/>
+          ${isMcp ? '模式: <b>stdio 按需拉起</b>' : `PID: <b>${esc(rt.pid || '-')}</b> · 重启次数: <b>${esc(rt.totalRestarts || 0)}</b>`}<br/>
           最近探活: <b>${rt.lastHealthOk === true ? '✅ 正常' : rt.lastHealthOk === false ? '❌ 异常' : '待检测'}</b>
-          ${rt.lastLatencyMs != null ? `(${rt.lastLatencyMs}ms)` : ''}<br/>
-          开关: <b>timeout=${svc.knobs.healthTimeoutMs}ms · backoff=${svc.knobs.restartBackoffMs}ms</b>
+          ${rt.lastLatencyMs != null ? `(${rt.lastLatencyMs}ms)` : ''}${toolsText}<br/>
+          开关: <b>interval=${Math.round((svc.knobs.healthIntervalMs || 60000)/1000)}s · timeout=${svc.knobs.healthTimeoutMs}ms</b>
           ${svc.knobs.edgeBindAddress ? `<br/>绑定网卡: <b>${esc(svc.knobs.edgeBindAddress)}</b>` : ''}
           ${rt.lastError ? `<br/><span style="color:#f87171">最近报错: ${esc(rt.lastError)}</span>` : ''}
         </div>
         <div class="actions">
-          <button class="btn" onclick="ctl('${svc.id}','restart')">重启</button>
-          ${status === 'stopped'
+          <button class="btn" onclick="ctl('${svc.id}','restart')">${isMcp ? '立即握手自检' : '重启'}</button>
+          ${isMcp ? '' : (status === 'stopped'
             ? `<button class="btn ok" onclick="ctl('${svc.id}','start')">启动</button>`
-            : `<button class="btn danger" onclick="ctl('${svc.id}','stop')">停止</button>`}
+            : `<button class="btn danger" onclick="ctl('${svc.id}','stop')">停止</button>`)}
         </div>
         <div class="logs">${esc(logs || '(暂无日志)')}</div>
       </div>`;
