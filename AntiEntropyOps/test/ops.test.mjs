@@ -90,32 +90,55 @@ test('分级 RSI L1 回滚：验证期恶化自动恢复 prevKnobs 快照(🔴)'
   assert.equal(bus.state.services.aienvcheck.knobs.healthTimeoutMs, 4000);
 });
 
-test('分级 RSI L2：熔断提案必须人工裁决，No 驳回写入 G-4 免打扰', async () => {
+test('分级 RSI L2 + 阶段二 AI 参谋：熔断自动触发只读 AI 归因并强制人工裁决，No 驳回写入 G-4 免打扰', async () => {
   const bus = new StateBusG(path.join(tmpDir, 'bus4.json'));
   const sup = makeStubSupervisor(bus);
-  const rsi = new RsiEngine(bus, sup);
+  let aiCalls = 0;
+  const mockAdvisor = async ({ svc }) => {
+    aiCalls += 1;
+    return {
+      advisor: 'codex (mock)',
+      elapsedSec: 0.1,
+      title: `${svc.name} 中继断连根因`,
+      rootCause: 'ESP32 目标设备离线导致桥接反复重连',
+      patchPlan: '检查 192.168.50.176 供电或开启离线退避开关',
+      verifySteps: '恢复供电后确认 10 分钟内无重启',
+    };
+  };
+  const rsi = new RsiEngine(bus, sup, { advisorFn: mockAdvisor });
 
   bus.state.runtime.espbridge.status = 'circuit_open';
   await rsi.runCycle();
 
   const prop = bus.state.proposals[0];
+  assert.equal(aiCalls, 1);
   assert.equal(prop.level, 'L2');
   assert.equal(prop.stage, 'proposed'); // 未经人工批准绝不自动执行
+  assert.equal(prop.aiReport.advisor, 'codex (mock)');
   assert.equal(sup.restarts.length, 0);
 
   await rsi.decideProposal(prop.id, { decision: 'No', reason: 'ESP32 已断电维护中' });
   assert.equal(prop.stage, 'rejected');
   assert.equal(bus.state.cognition.dismissedPatterns.length, 1);
 
-  // 再次执行诊断，因已记入免打扰常识，不再重复生成相同提案
+  // 再次执行诊断，因已记入免打扰常识且处于冷却期，不再重复调用 AI 或生成相同提案
   await rsi.runCycle();
+  assert.equal(aiCalls, 1);
   assert.equal(bus.state.proposals.length, 1);
 });
 
-test('HTTP 控制面接口联调：/api/health、/api/state、看板 HTML 与审批接口', async () => {
+test('HTTP 控制面接口联调：/api/health、/api/state、手动 AI 诊断与审批接口', async () => {
   const bus = new StateBusG(path.join(tmpDir, 'bus5.json'));
   const sup = makeStubSupervisor(bus);
-  const rsi = new RsiEngine(bus, sup);
+  const mockAdvisor = async ({ svc }) => ({
+    advisor: 'codex (mock)',
+    elapsedSec: 0.1,
+    title: `${svc.name} 预防性巡检建议`,
+    rootCause: '当前运行稳定',
+    patchPlan: '建议定期检查磁盘空间',
+    verifySteps: '确认单测通过',
+  });
+  const rsi = new RsiEngine(bus, sup, { advisorFn: mockAdvisor });
   const { server } = createOpsApp({ bus, supervisor: sup, rsi });
 
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
@@ -127,14 +150,14 @@ test('HTTP 控制面接口联调：/api/health、/api/state、看板 HTML 与审
     assert.equal(health.ok, true);
 
     const html = await fetch(`${base}/`).then((r) => r.text());
-    assert.ok(html.includes('AntiEntropyOps'));
+    assert.ok(html.includes('AI 深度诊断'));
 
-    bus.state.runtime.espbridge.status = 'circuit_open';
-    const runRes = await fetch(`${base}/api/rsi/run`, { method: 'POST' }).then((r) => r.json());
-    assert.equal(runRes.ok, true);
-    const propId = runRes.state.proposals[0].id;
+    const diagRes = await fetch(`${base}/api/services/ptdeck/diagnose`, { method: 'POST' }).then((r) => r.json());
+    assert.equal(diagRes.ok, true);
+    assert.equal(diagRes.proposal.level, 'L2');
+    assert.equal(diagRes.proposal.aiReport.advisor, 'codex (mock)');
 
-    const decRes = await fetch(`${base}/api/proposals/${propId}/decide`, {
+    const decRes = await fetch(`${base}/api/proposals/${diagRes.proposal.id}/decide`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ decision: 'Yes', reason: '恢复服务' }),

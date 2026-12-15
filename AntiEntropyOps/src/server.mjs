@@ -89,6 +89,15 @@ export function createOpsApp({ bus, supervisor, rsi } = {}) {
         return sendJson(res, 200, { ok: true, state: stateBus.getSnapshot() });
       }
 
+      // 阶段二：手动触发单个服务的只读 Codex AI 深度诊断
+      const diagMatch = p.match(/^\/api\/services\/([a-z0-9-]+)\/diagnose$/i);
+      if (diagMatch && req.method === 'POST') {
+        const id = diagMatch[1];
+        if (!stateBus.state.services[id]) return sendJson(res, 404, { ok: false, error: 'Unknown service' });
+        const proposal = await engine.diagnoseWithAi(id, { reason: 'manual-ui', force: true });
+        return sendJson(res, 200, { ok: true, proposal, state: stateBus.getSnapshot() });
+      }
+
       // 手动触发一轮健康探活 + RSI 外循环
       if (p === '/api/rsi/run' && req.method === 'POST') {
         await sup.runHealthChecks();

@@ -71,6 +71,20 @@ async function ctl(id, action) {
   await refresh();
 }
 
+async function diagnose(id, btn) {
+  const prev = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = 'Codex 诊断中...';
+  try {
+    const res = await api(`/api/services/${id}/diagnose`, { method: 'POST' });
+    if (!res.ok) alert(res.error || '诊断失败');
+    await refresh();
+  } finally {
+    btn.disabled = false;
+    btn.textContent = prev;
+  }
+}
+
 async function runRsi() {
   await api('/api/rsi/run', { method: 'POST' });
   await refresh();
@@ -111,6 +125,7 @@ async function refresh() {
         </div>
         <div class="actions">
           <button class="btn" onclick="ctl('${svc.id}','restart')">${isMcp ? '立即握手自检' : '重启'}</button>
+          <button class="btn primary" onclick="diagnose('${svc.id}', this)">AI 深度诊断</button>
           ${isMcp ? '' : (status === 'stopped'
             ? `<button class="btn ok" onclick="ctl('${svc.id}','start')">启动</button>`
             : `<button class="btn danger" onclick="ctl('${svc.id}','stop')">停止</button>`)}
@@ -133,7 +148,8 @@ async function refresh() {
       </div>
       <div class="kv">
         归因：${esc(p.diagnosis)}<br/>
-        开关补丁：<code>${esc(JSON.stringify(p.knobPatch))}</code> · 预期：${esc(p.expected)}
+        ${p.aiReport ? `AI 参谋：<b>${esc(p.aiReport.advisor)}</b> (${esc(p.aiReport.elapsedSec)}s)<br/>修复方案：<b>${esc(p.aiReport.patchPlan)}</b><br/>` : ''}
+        开关补丁：<code>${esc(JSON.stringify(p.knobPatch))}</code> · 预期/验证：${esc(p.expected)}
         ${p.verification ? `<br/>验真结论：<b>${esc(p.verification.verdict)}</b> — ${esc(p.verification.note)}` : ''}
       </div>
       ${p.stage === 'proposed' ? `

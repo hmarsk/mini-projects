@@ -3,8 +3,10 @@
 // 100% 经由唯一星型总线 G (StateBusG) 异步读写，模块间零直接依赖
 import crypto from 'node:crypto';
 import { detectPhysicalLanIp } from './bus.mjs';
+import { runCodexAdvisor } from './advisor.mjs';
 
 const VERIFY_WINDOW_MS = Number(process.env.AEOPS_VERIFY_WINDOW_MS || 10 * 60 * 1000);
+const AI_COOLDOWN_MS = Number(process.env.AEOPS_AI_COOLDOWN_MS || 30 * 60 * 1000);
 
 function calcWindowStats(metrics = []) {
   if (!metrics.length) return { count: 0, failRate: 0, avgMs: 0 };
@@ -14,9 +16,11 @@ function calcWindowStats(metrics = []) {
 }
 
 export class RsiEngine {
-  constructor(bus, supervisor) {
+  constructor(bus, supervisor, { advisorFn = runCodexAdvisor } = {}) {
     this.bus = bus;
     this.supervisor = supervisor;
+    this.advisorFn = advisorFn;
+    this.lastAiAt = new Map(); // serviceId -> timestamp (30m cooldown anti-burn guard)
     this.timer = null;
   }
 
@@ -35,15 +39,57 @@ export class RsiEngine {
 
   // 执行一轮外循环：M1 提案 -> M2 分级网关 -> M3 去噪验真 -> M4 定长蒸馏
   async runCycle() {
-    this.runModule1Advisor();
+    await this.runModule1Advisor();
     await this.runModule2AutoGateway();
     await this.runModule3Verifier();
     this.runModule4Distiller();
     return this.bus.getSnapshot();
   }
 
+  // 阶段二：调用只读 AI 参谋（Codex）对指定服务做根因与修复方案分析，生成 L2 提案写入 G-1
+  async diagnoseWithAi(serviceId, { reason = 'manual-ui', force = false } = {}) {
+    const svc = this.bus.state.services[serviceId];
+    const rt = this.bus.state.runtime[serviceId];
+    if (!svc || !rt) throw new Error(`Unknown service: ${serviceId}`);
+
+    const now = Date.now();
+    const last = this.lastAiAt.get(serviceId) || 0;
+    if (!force && now - last < AI_COOLDOWN_MS) {
+      return null;
+    }
+
+    this.lastAiAt.set(serviceId, now);
+    this.bus.appendLog(serviceId, `Stage-2 AI Advisor (Codex) diagnosing (${reason})...`);
+    this.bus.save();
+
+    const report = await this.advisorFn({
+      svc,
+      rt,
+      cognition: this.bus.state.cognition,
+      reason,
+    });
+
+    const patternKey = force ? `${serviceId}:ai_manual:${now}` : `${serviceId}:circuit_or_high_fail`;
+    const proposal = this.bus.addProposal({
+      id: `prop-${crypto.randomBytes(4).toString('hex')}`,
+      serviceId,
+      level: 'L2',
+      patternKey,
+      title: `[AI] ${report.title}`,
+      diagnosis: report.rootCause,
+      knobPatch: { restartBackoffMs: Math.min(15000, Number(svc.knobs?.restartBackoffMs || 3000) + 2000) },
+      expected: report.verifySteps,
+      aiReport: report,
+      stage: 'proposed',
+      createdAt: Date.now(),
+    });
+    this.bus.appendLog(serviceId, `Stage-2 AI Advisor produced L2 proposal ${proposal.id} (${report.elapsedSec}s)`);
+    this.bus.save();
+    return proposal;
+  }
+
   // ===== 模块一：旁路诊断参谋（挖掘漂移/超时/熔断，生成限流提案写入 G-1） =====
-  runModule1Advisor() {
+  async runModule1Advisor() {
     const dismissedKeys = new Set((this.bus.state.cognition.dismissedPatterns || []).map((d) => d.patternKey));
     const currentLanIp = detectPhysicalLanIp();
 
@@ -103,22 +149,33 @@ export class RsiEngine {
         }
       }
 
-      // 场景 3 (L2 人工审批级)：服务进入熔断态或持续高失败率 -> 需人工裁决是否代码排查/重置熔断
+      // 场景 3 (L2 人工审批级)：服务进入熔断态或持续高失败率 -> 优先拉起阶段二 AI 参谋只读归因（带 30m 冷却与优雅降级）
       if (rt.status === 'circuit_open' || (stats.count >= 6 && stats.failRate >= 0.5)) {
         const patternKey = `${id}:circuit_or_high_fail`;
         if (!dismissedKeys.has(patternKey)) {
-          this.bus.addProposal({
-            id: `prop-${crypto.randomBytes(4).toString('hex')}`,
-            serviceId: id,
-            level: 'L2', // L2 涉及高风险恢复或代码级排查，强制经人工 Yes/No 网关
-            patternKey,
-            title: `${svc.name} 异常高故障率/熔断，申请人工确认排查或重置恢复`,
-            diagnosis: `状态=${rt.status}，近窗失败率=${Math.round(stats.failRate * 100)}%，最近报错：${rt.lastError || '未知'}`,
-            knobPatch: { restartBackoffMs: Math.min(15000, Number(svc.knobs?.restartBackoffMs || 3000) + 2000) },
-            expected: '经人工批准后重置熔断并拉大退避间隔；若为代码 Bug 请结合日志修复源码',
-            stage: 'proposed',
-            createdAt: Date.now(),
-          });
+          let aiProp = null;
+          try {
+            aiProp = await this.diagnoseWithAi(id, {
+              reason: `auto-anomaly(status=${rt.status}, failRate=${Math.round(stats.failRate * 100)}%)`,
+              force: false,
+            });
+          } catch (err) {
+            this.bus.appendLog(id, `AI Advisor fallback to rule-based L2: ${err?.message || err}`);
+          }
+          if (!aiProp) {
+            this.bus.addProposal({
+              id: `prop-${crypto.randomBytes(4).toString('hex')}`,
+              serviceId: id,
+              level: 'L2',
+              patternKey,
+              title: `${svc.name} 异常高故障率/熔断，申请人工确认排查或重置恢复`,
+              diagnosis: `状态=${rt.status}，近窗失败率=${Math.round(stats.failRate * 100)}%，最近报错：${rt.lastError || '未知'}`,
+              knobPatch: { restartBackoffMs: Math.min(15000, Number(svc.knobs?.restartBackoffMs || 3000) + 2000) },
+              expected: '经人工批准后重置熔断并拉大退避间隔；若为代码 Bug 请结合日志修复源码',
+              stage: 'proposed',
+              createdAt: Date.now(),
+            });
+          }
         }
       }
     }
