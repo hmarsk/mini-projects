@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>AntiEntropyOps · 反熵增守护与 RSI 控制面板</title>
+  <style>
+    :root { --bg:#090b10; --card:#121622; --border:#1f273a; --text:#e6edf7; --muted:#8b9bb4; --ok:#10b981; --warn:#f59e0b; --err:#ef4444; --accent:#6366f1; }
+    * { box-sizing:border-box; }
+    body { margin:0; background:var(--bg); color:var(--text); font-family:"Segoe UI","PingFang SC",system-ui,sans-serif; padding:24px; }
+    .wrap { max-width:1180px; margin:0 auto; }
+    header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; margin-bottom:20px; }
+    h1 { font-size:20px; margin:0; letter-spacing:.2px; }
+    .sub { font-size:12px; color:var(--muted); margin-top:4px; }
+    .btn { background:#1c2336; color:var(--text); border:1px solid var(--border); padding:7px 12px; border-radius:8px; cursor:pointer; font-size:12px; }
+    .btn:hover { border-color:var(--accent); }
+    .btn.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+    .btn.ok { background:rgba(16,185,129,.16); border-color:var(--ok); color:#6ee7b7; }
+    .btn.danger { background:rgba(239,68,68,.15); border-color:var(--err); color:#fca5a5; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:14px; margin-bottom:20px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; }
+    .row { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+    .badge { font-size:11px; padding:2px 8px; border-radius:999px; font-weight:600; }
+    .running { background:rgba(16,185,129,.18); color:#34d399; }
+    .degraded { background:rgba(245,158,11,.18); color:#fbbf24; }
+    .stopped { background:rgba(139,155,180,.18); color:#94a3b8; }
+    .circuit_open { background:rgba(239,68,68,.2); color:#f87171; }
+    .kv { font-size:12px; color:var(--muted); margin-top:8px; line-height:1.7; }
+    .kv b { color:var(--text); font-weight:500; }
+    .actions { display:flex; gap:8px; margin-top:12px; }
+    .logs { background:#0b0e16; border:1px solid var(--border); border-radius:8px; padding:8px 10px; font-family:Consolas,monospace; font-size:11px; color:#9fb0cc; max-height:100px; overflow:auto; margin-top:10px; white-space:pre-wrap; }
+    .section-title { font-size:14px; font-weight:600; margin:18px 0 10px; display:flex; align-items:center; justify-content:space-between; }
+    .prop { border:1px solid var(--border); border-radius:10px; padding:12px 14px; margin-bottom:10px; background:#0e121c; }
+    .pill { display:inline-block; font-size:11px; padding:2px 7px; border-radius:6px; background:#1c2336; color:#a5b4fc; margin-right:6px; }
+    .cognition { font-size:13px; line-height:1.7; color:#cbd5e1; }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>🛡️ AntiEntropyOps · 反熵增守护与受控 RSI 中枢</h1>
+      <div class="sub" id="meta">正在连接总线 G...</div>
+    </div>
+    <div style="display:flex;gap:8px;">
+      <button class="btn" onclick="refresh()">刷新状态</button>
+      <button class="btn primary" onclick="runRsi()">立即执行一轮 RSI 诊断</button>
+    </div>
+  </header>
+
+  <div class="section-title"><span>内循环 · 托管服务与多态开关（Knobs）</span></div>
+  <div class="grid" id="services"></div>
+
+  <div class="section-title"><span>总线 G · 外循环 RSI 提案与去噪验真（G-1 / G-2 / G-3）</span></div>
+  <div class="card" id="proposals">暂无外循环提案（系统运行平稳）。</div>
+
+  <div class="section-title"><span>G-4 · 自认知进化底座（定长蒸馏）</span></div>
+  <div class="card cognition" id="cognition"></div>
+</div>
+<script>
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;' }[c]));
+
+async function api(url, opts = {}) {
+  const r = await fetch(url, { headers: { 'Content-Type': 'application/json' }, ...opts });
+  return r.json();
+}
+
+async function ctl(id, action) {
+  await api(`/api/services/${id}/${action}`, { method: 'POST' });
+  await refresh();
+}
+
+async function runRsi() {
+  await api('/api/rsi/run', { method: 'POST' });
+  await refresh();
+}
+
+async function decide(id, decision) {
+  const reason = decision === 'No' ? (prompt('填写驳回理由（将沉淀进 G-4 免打扰常识）：', '暂时不需要') || '人工驳回') : '人工确认批准';
+  await api(`/api/proposals/${id}/decide`, { method: 'POST', body: JSON.stringify({ decision, reason }) });
+  await refresh();
+}
+
+async function refresh() {
+  const data = await api('/api/state');
+  const st = data.state;
+  document.getElementById('meta').textContent =
+    `物理局域网 IP: ${data.detectedLanIp} · 总线更新时间: ${new Date(st.updatedAt).toLocaleTimeString()}`;
+
+  const svcEl = document.getElementById('services');
+  svcEl.innerHTML = Object.values(st.services).map((svc) => {
+    const rt = st.runtime[svc.id] || {};
+    const status = rt.status || 'stopped';
+    const logs = (rt.logs || []).slice(-6).join('\n');
+    return `
+      <div class="card">
+        <div class="row">
+          <strong>${esc(svc.name)}</strong>
+          <span class="badge ${esc(status)}">${esc(status)}</span>
+        </div>
+        <div class="kv">
+          PID: <b>${esc(rt.pid || '-')}</b> · 重启次数: <b>${esc(rt.totalRestarts || 0)}</b><br/>
+          最近探活: <b>${rt.lastHealthOk === true ? '✅ 正常' : rt.lastHealthOk === false ? '❌ 异常' : '待检测'}</b>
+          ${rt.lastLatencyMs != null ? `(${rt.lastLatencyMs}ms)` : ''}<br/>
+          开关: <b>timeout=${svc.knobs.healthTimeoutMs}ms · backoff=${svc.knobs.restartBackoffMs}ms</b>
+          ${svc.knobs.edgeBindAddress ? `<br/>绑定网卡: <b>${esc(svc.knobs.edgeBindAddress)}</b>` : ''}
+          ${rt.lastError ? `<br/><span style="color:#f87171">最近报错: ${esc(rt.lastError)}</span>` : ''}
+        </div>
+        <div class="actions">
+          <button class="btn" onclick="ctl('${svc.id}','restart')">重启</button>
+          ${status === 'stopped'
+            ? `<button class="btn ok" onclick="ctl('${svc.id}','start')">启动</button>`
+            : `<button class="btn danger" onclick="ctl('${svc.id}','stop')">停止</button>`}
+        </div>
+        <div class="logs">${esc(logs || '(暂无日志)')}</div>
+      </div>`;
+  }).join('');
+
+  const props = [...(st.proposals || [])].reverse();
+  const propEl = document.getElementById('proposals');
+  propEl.innerHTML = props.length ? props.map((p) => `
+    <div class="prop">
+      <div class="row">
+        <div>
+          <span class="pill">${esc(p.level)}</span>
+          <span class="pill">${esc(p.stage)}</span>
+          <strong>${esc(p.title)}</strong>
+        </div>
+        <span style="font-size:11px;color:var(--muted)">${new Date(p.createdAt).toLocaleString()}</span>
+      </div>
+      <div class="kv">
+        归因：${esc(p.diagnosis)}<br/>
+        开关补丁：<code>${esc(JSON.stringify(p.knobPatch))}</code> · 预期：${esc(p.expected)}
+        ${p.verification ? `<br/>验真结论：<b>${esc(p.verification.verdict)}</b> — ${esc(p.verification.note)}` : ''}
+      </div>
+      ${p.stage === 'proposed' ? `
+        <div class="actions">
+          <button class="btn ok" onclick="decide('${p.id}','Yes')">Yes · 批准实施</button>
+          <button class="btn danger" onclick="decide('${p.id}','No')">No · 驳回并记入常识</button>
+        </div>` : ''}
+    </div>`).join('') : '暂无外循环提案（系统运行平稳）。';
+
+  const cog = st.cognition || {};
+  document.getElementById('cognition').innerHTML = `
+    <div><strong>摘要：</strong>${esc(cog.summary || '')}</div>
+    <div class="kv">
+      已固化先验 (${(cog.provenPlaybooks || []).length})：${esc((cog.provenPlaybooks || []).map(x => x.title).join('；') || '无')}<br/>
+      免打扰规则 (${(cog.dismissedPatterns || []).length})：${esc((cog.dismissedPatterns || []).map(x => `${x.patternKey}(${x.reason})`).join('；') || '无')}
+    </div>`;
+}
+
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>

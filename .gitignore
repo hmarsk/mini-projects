@@ -24,3 +24,6 @@ xcuserdata/
 
 # Rust / Tauri
 target/
+
+# Runtime state
+AntiEntropyOps/data/

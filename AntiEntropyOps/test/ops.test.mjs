@@ -1,0 +1,147 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aeops-test-'));
+process.env.AEOPS_DATA_DIR = tmpDir;
+process.env.AEOPS_VERIFY_WINDOW_MS = '50';
+
+const { StateBusG } = await import('../src/bus.mjs');
+const { RsiEngine } = await import('../src/rsi.mjs');
+const { createOpsApp } = await import('../src/server.mjs');
+
+function makeStubSupervisor(bus) {
+  const restarts = [];
+  return {
+    restarts,
+    async restartService(id, reason) {
+      restarts.push({ id, reason });
+      bus.state.runtime[id].status = 'running';
+    },
+    async stopService(id) { bus.state.runtime[id].status = 'stopped'; },
+    startService(id) { bus.state.runtime[id].status = 'running'; },
+    async runHealthChecks() {},
+    getDetectedLanIp() { return '192.168.50.180'; },
+  };
+}
+
+test('总线 G：原子落盘、.bak 备份与定长日志环防膨胀', () => {
+  const p = path.join(tmpDir, 'bus1.json');
+  const bus = new StateBusG(p);
+  for (let i = 0; i < 120; i++) bus.appendLog('ptdeck', `log-line-${i}`);
+  bus.save();
+  bus.save(); // 第二次保存生成 .bak
+
+  assert.equal(bus.state.runtime.ptdeck.logs.length, 80);
+  assert.ok(fs.existsSync(p));
+  assert.ok(fs.existsSync(`${p}.bak`));
+});
+
+test('分级 RSI L1：自动提案 -> 自动放行 -> 验证稳定固化(🟢)并沉淀至 G-4', async () => {
+  const bus = new StateBusG(path.join(tmpDir, 'bus2.json'));
+  const sup = makeStubSupervisor(bus);
+  const rsi = new RsiEngine(bus, sup);
+
+  // 制造 ptdeck 连续 4 次探活超时
+  bus.state.runtime.ptdeck.status = 'running';
+  for (let i = 0; i < 4; i++) {
+    bus.recordHealth('ptdeck', { ok: false, ms: 4050, error: 'timeout' });
+  }
+
+  await rsi.runCycle();
+  const prop = bus.state.proposals[0];
+  assert.equal(prop.level, 'L1');
+  assert.equal(prop.stage, 'verifying');
+  assert.equal(bus.state.services.ptdeck.knobs.healthTimeoutMs, 6000);
+  assert.equal(sup.restarts.length, 1);
+
+  // 模拟验证期内健康恢复
+  await new Promise((r) => setTimeout(r, 70));
+  bus.recordHealth('ptdeck', { ok: true, ms: 45 });
+  bus.recordHealth('ptdeck', { ok: true, ms: 38 });
+
+  await rsi.runCycle();
+  assert.equal(prop.stage, 'solidified');
+  assert.equal(bus.state.cognition.provenPlaybooks.length, 1);
+  assert.ok(bus.state.cognition.summary.includes('固化 1'));
+});
+
+test('分级 RSI L1 回滚：验证期恶化自动恢复 prevKnobs 快照(🔴)', async () => {
+  const bus = new StateBusG(path.join(tmpDir, 'bus3.json'));
+  const sup = makeStubSupervisor(bus);
+  const rsi = new RsiEngine(bus, sup);
+
+  bus.state.services.aienvcheck.knobs.healthTimeoutMs = 4000;
+  for (let i = 0; i < 4; i++) bus.recordHealth('aienvcheck', { ok: false, ms: 4100, error: 'timeout' });
+
+  await rsi.runCycle();
+  const prop = bus.state.proposals[0];
+  assert.equal(bus.state.services.aienvcheck.knobs.healthTimeoutMs, 6000);
+
+  // 模拟验证期内仍触发熔断
+  await new Promise((r) => setTimeout(r, 70));
+  bus.state.runtime.aienvcheck.status = 'circuit_open';
+
+  await rsi.runCycle();
+  assert.equal(prop.stage, 'rolled_back');
+  assert.equal(bus.state.services.aienvcheck.knobs.healthTimeoutMs, 4000);
+});
+
+test('分级 RSI L2：熔断提案必须人工裁决，No 驳回写入 G-4 免打扰', async () => {
+  const bus = new StateBusG(path.join(tmpDir, 'bus4.json'));
+  const sup = makeStubSupervisor(bus);
+  const rsi = new RsiEngine(bus, sup);
+
+  bus.state.runtime.espbridge.status = 'circuit_open';
+  await rsi.runCycle();
+
+  const prop = bus.state.proposals[0];
+  assert.equal(prop.level, 'L2');
+  assert.equal(prop.stage, 'proposed'); // 未经人工批准绝不自动执行
+  assert.equal(sup.restarts.length, 0);
+
+  await rsi.decideProposal(prop.id, { decision: 'No', reason: 'ESP32 已断电维护中' });
+  assert.equal(prop.stage, 'rejected');
+  assert.equal(bus.state.cognition.dismissedPatterns.length, 1);
+
+  // 再次执行诊断，因已记入免打扰常识，不再重复生成相同提案
+  await rsi.runCycle();
+  assert.equal(bus.state.proposals.length, 1);
+});
+
+test('HTTP 控制面接口联调：/api/health、/api/state、看板 HTML 与审批接口', async () => {
+  const bus = new StateBusG(path.join(tmpDir, 'bus5.json'));
+  const sup = makeStubSupervisor(bus);
+  const rsi = new RsiEngine(bus, sup);
+  const { server } = createOpsApp({ bus, supervisor: sup, rsi });
+
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    const health = await fetch(`${base}/api/health`).then((r) => r.json());
+    assert.equal(health.ok, true);
+
+    const html = await fetch(`${base}/`).then((r) => r.text());
+    assert.ok(html.includes('AntiEntropyOps'));
+
+    bus.state.runtime.espbridge.status = 'circuit_open';
+    const runRes = await fetch(`${base}/api/rsi/run`, { method: 'POST' }).then((r) => r.json());
+    assert.equal(runRes.ok, true);
+    const propId = runRes.state.proposals[0].id;
+
+    const decRes = await fetch(`${base}/api/proposals/${propId}/decide`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decision: 'Yes', reason: '恢复服务' }),
+    }).then((r) => r.json());
+    assert.equal(decRes.ok, true);
+    assert.equal(decRes.proposal.stage, 'verifying');
+  } finally {
+    server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

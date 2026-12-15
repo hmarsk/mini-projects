@@ -1,0 +1,257 @@
+// 【内循环】确定性服务托管、多态开关执行、进程树清理、健康探活与熔断自愈
+import { spawn, execFile } from 'node:child_process';
+import fs from 'node:fs';
+import { detectPhysicalLanIp } from './bus.mjs';
+
+const TEN_MINUTES_MS = 10 * 60 * 1000;
+
+function killProcessTree(pid) {
+  return new Promise((resolve) => {
+    if (!pid) return resolve();
+    if (process.platform === 'win32') {
+      execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true }, () => resolve());
+    } else {
+      try { process.kill(pid, 'SIGTERM'); } catch {}
+      resolve();
+    }
+  });
+}
+
+export class ServiceSupervisor {
+  constructor(bus) {
+    this.bus = bus;
+    this.children = new Map();       // serviceId -> ChildProcess
+    this.restartTimers = new Map();  // serviceId -> Timeout
+    this.healthTimer = null;
+    this.stopping = false;
+  }
+
+  startAll() {
+    this.stopping = false;
+    for (const [id, svc] of Object.entries(this.bus.state.services)) {
+      if (svc.knobs?.enabled !== false) {
+        this.startService(id);
+      } else {
+        this.bus.state.runtime[id].status = 'stopped';
+      }
+    }
+    this.bus.save();
+    if (!this.healthTimer) {
+      this.healthTimer = setInterval(() => this.runHealthChecks().catch(() => {}), 15000);
+      if (typeof this.healthTimer.unref === 'function') this.healthTimer.unref();
+    }
+  }
+
+  async stopAll() {
+    this.stopping = true;
+    if (this.healthTimer) {
+      clearInterval(this.healthTimer);
+      this.healthTimer = null;
+    }
+    for (const timer of this.restartTimers.values()) clearTimeout(timer);
+    this.restartTimers.clear();
+    await Promise.all([...this.children.keys()].map((id) => this.stopService(id)));
+    this.bus.save();
+  }
+
+  buildEffectiveArgs(svc) {
+    const args = [...(svc.args || [])];
+    // 针对 cloudflared：若开启 autoBindPhysicalIp 或更新了 edgeBindAddress 开关，动态替换绑定地址
+    if (svc.id === 'ptdeck-tunnel' && svc.knobs?.edgeBindAddress) {
+      const idx = args.indexOf('--edge-bind-address');
+      if (idx >= 0 && idx + 1 < args.length) {
+        args[idx + 1] = String(svc.knobs.edgeBindAddress);
+      }
+    }
+    return args;
+  }
+
+  startService(id) {
+    const svc = this.bus.state.services[id];
+    const rt = this.bus.state.runtime[id];
+    if (!svc || !rt) return false;
+    if (this.children.has(id)) return true;
+
+    if (!fs.existsSync(svc.command)) {
+      rt.status = 'degraded';
+      rt.lastError = `Executable not found: ${svc.command}`;
+      this.bus.appendLog(id, rt.lastError);
+      this.bus.save();
+      return false;
+    }
+
+    const args = this.buildEffectiveArgs(svc);
+    const child = spawn(svc.command, args, {
+      cwd: svc.cwd && fs.existsSync(svc.cwd) ? svc.cwd : process.cwd(),
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+
+    this.children.set(id, child);
+    rt.status = 'running';
+    rt.pid = child.pid;
+    rt.startedAt = Date.now();
+    rt.lastError = '';
+    this.bus.appendLog(id, `Started PID=${child.pid}`);
+
+    const onChunk = (prefix) => (buf) => {
+      const lines = buf.toString('utf8').split(/\r?\n/);
+      for (const l of lines) {
+        if (l.trim()) this.bus.appendLog(id, prefix ? `${prefix}${l}` : l);
+      }
+    };
+    child.stdout?.on('data', onChunk(''));
+    child.stderr?.on('data', onChunk('[ERR] '));
+
+    child.on('exit', (code, signal) => {
+      if (this.children.get(id) === child) this.children.delete(id);
+      rt.pid = null;
+      this.bus.appendLog(id, `Exited code=${code} signal=${signal || 'none'}`);
+      if (this.stopping || svc.knobs?.enabled === false) {
+        rt.status = 'stopped';
+        this.bus.save();
+        return;
+      }
+      this._scheduleRestart(id, `process exited (code=${code})`);
+    });
+
+    child.on('error', (err) => {
+      rt.lastError = err.message;
+      this.bus.appendLog(id, `Spawn error: ${err.message}`);
+    });
+
+    this.bus.save();
+    return true;
+  }
+
+  async stopService(id) {
+    const timer = this.restartTimers.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      this.restartTimers.delete(id);
+    }
+    const child = this.children.get(id);
+    this.children.delete(id);
+    const rt = this.bus.state.runtime[id];
+    const pid = child?.pid || rt?.pid;
+    if (pid) await killProcessTree(pid);
+    if (rt) {
+      rt.pid = null;
+      rt.status = 'stopped';
+      this.bus.appendLog(id, 'Stopped cleanly');
+    }
+    this.bus.save();
+  }
+
+  async restartService(id, reason = 'manual') {
+    const rt = this.bus.state.runtime[id];
+    if (rt) {
+      rt.consecutiveFails = 0;
+      this.bus.appendLog(id, `Restart requested (${reason})`);
+    }
+    await this.stopService(id);
+    const svc = this.bus.state.services[id];
+    if (svc && svc.knobs?.enabled !== false) {
+      this.startService(id);
+    }
+  }
+
+  _scheduleRestart(id, reason) {
+    const svc = this.bus.state.services[id];
+    const rt = this.bus.state.runtime[id];
+    if (!svc || !rt) return;
+
+    const now = Date.now();
+    rt.restarts = (rt.restarts || []).filter((ts) => now - ts < TEN_MINUTES_MS);
+    const maxRestarts = Number(svc.knobs?.maxRestartsPer10m || 5);
+
+    if (rt.restarts.length >= maxRestarts) {
+      rt.status = 'circuit_open';
+      rt.lastError = `熔断保护：10 分钟内重启超过 ${maxRestarts} 次 (${reason})`;
+      this.bus.appendLog(id, rt.lastError);
+      this.bus.save();
+      return;
+    }
+
+    rt.restarts.push(now);
+    rt.totalRestarts = (rt.totalRestarts || 0) + 1;
+    rt.status = 'degraded';
+    rt.lastError = reason;
+
+    const baseBackoff = Number(svc.knobs?.restartBackoffMs || 3000);
+    const delay = Math.min(60000, baseBackoff * Math.pow(2, Math.min(4, rt.restarts.length - 1)));
+    this.bus.appendLog(id, `Auto-healing restart in ${(delay / 1000).toFixed(1)}s (${reason})`);
+    this.bus.save();
+
+    if (this.restartTimers.has(id)) clearTimeout(this.restartTimers.get(id));
+    const timer = setTimeout(() => {
+      this.restartTimers.delete(id);
+      if (!this.stopping && svc.knobs?.enabled !== false) {
+        this.startService(id);
+      }
+    }, delay);
+    if (typeof timer.unref === 'function') timer.unref();
+    this.restartTimers.set(id, timer);
+  }
+
+  async runHealthChecks() {
+    if (this.stopping) return;
+    const now = Date.now();
+    let changed = false;
+
+    for (const [id, svc] of Object.entries(this.bus.state.services)) {
+      const rt = this.bus.state.runtime[id];
+      if (!rt || svc.knobs?.enabled === false) continue;
+
+      const interval = Number(svc.knobs?.healthIntervalMs || 15000);
+      if (now - (rt.lastHealthAt || 0) < interval - 1000) continue;
+
+      // 无 healthUrl 的服务（如 ESPBridge）检查子进程存活即可
+      if (!svc.healthUrl) {
+        const alive = this.children.has(id);
+        this.bus.recordHealth(id, { ok: alive, ms: 0, error: alive ? '' : 'process not running' });
+        changed = true;
+        continue;
+      }
+
+      if (!this.children.has(id)) {
+        this.bus.recordHealth(id, { ok: false, ms: 0, error: 'process down' });
+        changed = true;
+        continue;
+      }
+
+      const t0 = Date.now();
+      const timeoutMs = Number(svc.knobs?.healthTimeoutMs || 4000);
+      try {
+        const res = await fetch(svc.healthUrl, { signal: AbortSignal.timeout(timeoutMs) });
+        const ms = Date.now() - t0;
+        const ok = res.ok;
+        this.bus.recordHealth(id, { ok, ms, error: ok ? '' : `HTTP ${res.status}` });
+        if (ok) {
+          rt.consecutiveFails = 0;
+          if (rt.status !== 'running') rt.status = 'running';
+        } else {
+          rt.consecutiveFails += 1;
+        }
+      } catch (err) {
+        const ms = Date.now() - t0;
+        rt.consecutiveFails += 1;
+        this.bus.recordHealth(id, { ok: false, ms, error: err?.message || 'health probe failed' });
+      }
+      changed = true;
+
+      // 连续 3 次健康探测失败触发确定性自愈重启
+      if (rt.consecutiveFails >= 3 && rt.status !== 'circuit_open') {
+        rt.consecutiveFails = 0;
+        await this.stopService(id);
+        this._scheduleRestart(id, '3 consecutive health probe failures');
+      }
+    }
+
+    if (changed) this.bus.save();
+  }
+
+  getDetectedLanIp() {
+    return detectPhysicalLanIp();
+  }
+}
