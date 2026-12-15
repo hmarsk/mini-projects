@@ -235,7 +235,9 @@ export class StateBusG {
     if (!rt) return;
     const text = String(line || '').trim();
     if (!text) return;
-    const stamp = new Date().toISOString().slice(11, 19);
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    const stamp = `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
     rt.logs.push(`[${stamp}] ${text.slice(0, 300)}`);
     if (rt.logs.length > MAX_LOG_LINES) rt.logs.splice(0, rt.logs.length - MAX_LOG_LINES);
   }

@@ -65,9 +65,25 @@ export function createOpsApp({ bus, supervisor, rsi } = {}) {
       if (p === '/api/state' && req.method === 'GET') {
         return sendJson(res, 200, {
           ok: true,
+          serverTime: Date.now(),
+          uptimeSec: Math.round(process.uptime()),
           detectedLanIp: sup.getDetectedLanIp(),
+          schedule: {
+            rsiIntervalMs: engine.intervalMs,
+            nextRsiAt: engine.nextCycleAt,
+            verifyWindowMs: engine.verifyWindowMs,
+          },
           state: stateBus.getSnapshot(),
         });
+      }
+
+      // G-4 免打扰规则移除（允许人工恢复观察）
+      if (p === '/api/cognition/undismiss' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const key = String(body.patternKey || '').trim();
+        stateBus.state.cognition.dismissedPatterns = (stateBus.state.cognition.dismissedPatterns || []).filter((d) => d.patternKey !== key);
+        stateBus.save();
+        return sendJson(res, 200, { ok: true, state: stateBus.getSnapshot() });
       }
 
       // 手动控制单服务：restart / stop / start

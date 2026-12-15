@@ -22,11 +22,19 @@ export class RsiEngine {
     this.advisorFn = advisorFn;
     this.lastAiAt = new Map(); // serviceId -> timestamp (30m cooldown anti-burn guard)
     this.timer = null;
+    this.intervalMs = 15 * 60 * 1000;
+    this.nextCycleAt = 0;
+    this.verifyWindowMs = VERIFY_WINDOW_MS;
   }
 
   start(intervalMs = 60000) {
     if (this.timer) return;
-    this.timer = setInterval(() => this.runCycle().catch(() => {}), intervalMs);
+    this.intervalMs = intervalMs;
+    this.nextCycleAt = Date.now() + intervalMs;
+    this.timer = setInterval(() => {
+      this.nextCycleAt = Date.now() + this.intervalMs;
+      this.runCycle().catch(() => {});
+    }, intervalMs);
     if (typeof this.timer.unref === 'function') this.timer.unref();
   }
 
