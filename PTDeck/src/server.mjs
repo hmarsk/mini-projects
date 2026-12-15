@@ -2,6 +2,9 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import net from 'node:net';
+import dns from 'node:dns/promises';
+import { pipeline } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, saveConfig, sanitizeConfigForClient, DATA_DIR } from './config.mjs';
 import { parseRssXml, parseNexusPhpHtml, mergeTorrents, getDemoTorrents, parseDetailHtml, splitBracketTitle, extractEpisodeLabel } from './parser.mjs';
@@ -11,6 +14,56 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '../public');
 const PORT = Number(process.env.PORT || 8795);
 const HOST = process.env.HOST || '0.0.0.0';
+const MAX_BODY_BYTES = 1024 * 1024;
+const MAX_IMG_BYTES = 10 * 1024 * 1024;
+const MAX_IMG_CACHE_FILES = 500;
+const MAX_IMG_CACHE_BYTES = 200 * 1024 * 1024;
+const LOGIN_WINDOW_MS = 5 * 60 * 1000;
+const LOGIN_MAX_FAILS = 8;
+
+function isPrivateIp(ip) {
+  if (!ip) return true;
+  const clean = ip.replace(/^::ffff:/i, '');
+  if (net.isIPv4(clean)) {
+    const [a, b] = clean.split('.').map(Number);
+    return (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168)
+    );
+  }
+  const lower = clean.toLowerCase();
+  return lower === '::1' || lower === '::' || lower.startsWith('fc') || lower.startsWith('fd') || lower.startsWith('fe80:');
+}
+
+async function assertPublicHttpUrl(rawUrl) {
+  let parsed;
+  try { parsed = new URL(rawUrl); } catch { return null; }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) return null;
+  if (net.isIP(host)) return isPrivateIp(host) ? null : parsed;
+  try {
+    const records = await dns.lookup(host, { all: true });
+    if (!records.length || records.some((r) => isPrivateIp(r.address))) return null;
+  } catch {
+    return null;
+  }
+  return parsed;
+}
+
+function pipeFileSafely(filePath, res) {
+  pipeline(fs.createReadStream(filePath), res, (err) => {
+    if (err && !res.writableEnded) {
+      if (!res.headersSent) res.writeHead(500);
+      res.end();
+    }
+  });
+}
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -103,32 +156,67 @@ export function createPTDeckServer() {
     }
   }
 
+  let imgCacheWrites = 0;
+  function pruneImgCache() {
+    try {
+      const entries = fs.readdirSync(IMG_DIR)
+        .filter((name) => !name.endsWith('.type'))
+        .map((name) => {
+          const full = path.join(IMG_DIR, name);
+          const st = fs.statSync(full);
+          return { full, size: st.size, mtimeMs: st.mtimeMs };
+        })
+        .sort((a, b) => a.mtimeMs - b.mtimeMs);
+      let totalBytes = entries.reduce((sum, e) => sum + e.size, 0);
+      while (entries.length > MAX_IMG_CACHE_FILES || totalBytes > MAX_IMG_CACHE_BYTES) {
+        const oldest = entries.shift();
+        if (!oldest) break;
+        totalBytes -= oldest.size;
+        try { fs.unlinkSync(oldest.full); } catch {}
+        try { fs.unlinkSync(`${oldest.full}.type`); } catch {}
+      }
+    } catch {}
+  }
+
   async function proxyImage(res, url) {
-    if (!/^https?:\/\//i.test(url)) {
+    const parsed = await assertPublicHttpUrl(url);
+    if (!parsed) {
       res.writeHead(400);
       return res.end();
     }
-    const key = crypto.createHash('sha1').update(url).digest('hex');
+    const key = crypto.createHash('sha1').update(parsed.href).digest('hex');
     const file = path.join(IMG_DIR, key);
     if (fs.existsSync(file) && fs.existsSync(`${file}.type`)) {
       res.writeHead(200, { 'Content-Type': fs.readFileSync(`${file}.type`, 'utf8'), 'Cache-Control': 'public, max-age=2592000' });
-      return fs.createReadStream(file).pipe(res);
+      return pipeFileSafely(file, res);
     }
     const cfg = loadConfig();
     const headers = { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130.0 Safari/537.36' };
     const siteHost = new URL(cfg.siteUrl).host;
-    if (new URL(url).host === siteHost && cfg.siteCookie) headers.Cookie = cfg.siteCookie;
-    const upstream = await fetch(url, { headers, signal: AbortSignal.timeout(15000) });
+    if (parsed.host === siteHost && cfg.siteCookie) headers.Cookie = cfg.siteCookie;
+    const upstream = await fetch(parsed.href, { headers, redirect: 'error', signal: AbortSignal.timeout(15000) });
     const type = upstream.headers.get('content-type') || '';
-    if (!upstream.ok || !type.startsWith('image/')) {
-      res.writeHead(502);
+    const contentLen = Number(upstream.headers.get('content-length') || 0);
+    if (!upstream.ok || !type.startsWith('image/') || contentLen > MAX_IMG_BYTES) {
+      res.writeHead(contentLen > MAX_IMG_BYTES ? 413 : 502);
       return res.end();
     }
-    const buf = Buffer.from(await upstream.arrayBuffer());
+    const chunks = [];
+    let total = 0;
+    for await (const chunk of upstream.body || []) {
+      total += chunk.length;
+      if (total > MAX_IMG_BYTES) {
+        res.writeHead(413);
+        return res.end();
+      }
+      chunks.push(chunk);
+    }
+    const buf = Buffer.concat(chunks);
     try {
       fs.mkdirSync(IMG_DIR, { recursive: true });
       fs.writeFileSync(file, buf);
       fs.writeFileSync(`${file}.type`, type);
+      if (++imgCacheWrites % 10 === 0) pruneImgCache();
     } catch {}
     res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'public, max-age=2592000' });
     res.end(buf);
@@ -301,7 +389,22 @@ export function createPTDeckServer() {
   }
 
   async function downloadTorrentFile(cfg, downloadUrl) {
-    let targetUrl = downloadUrl;
+    let parsedTarget;
+    let parsedSite;
+    try {
+      parsedTarget = new URL(downloadUrl);
+      parsedSite = new URL(cfg.siteUrl);
+    } catch {
+      const err = new Error('无效的种子下载链接');
+      err.statusCode = 400;
+      throw err;
+    }
+    if (parsedTarget.origin !== parsedSite.origin) {
+      const err = new Error('拒绝向非配置站点的外部域名发送站点凭证');
+      err.statusCode = 400;
+      throw err;
+    }
+    let targetUrl = parsedTarget.href;
     if (cfg.sitePasskey && !/passkey=/i.test(targetUrl) && /download\.php\?id=\d+/i.test(targetUrl)) {
       targetUrl += `&passkey=${encodeURIComponent(cfg.sitePasskey)}`;
     }
@@ -314,6 +417,7 @@ export function createPTDeckServer() {
 
     const res = await fetch(targetUrl, {
       headers,
+      redirect: 'error',
       signal: AbortSignal.timeout(15000),
     });
     if (!res.ok) throw new Error(`下载种子文件失败 HTTP ${res.status}`);
@@ -326,10 +430,39 @@ export function createPTDeckServer() {
   }
 
   async function readJsonBody(req) {
+    const contentLen = Number(req.headers['content-length'] || 0);
+    if (contentLen > MAX_BODY_BYTES) {
+      req.resume();
+      const err = new Error('请求体过大');
+      err.statusCode = 413;
+      throw err;
+    }
     const chunks = [];
-    for await (const chunk of req) chunks.push(chunk);
+    let total = 0;
+    let exceeded = false;
+    for await (const chunk of req) {
+      total += chunk.length;
+      if (total > MAX_BODY_BYTES) {
+        exceeded = true;
+        chunks.length = 0;
+        continue;
+      }
+      if (!exceeded) chunks.push(chunk);
+    }
+    if (exceeded) {
+      const err = new Error('请求体过大');
+      err.statusCode = 413;
+      throw err;
+    }
     const raw = Buffer.concat(chunks).toString('utf8');
-    return raw ? JSON.parse(raw) : {};
+    if (!raw) return {};
+    try {
+      return JSON.parse(raw);
+    } catch {
+      const err = new Error('无效的 JSON 请求体');
+      err.statusCode = 400;
+      throw err;
+    }
   }
 
   function sendJson(res, status, data) {
@@ -380,6 +513,30 @@ export function createPTDeckServer() {
     return crypto.timingSafeEqual(a, b);
   }
 
+  const loginFailures = new Map();
+  function getClientIp(req) {
+    return String(req.headers['cf-connecting-ip'] || req.socket?.remoteAddress || 'unknown').trim();
+  }
+  function isLoginBlocked(ip) {
+    const rec = loginFailures.get(ip);
+    if (!rec) return false;
+    if (Date.now() > rec.resetAt) {
+      loginFailures.delete(ip);
+      return false;
+    }
+    return rec.count >= LOGIN_MAX_FAILS;
+  }
+  function recordLoginFailure(ip) {
+    const now = Date.now();
+    const rec = loginFailures.get(ip);
+    if (!rec || now > rec.resetAt) {
+      loginFailures.set(ip, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
+    } else {
+      rec.count += 1;
+      rec.resetAt = now + LOGIN_WINDOW_MS;
+    }
+  }
+
   const server = http.createServer(async (req, res) => {
     try {
       const urlObj = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
@@ -400,10 +557,16 @@ export function createPTDeckServer() {
         const cfg = loadConfig();
         const pwd = getActivePassword(cfg);
         if (!pwd) return sendJson(res, 200, { ok: true });
+        const clientIp = getClientIp(req);
+        if (isLoginBlocked(clientIp)) {
+          return sendJson(res, 429, { ok: false, error: '尝试次数过多，请 5 分钟后再试' });
+        }
         const body = await readJsonBody(req);
         if (!checkPasswordEqual(body.password, pwd)) {
+          recordLoginFailure(clientIp);
           return sendJson(res, 401, { ok: false, error: '访问密码错误' });
         }
+        loginFailures.delete(clientIp);
         const token = signSession(cfg);
         res.writeHead(200, {
           'Content-Type': 'application/json; charset=utf-8',
@@ -596,9 +759,13 @@ export function createPTDeckServer() {
 
       const ext = path.extname(fullPath);
       res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
-      fs.createReadStream(fullPath).pipe(res);
+      pipeFileSafely(fullPath, res);
     } catch (err) {
-      sendJson(res, 500, { ok: false, error: err.message || '服务器内部错误' });
+      if (!res.headersSent) {
+        sendJson(res, err.statusCode || 500, { ok: false, error: err.message || '服务器内部错误' });
+      } else if (!res.writableEnded) {
+        res.end();
+      }
     }
   });
 

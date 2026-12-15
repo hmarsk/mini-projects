@@ -185,6 +185,45 @@ test('HTTP 服务接口联调：健康检查、页面渲染、配置与演示数
 
     const authed = await fetch(`${base}/api/torrents`, { headers: { Cookie: cookie } });
     assert.equal(authed.status, 200);
+
+    // 1. /api/img 拦截内网 IP（防 SSRF）
+    const ssrfImg = await fetch(`${base}/api/img?u=${encodeURIComponent('http://127.0.0.1:8795/api/health')}`, {
+      headers: { Cookie: cookie },
+    });
+    assert.equal(ssrfImg.status, 400);
+
+    // 2. /api/push 拦截非同源外部下载链接（防泄露站点 Cookie/Passkey）
+    const badPush = await fetch(`${base}/api/push`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ downloadUrl: 'https://evil.example.com/download.php?id=1' }),
+    });
+    assert.equal(badPush.status, 400);
+
+    // 3. 超大请求体返回 413（防 OOM）
+    const hugeBody = JSON.stringify({ password: 'a'.repeat(1100 * 1024) });
+    const tooLarge = await fetch(`${base}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: hugeBody,
+    });
+    assert.equal(tooLarge.status, 413);
+
+    // 4. 登录防爆破：同一 IP 连续错误 8 次后返回 429
+    for (let i = 0; i < 8; i++) {
+      const r = await fetch(`${base}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.9' },
+        body: JSON.stringify({ password: 'wrong' }),
+      });
+      assert.equal(r.status, 401);
+    }
+    const blocked = await fetch(`${base}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.9' },
+      body: JSON.stringify({ password: 'test-pass-123' }),
+    });
+    assert.equal(blocked.status, 429);
   } finally {
     server.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
