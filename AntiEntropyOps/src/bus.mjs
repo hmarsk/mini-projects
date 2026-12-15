@@ -49,7 +49,7 @@ export function createDefaultState() {
         healthUrl: 'http://127.0.0.1:8795/api/health',
         knobs: {
           enabled: true,
-          healthIntervalMs: 15000,
+          healthIntervalMs: 60000,
           healthTimeoutMs: 4000,
           restartBackoffMs: 3000,
           maxRestartsPer10m: 5,
@@ -73,7 +73,7 @@ export function createDefaultState() {
           enabled: true,
           autoBindPhysicalIp: true,
           edgeBindAddress: lanIp,
-          healthIntervalMs: 20000,
+          healthIntervalMs: 60000,
           healthTimeoutMs: 5000,
           restartBackoffMs: 5000,
           maxRestartsPer10m: 5,
@@ -93,7 +93,7 @@ export function createDefaultState() {
         healthUrl: '',
         knobs: {
           enabled: true,
-          healthIntervalMs: 20000,
+          healthIntervalMs: 60000,
           healthTimeoutMs: 4000,
           restartBackoffMs: 5000,
           maxRestartsPer10m: 5,
@@ -108,7 +108,7 @@ export function createDefaultState() {
         healthUrl: 'http://127.0.0.1:8790/',
         knobs: {
           enabled: true,
-          healthIntervalMs: 20000,
+          healthIntervalMs: 60000,
           healthTimeoutMs: 4000,
           restartBackoffMs: 3000,
           maxRestartsPer10m: 5,

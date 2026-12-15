@@ -37,7 +37,7 @@ export class ServiceSupervisor {
     }
     this.bus.save();
     if (!this.healthTimer) {
-      this.healthTimer = setInterval(() => this.runHealthChecks().catch(() => {}), 15000);
+      this.healthTimer = setInterval(() => this.runHealthChecks().catch(() => {}), 60000);
       if (typeof this.healthTimer.unref === 'function') this.healthTimer.unref();
     }
   }

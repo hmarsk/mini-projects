@@ -10,6 +10,7 @@ import { RsiEngine } from './rsi.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '../public');
+const RSI_INTERVAL_MS = Number(process.env.AEOPS_RSI_INTERVAL_MS || 15 * 60 * 1000);
 const PORT = Number(process.env.AEOPS_PORT || 8799);
 const HOST = process.env.AEOPS_HOST || '127.0.0.1';
 const MAX_BODY_BYTES = 512 * 1024;
@@ -147,7 +148,7 @@ if (isMain) {
     console.log(`\n🛡️ AntiEntropyOps 反熵增守护中枢已启动`);
     console.log(`   控制面板: http://${HOST}:${PORT}`);
     supervisor.startAll();
-    rsi.start(60000);
+    rsi.start(RSI_INTERVAL_MS);
   });
 
   const shutdown = async () => {

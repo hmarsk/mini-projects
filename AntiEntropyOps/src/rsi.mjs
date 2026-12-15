@@ -4,7 +4,7 @@
 import crypto from 'node:crypto';
 import { detectPhysicalLanIp } from './bus.mjs';
 
-const VERIFY_WINDOW_MS = Number(process.env.AEOPS_VERIFY_WINDOW_MS || 60000);
+const VERIFY_WINDOW_MS = Number(process.env.AEOPS_VERIFY_WINDOW_MS || 10 * 60 * 1000);
 
 function calcWindowStats(metrics = []) {
   if (!metrics.length) return { count: 0, failRate: 0, avgMs: 0 };
