@@ -1,0 +1,286 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import {
+  StrategyBusG,
+  RUN_STATUS,
+  MAX_ARTIFACT_SUMMARY_CHARS,
+  MAX_DISTILLED_MEMORY_CHARS,
+} from '../src/bus.mjs';
+import { RunExecutor } from '../src/executor.mjs';
+import { SerialMergeQueue } from '../src/merge-queue.mjs';
+import { createApp } from '../src/server.mjs';
+import { buildSpawnSpec } from '../src/adapters.mjs';
+
+const IS_WIN = process.platform === 'win32';
+
+function makeTmpDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function initTempGitRepo() {
+  const dir = makeTmpDir('aec-repo-');
+  execFileSync('git', ['init'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.name', 'TestUser'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'test@local'], { cwd: dir, stdio: 'ignore' });
+  fs.writeFileSync(path.join(dir, 'README.md'), '# temp repo\n', 'utf8');
+  execFileSync('git', ['add', '-A'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, stdio: 'ignore' });
+  return dir;
+}
+
+async function waitForRunTerminalStatus(bus, runId, timeoutMs = 20_000) {
+  const start = Date.now();
+  const terminal = new Set([
+    RUN_STATUS.READY_TO_MERGE,
+    RUN_STATUS.SETTLED,
+    RUN_STATUS.FAILED,
+    RUN_STATUS.CANCELLED,
+    RUN_STATUS.CONFLICT,
+  ]);
+  while (Date.now() - start < timeoutMs) {
+    const run = bus.getRun(runId);
+    if (run && terminal.has(run.status)) return run;
+    await new Promise((r) => setTimeout(r, 120));
+  }
+  throw new Error(`Timeout waiting for run ${runId}, last=${bus.getRun(runId)?.status}`);
+}
+
+test('Bus G enforces artifact summary cap, tiered G-4 memory budget, and reversible capsules', () => {
+  const dataDir = makeTmpDir('aec-bus-');
+  const bus = new StrategyBusG(path.join(dataDir, 'bus.sqlite'));
+
+  try {
+    // 1. Artifact summary cap (<= 1k tokens)
+    const huge = 'X'.repeat(MAX_ARTIFACT_SUMMARY_CHARS + 500);
+    const n1 = bus.createNode({ title: 'Node 1' });
+    const n2 = bus.createNode({ title: 'Node 2' });
+    const art = bus.saveArtifact({
+      run_id: 'run_test',
+      node_id: n1.id,
+      summary: huge,
+      changed_files: ['a.ts', 'a.ts', 'b.ts'],
+      verified: true,
+    });
+    assert.ok(art.summary.length <= MAX_ARTIFACT_SUMMARY_CHARS);
+    assert.deepEqual(art.changed_files, ['a.ts', 'b.ts']);
+
+    // 2. G-4 Tiered memory: pinned never evicted; distilled bounded
+    const pinned = bus.addMemoryRule({ tier: 'pinned', rule_text: 'NEVER_EVICT_THIS_RULE' });
+    for (let i = 0; i < 10; i++) {
+      bus.addMemoryRule({
+        tier: 'distilled',
+        rule_text: `distilled_${i}_` + 'D'.repeat(800),
+      });
+    }
+    const activeRules = bus.listMemoryRules({ activeOnly: true });
+    assert.ok(activeRules.some((r) => r.id === pinned.id), 'Pinned rule must survive');
+    const distilledChars = activeRules
+      .filter((r) => r.tier === 'distilled')
+      .reduce((s, r) => s + r.rule_text.length, 0);
+    assert.ok(
+      distilledChars <= MAX_DISTILLED_MEMORY_CHARS,
+      `Distilled chars ${distilledChars} exceeded cap ${MAX_DISTILLED_MEMORY_CHARS}`
+    );
+
+    // 3. Reversible capsule collapse & expand
+    const cap = bus.collapseToCapsule([n1.id, n2.id], 'Test Capsule');
+    assert.equal(cap.type, 'capsule');
+    assert.equal(bus.getNode(n1.id).collapsed_into, cap.id);
+    assert.equal(bus.getNode(n2.id).collapsed_into, cap.id);
+
+    bus.expandCapsule(cap.id);
+    assert.equal(bus.getNode(cap.id), null);
+    assert.equal(bus.getNode(n1.id).collapsed_into, null);
+    assert.equal(bus.getNode(n2.id).collapsed_into, null);
+  } finally {
+    bus.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Parallel Git Worktree runs + Serial Merge Queue + Post-Merge Verification & Rollback', async () => {
+  const repoDir = initTempGitRepo();
+  const dataDir = makeTmpDir('aec-exec-');
+  const bus = new StrategyBusG(path.join(dataDir, 'bus.sqlite'));
+  const executor = new RunExecutor({ bus, dataDir, defaultCwd: repoDir });
+  const mergeQueue = new SerialMergeQueue({ bus, defaultCwd: repoDir });
+
+  try {
+    const cmdA = IS_WIN
+      ? 'Set-Content -Path "alpha.txt" -Value "hello from A"; Write-Output "A done"'
+      : 'echo "hello from A" > alpha.txt && echo "A done"';
+    const cmdB = IS_WIN
+      ? 'Set-Content -Path "beta.txt" -Value "hello from B"; Write-Output "B done"'
+      : 'echo "hello from B" > beta.txt && echo "B done"';
+
+    const nodeA = bus.createNode({
+      title: 'Worker A',
+      cli_type: 'shell',
+      command: cmdA,
+      cwd: repoDir,
+      isolate_worktree: true,
+    });
+    const nodeB = bus.createNode({
+      title: 'Worker B',
+      cli_type: 'shell',
+      command: cmdB,
+      cwd: repoDir,
+      isolate_worktree: true,
+    });
+
+    // Launch both concurrently in isolated worktrees
+    const runA = executor.startNodeRun(nodeA.id);
+    const runB = executor.startNodeRun(nodeB.id);
+
+    const [doneA, doneB] = await Promise.all([
+      waitForRunTerminalStatus(bus, runA.run_id),
+      waitForRunTerminalStatus(bus, runB.run_id),
+    ]);
+
+    assert.equal(doneA.status, RUN_STATUS.READY_TO_MERGE);
+    assert.equal(doneB.status, RUN_STATUS.READY_TO_MERGE);
+    assert.notEqual(doneA.worktree_path, doneB.worktree_path);
+
+    // Enqueue both merges simultaneously; SerialMergeQueue must serialize them cleanly
+    const verifyBoth = IS_WIN ? 'if (-not (Test-Path "README.md")) { exit 1 }' : 'test -f README.md';
+    const [mA, mB] = await Promise.all([
+      mergeQueue.enqueue(doneA.run_id, { verifyCmd: verifyBoth }),
+      mergeQueue.enqueue(doneB.run_id, { verifyCmd: verifyBoth }),
+    ]);
+
+    assert.equal(mA.ok, true);
+    assert.equal(mB.ok, true);
+    assert.ok(fs.existsSync(path.join(repoDir, 'alpha.txt')));
+    assert.ok(fs.existsSync(path.join(repoDir, 'beta.txt')));
+    assert.equal(bus.getRun(doneA.run_id).status, RUN_STATUS.SETTLED);
+    assert.equal(bus.getArtifact(bus.getNode(nodeA.id).latest_artifact_id).verified, true);
+
+    // Dirty main working tree guard: must refuse merge & preserve user's uncommitted file
+    fs.writeFileSync(path.join(repoDir, 'user-wip.txt'), 'do not lose me', 'utf8');
+    const nodeD = bus.createNode({
+      title: 'Worker D (dirty guard)',
+      cli_type: 'shell',
+      command: IS_WIN ? 'Set-Content -Path "delta.txt" -Value "d"' : 'echo "d" > delta.txt',
+      cwd: repoDir,
+      isolate_worktree: true,
+    });
+    const runD = executor.startNodeRun(nodeD.id);
+    const doneD = await waitForRunTerminalStatus(bus, runD.run_id);
+    const blocked = await mergeQueue.enqueue(doneD.run_id, {});
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.status, RUN_STATUS.READY_TO_MERGE);
+    assert.equal(fs.readFileSync(path.join(repoDir, 'user-wip.txt'), 'utf8'), 'do not lose me');
+    fs.unlinkSync(path.join(repoDir, 'user-wip.txt'));
+
+    // AI CLI spawn specs must never enable shell:true (prevents command injection)
+    for (const cliType of ['codex', 'claude', 'gemini']) {
+      const spec = buildSpawnSpec({ cliType, prompt: 'safe & echo INJECTED' });
+      assert.equal(spec.useShell, false, `${cliType} must not spawn with shell:true`);
+    }
+
+    // Post-merge verification failure must roll back main branch cleanly
+    const cmdC = IS_WIN
+      ? 'Set-Content -Path "bad.txt" -Value "should rollback"'
+      : 'echo "should rollback" > bad.txt';
+    const nodeC = bus.createNode({
+      title: 'Worker C (fails post-merge)',
+      cli_type: 'shell',
+      command: cmdC,
+      cwd: repoDir,
+      isolate_worktree: true,
+    });
+    const runC = executor.startNodeRun(nodeC.id);
+    const doneC = await waitForRunTerminalStatus(bus, runC.run_id);
+    assert.equal(doneC.status, RUN_STATUS.READY_TO_MERGE);
+
+    const failMerge = await mergeQueue.enqueue(doneC.run_id, { verifyCmd: 'exit 1' });
+    assert.equal(failMerge.ok, false);
+    assert.equal(failMerge.status, RUN_STATUS.FAILED);
+    assert.equal(fs.existsSync(path.join(repoDir, 'bad.txt')), false, 'Main branch must be rolled back');
+  } finally {
+    executor.shutdownAll();
+    bus.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('Upstream structured Artifact & G-4 Pinned Rule injection + Crash orphan recovery via HTTP API', async () => {
+  const dataDir = makeTmpDir('aec-srv-');
+  const workDir = makeTmpDir('aec-cwd-');
+
+  // Seed an orphaned Running record before starting Daemon
+  {
+    const preBus = new StrategyBusG(path.join(dataDir, 'bus.sqlite'));
+    const orphanNode = preBus.createNode({ title: 'Orphan Node', cwd: workDir, isolate_worktree: false });
+    preBus.createRun({
+      run_id: 'run_orphan_1',
+      node_id: orphanNode.id,
+      status: RUN_STATUS.RUNNING,
+      pid: 999999,
+    });
+    preBus.close();
+  }
+
+  const app = createApp({ dataDir, defaultCwd: workDir });
+  await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+  const { port } = app.server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Verify orphan was recovered on startup
+    const orphanRun = app.bus.getRun('run_orphan_1');
+    assert.equal(orphanRun.status, RUN_STATUS.INTERRUPTED);
+
+    // 2. Reject a decision & pin rule to G-4
+    const dec = app.bus.createDecision({ title: 'Review API change', detail: 'Check naming' });
+    const resolveRes = await fetch(`${baseUrl}/api/decisions/${dec.id}/resolve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        status: 'rejected',
+        reason: 'RULE_NO_RAW_LOGS_ALLOWED',
+        pin_rule: true,
+      }),
+    });
+    assert.equal(resolveRes.status, 200);
+
+    // 3. Downstream node consumes upstream structured artifact + pinned G-4 rule
+    const up = app.bus.createNode({
+      title: 'Upstream',
+      cli_type: 'shell',
+      command: IS_WIN ? 'Write-Output "UPSTREAM_PAYLOAD_42"' : 'echo "UPSTREAM_PAYLOAD_42"',
+      cwd: workDir,
+      isolate_worktree: false,
+    });
+    const down = app.bus.createNode({
+      title: 'Downstream',
+      cli_type: 'shell',
+      command: IS_WIN
+        ? 'Write-Output $env:AEC_UPSTREAM_JSON; Write-Output $env:AEC_G4_RULES'
+        : 'echo "$AEC_UPSTREAM_JSON"; echo "$AEC_G4_RULES"',
+      cwd: workDir,
+      isolate_worktree: false,
+    });
+    app.bus.createEdge(up.id, down.id, 'artifact');
+
+    const r1 = app.executor.startNodeRun(up.id);
+    await waitForRunTerminalStatus(app.bus, r1.run_id);
+
+    const r2 = app.executor.startNodeRun(down.id);
+    const done2 = await waitForRunTerminalStatus(app.bus, r2.run_id);
+    assert.equal(done2.status, RUN_STATUS.SETTLED);
+
+    const log2 = app.executor.getRingBuffer(r2.run_id);
+    assert.match(log2, /UPSTREAM_PAYLOAD_42/);
+    assert.match(log2, /RULE_NO_RAW_LOGS_ALLOWED/);
+  } finally {
+    await app.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});

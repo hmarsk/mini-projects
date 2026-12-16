@@ -1,0 +1,581 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawn, execFileSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { RUN_STATUS, genId, nowIso } from './bus.mjs';
+import { buildCompactContext, buildSpawnSpec } from './adapters.mjs';
+
+const IS_WIN = process.platform === 'win32';
+const RING_BUFFER_LIMIT = 128 * 1024; // 128KB per run in memory
+const LEASE_TTL_MS = 15_000;
+const HEARTBEAT_MS = 5_000;
+
+// Regex to strip ANSI escape sequences when distilling structured Artifact summaries
+const ANSI_REGEX = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
+const WAITING_INPUT_REGEX = /(\[y\/n\]|\(y\/n\)|proceed\?|press enter|continue\?|approve\?)/i;
+
+export function stripAnsi(text) {
+  return String(text || '').replace(ANSI_REGEX, '');
+}
+
+export function killProcessTree(pid) {
+  if (!pid || !Number.isInteger(pid) || pid <= 0) return;
+  try {
+    if (IS_WIN) {
+      execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        stdio: 'ignore',
+        timeout: 4000,
+      });
+    } else {
+      try {
+        process.kill(-pid, 'SIGKILL');
+      } catch {
+        process.kill(pid, 'SIGKILL');
+      }
+    }
+  } catch {
+    // Process already exited
+  }
+}
+
+export function runGit(cwd, args) {
+  return execFileSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: 20_000,
+  }).trim();
+}
+
+export function getGitRoot(cwd) {
+  if (!cwd || !fs.existsSync(cwd)) return null;
+  try {
+    return runGit(cwd, ['rev-parse', '--show-toplevel']);
+  } catch {
+    return null;
+  }
+}
+
+export function hasGitHead(repoRoot) {
+  try {
+    runGit(repoRoot, ['rev-parse', '--verify', 'HEAD']);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function summarizeOutput(rawText, exitCode) {
+  const clean = stripAnsi(rawText)
+    .split(/\r?\n/)
+    .map((l) => l.trimEnd())
+    .filter((l) => l.trim().length > 0);
+  const tail = clean.slice(-18).join('\n');
+  if (!tail) return `Process exited with code ${exitCode} (no output).`;
+  return tail;
+}
+
+/**
+ * Inner-loop Run Executor:
+ * - Manages isolated Worktree + port offset allocation
+ * - Consumes stdout/stderr continuously into Ring Buffer + Append-Only log (zero backpressure)
+ * - Maintains lease heartbeat & crash orphan cleanup
+ * - Emits structured Artifact Envelopes to StrategyBusG
+ */
+export class RunExecutor extends EventEmitter {
+  constructor({ bus, dataDir, defaultCwd }) {
+    super();
+    this.bus = bus;
+    this.dataDir = dataDir;
+    this.logsDir = path.join(dataDir, 'logs');
+    this.defaultCwd = defaultCwd || process.cwd();
+    fs.mkdirSync(this.logsDir, { recursive: true });
+
+    this.active = new Map(); // runId -> { proc, logStream, ring, cancelling, leaseTimer, ... }
+    this.ringArchive = new Map(); // runId -> last ring string (LRU bounded)
+    this.nextPortOffset = 100;
+  }
+
+  /**
+   * Called on Daemon startup: reclaim orphaned runs from previous crashes.
+   * Only kills a PID when its lease is recent AND process creation time matches run.started_at
+   * to avoid killing an unrelated process that reused the same OS PID.
+   */
+  _isOwnedProcess(pid, startedAtIso) {
+    if (!pid || !Number.isInteger(pid) || pid <= 0) return false;
+    const startedMs = Date.parse(startedAtIso || '');
+    if (!Number.isFinite(startedMs)) return false;
+    try {
+      if (IS_WIN) {
+        const out = execFileSync(
+          'powershell.exe',
+          [
+            '-NoLogo',
+            '-NoProfile',
+            '-Command',
+            `$p = Get-Process -Id ${pid} -ErrorAction SilentlyContinue; if ($p) { [DateTimeOffset]::new($p.StartTime).ToUnixTimeMilliseconds() }`,
+          ],
+          { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2500 }
+        ).trim();
+        const procStartMs = Number(out);
+        return Number.isFinite(procStartMs) && Math.abs(procStartMs - startedMs) <= 15_000;
+      }
+      // On POSIX, verify process exists and its elapsed time is plausible
+      const etimeSec = Number(
+        execFileSync('ps', ['-p', String(pid), '-o', 'etimes='], {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          timeout: 2000,
+        }).trim()
+      );
+      if (!Number.isFinite(etimeSec)) return false;
+      const approxStartMs = Date.now() - etimeSec * 1000;
+      return Math.abs(approxStartMs - startedMs) <= 15_000;
+    } catch {
+      return false;
+    }
+  }
+
+  recoverOrphans() {
+    const stale = this.bus.listActiveRuns();
+    let recovered = 0;
+    for (const run of stale) {
+      if (run.pid && this._isOwnedProcess(run.pid, run.started_at)) {
+        killProcessTree(run.pid);
+      }
+      this.bus.updateRun(run.run_id, {
+        status: RUN_STATUS.INTERRUPTED,
+        error_message: 'Recovered orphan run after Daemon restart',
+        finished_at: nowIso(),
+        lease_expires_at: null,
+      });
+      recovered++;
+    }
+    return recovered;
+  }
+
+  getRingBuffer(runId) {
+    const live = this.active.get(runId);
+    if (live) return live.ring;
+    if (this.ringArchive.has(runId)) return this.ringArchive.get(runId);
+    const run = this.bus.getRun(runId);
+    if (run?.raw_log_ref && fs.existsSync(run.raw_log_ref)) {
+      const stat = fs.statSync(run.raw_log_ref);
+      const start = Math.max(0, stat.size - RING_BUFFER_LIMIT);
+      const fd = fs.openSync(run.raw_log_ref, 'r');
+      try {
+        const buf = Buffer.alloc(stat.size - start);
+        fs.readSync(fd, buf, 0, buf.length, start);
+        return buf.toString('utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+    return '';
+  }
+
+  sendInput(runId, text) {
+    const entry = this.active.get(runId);
+    if (!entry || !entry.proc || !entry.proc.stdin || entry.proc.stdin.destroyed) {
+      throw new Error(`Run ${runId} is not accepting interactive input`);
+    }
+    entry.proc.stdin.write(text);
+    this._appendLog(entry, `[stdin] ${text}`);
+    const run = this.bus.getRun(runId);
+    if (run && run.status === RUN_STATUS.WAITING_INPUT) {
+      this.bus.updateRun(runId, { status: RUN_STATUS.RUNNING });
+    }
+    return { ok: true };
+  }
+
+  cancelRun(runId) {
+    const entry = this.active.get(runId);
+    if (!entry) {
+      const run = this.bus.getRun(runId);
+      if (run && [RUN_STATUS.QUEUED, RUN_STATUS.PROVISIONING].includes(run.status)) {
+        this.bus.updateRun(runId, { status: RUN_STATUS.CANCELLED, finished_at: nowIso() });
+        return { ok: true };
+      }
+      return { ok: false, reason: 'Run is not active' };
+    }
+    entry.cancelling = true;
+    this.bus.updateRun(runId, { status: RUN_STATUS.CANCELLING });
+    if (entry.proc?.pid) {
+      killProcessTree(entry.proc.pid);
+    }
+    return { ok: true };
+  }
+
+  startNodeRun(nodeId) {
+    const node = this.bus.getNode(nodeId);
+    if (!node) throw new Error(`Node not found: ${nodeId}`);
+    if (node.type === 'capsule') {
+      throw new Error('Cannot execute an Artifact Capsule directly; expand it first');
+    }
+
+    const switches = this.bus.getSwitches();
+    const maxConcurrent = Number(switches.max_concurrent_runs?.value ?? 3);
+    if (this.active.size >= maxConcurrent) {
+      throw new Error(`Concurrency limit reached (${this.active.size}/${maxConcurrent})`);
+    }
+
+    const runId = genId('run');
+    const portOffset = this.nextPortOffset++;
+    const logPath = path.join(this.logsDir, `${runId}.log`);
+    const targetCwd = node.cwd ? path.resolve(node.cwd) : this.defaultCwd;
+
+    const run = this.bus.createRun({
+      run_id: runId,
+      node_id: node.id,
+      cli_type: node.cli_type,
+      status: RUN_STATUS.PROVISIONING,
+      port_offset: portOffset,
+      raw_log_ref: logPath,
+      lease_expires_at: new Date(Date.now() + LEASE_TTL_MS).toISOString(),
+    });
+
+    // Provision asynchronously so HTTP caller gets runId immediately
+    setImmediate(() => this._provisionAndExecute(node, run, targetCwd, logPath));
+    return run;
+  }
+
+  _appendLog(entry, chunk) {
+    const str = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+    entry.logStream.write(str);
+    entry.ring += str;
+    if (entry.ring.length > RING_BUFFER_LIMIT) {
+      entry.ring = entry.ring.slice(entry.ring.length - RING_BUFFER_LIMIT);
+    }
+    this.emit('terminal:chunk', { run_id: entry.runId, node_id: entry.nodeId, chunk: str });
+  }
+
+  _storeRingArchive(runId, content) {
+    this.ringArchive.set(runId, content);
+    if (this.ringArchive.size > 40) {
+      const oldest = this.ringArchive.keys().next().value;
+      this.ringArchive.delete(oldest);
+    }
+  }
+
+  async _provisionAndExecute(node, run, targetCwd, logPath) {
+    const logStream = fs.createWriteStream(logPath, { flags: 'a' });
+    const entry = {
+      runId: run.run_id,
+      nodeId: node.id,
+      proc: null,
+      logStream,
+      ring: '',
+      cancelling: false,
+      leaseTimer: null,
+      worktreePath: '',
+      repoRoot: null,
+      branchName: '',
+      baseSha: '',
+      waitingDecisionCreated: false,
+    };
+    this.active.set(run.run_id, entry);
+
+    try {
+      const switches = this.bus.getSwitches();
+      const enforceWorktree = Boolean(switches.enforce_worktree_isolation?.value ?? true);
+      const wantsWorktree = node.isolate_worktree && enforceWorktree;
+
+      let execCwd = targetCwd;
+      const repoRoot = getGitRoot(targetCwd);
+
+      if (repoRoot && wantsWorktree && hasGitHead(repoRoot)) {
+        const baseSha = runGit(repoRoot, ['rev-parse', 'HEAD']);
+        const branchName = `aec/${run.run_id}`;
+        const wtBase = path.join(repoRoot, '.aec-worktrees');
+        fs.mkdirSync(wtBase, { recursive: true });
+        const wtPath = path.join(wtBase, run.run_id);
+
+        this._appendLog(entry, `[bus-G] Provisioning isolated Git worktree at ${wtPath} (base=${baseSha.slice(0, 7)})\n`);
+        runGit(repoRoot, ['worktree', 'add', '-b', branchName, wtPath, baseSha]);
+
+        entry.repoRoot = repoRoot;
+        entry.worktreePath = wtPath;
+        entry.branchName = branchName;
+        entry.baseSha = baseSha;
+        execCwd = wtPath;
+
+        this.bus.updateRun(run.run_id, {
+          base_sha: baseSha,
+          branch_name: branchName,
+          worktree_path: wtPath,
+        });
+      } else {
+        if (!fs.existsSync(execCwd)) {
+          fs.mkdirSync(execCwd, { recursive: true });
+        }
+        this._appendLog(entry, `[bus-G] Executing in workspace: ${execCwd} (worktree isolation skipped)\n`);
+      }
+
+      // Assemble strictly structured context (Upstream Artifacts + G-4 Memory Rules)
+      const upstreamArtifacts = this.bus.getUpstreamArtifacts(node.id);
+      const memoryRules = this.bus.listMemoryRules({ activeOnly: true });
+      this.bus.recordMemoryHits(memoryRules.map((r) => r.id));
+
+      const compactContext = buildCompactContext({ node, upstreamArtifacts, memoryRules });
+      const contextFile = path.join(this.logsDir, `${run.run_id}.context.md`);
+      fs.writeFileSync(contextFile, compactContext, 'utf8');
+
+      const spec = buildSpawnSpec({
+        cliType: node.cli_type,
+        command: node.command,
+        prompt: compactContext || node.prompt,
+      });
+
+      this._appendLog(
+        entry,
+        `[bus-G] Spawning [${node.cli_type}] port_offset=${run.port_offset} upstream_artifacts=${upstreamArtifacts.length} g4_rules=${memoryRules.length}\n`
+      );
+
+      const env = {
+        ...process.env,
+        AEC_RUN_ID: run.run_id,
+        AEC_NODE_ID: node.id,
+        AEC_PORT_OFFSET: String(run.port_offset),
+        AEC_WORKTREE: execCwd,
+        AEC_CONTEXT_FILE: contextFile,
+        AEC_UPSTREAM_JSON: JSON.stringify(
+          upstreamArtifacts.map((u) => ({
+            source: u.source_title,
+            artifact_id: u.artifact.artifact_id,
+            summary: u.artifact.summary,
+            changed_files: u.artifact.changed_files,
+            verified: u.artifact.verified,
+          }))
+        ),
+        AEC_G4_RULES: memoryRules.map((r) => `[${r.tier}] ${r.rule_text}`).join('\n'),
+      };
+
+      const proc = spawn(spec.file, spec.args, {
+        cwd: execCwd,
+        env,
+        shell: spec.useShell,
+        detached: !IS_WIN,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+
+      entry.proc = proc;
+      this.bus.updateRun(run.run_id, {
+        status: RUN_STATUS.RUNNING,
+        pid: proc.pid ?? null,
+        lease_expires_at: new Date(Date.now() + LEASE_TTL_MS).toISOString(),
+      });
+
+      entry.leaseTimer = setInterval(() => {
+        if (!entry.cancelling) {
+          this.bus.updateRun(run.run_id, {
+            lease_expires_at: new Date(Date.now() + LEASE_TTL_MS).toISOString(),
+          });
+        }
+      }, HEARTBEAT_MS);
+
+      const onOutput = (chunk) => {
+        const str = chunk.toString('utf8');
+        this._appendLog(entry, str);
+        if (
+          !entry.waitingDecisionCreated &&
+          !entry.cancelling &&
+          WAITING_INPUT_REGEX.test(stripAnsi(str))
+        ) {
+          entry.waitingDecisionCreated = true;
+          this.bus.updateRun(run.run_id, { status: RUN_STATUS.WAITING_INPUT });
+          this.bus.createDecision({
+            kind: 'interrupt',
+            node_id: node.id,
+            run_id: run.run_id,
+            title: `[等待输入] ${node.title}`,
+            detail: stripAnsi(str).trim().slice(-300),
+          });
+        }
+      };
+
+      proc.stdout.on('data', onOutput);
+      proc.stderr.on('data', onOutput);
+
+      proc.on('error', (err) => {
+        this._appendLog(entry, `\n[bus-G] Spawn error: ${err.message}\n`);
+        this._finalizeRun(entry, node, 1, execCwd, err.message);
+      });
+
+      proc.on('close', (code) => {
+        this._finalizeRun(entry, node, code ?? 1, execCwd, '');
+      });
+    } catch (err) {
+      this._appendLog(entry, `\n[bus-G] Provision error: ${err.message}\n`);
+      this._finalizeRun(entry, node, 1, targetCwd, err.message);
+    }
+  }
+
+  _finalizeRun(entry, node, exitCode, execCwd, errMsg) {
+    if (entry.finalized) return;
+    entry.finalized = true;
+
+    if (entry.leaseTimer) clearInterval(entry.leaseTimer);
+    this.active.delete(entry.runId);
+    this._storeRingArchive(entry.runId, entry.ring);
+
+    if (entry.cancelling) {
+      this._appendLog(entry, '\n[bus-G] Run cancelled.\n');
+      entry.logStream.end();
+      this.bus.updateRun(entry.runId, {
+        status: RUN_STATUS.CANCELLED,
+        exit_code: exitCode,
+        finished_at: nowIso(),
+        lease_expires_at: null,
+      });
+      return;
+    }
+
+    if (exitCode !== 0 || errMsg) {
+      entry.logStream.end();
+      const summary = summarizeOutput(entry.ring, exitCode);
+      // Truth Hygiene: Failed run is explicitly unverified (Loss Mask = 0)
+      this.bus.saveArtifact({
+        run_id: entry.runId,
+        node_id: node.id,
+        base_sha: entry.baseSha,
+        summary,
+        assertions: { exit_code: exitCode, passed: false },
+        open_risks: [errMsg || `Non-zero exit code (${exitCode})`],
+        raw_log_ref: path.join(this.logsDir, `${entry.runId}.log`),
+        verified: false,
+      });
+      this.bus.updateRun(entry.runId, {
+        status: RUN_STATUS.FAILED,
+        exit_code: exitCode,
+        error_message: errMsg || `Process exited with code ${exitCode}`,
+        finished_at: nowIso(),
+        lease_expires_at: null,
+      });
+      return;
+    }
+
+    // Node-level Verification Gate
+    let verifyPassed = true;
+    let verifyNote = 'skipped';
+    if (node.verify_cmd && node.verify_cmd.trim()) {
+      this.bus.updateRun(entry.runId, { status: RUN_STATUS.VERIFYING });
+      this._appendLog(entry, `\n[bus-G] Running node verify gate: ${node.verify_cmd}\n`);
+      try {
+        const vOut = IS_WIN
+          ? execFileSync('powershell.exe', ['-NoLogo', '-NoProfile', '-Command', node.verify_cmd], {
+              cwd: execCwd,
+              encoding: 'utf8',
+              timeout: 60_000,
+            })
+          : execFileSync('/bin/sh', ['-lc', node.verify_cmd], {
+              cwd: execCwd,
+              encoding: 'utf8',
+              timeout: 60_000,
+            });
+        this._appendLog(entry, `${vOut}\n[bus-G] Verify gate PASSED.\n`);
+        verifyNote = 'pass';
+      } catch (vErr) {
+        verifyPassed = false;
+        verifyNote = `fail: ${vErr.message}`;
+        this._appendLog(entry, `[bus-G] Verify gate FAILED: ${vErr.message}\n`);
+      }
+    }
+
+    // Snapshot Git worktree changes into commit if isolated worktree has diffs
+    let headSha = entry.baseSha;
+    let changedFiles = [];
+    let hasGitChanges = false;
+
+    if (entry.worktreePath && fs.existsSync(entry.worktreePath)) {
+      try {
+        const porcelain = runGit(entry.worktreePath, ['status', '--porcelain']);
+        if (porcelain) {
+          changedFiles = porcelain
+            .split(/\r?\n/)
+            .map((l) => l.slice(3).trim())
+            .filter(Boolean);
+          runGit(entry.worktreePath, ['add', '-A']);
+          runGit(entry.worktreePath, [
+            '-c',
+            'user.name=AntiEntropyCanvas',
+            '-c',
+            'user.email=canvas@local',
+            'commit',
+            '-m',
+            `aec(${node.title}): ${entry.runId}`,
+          ]);
+          headSha = runGit(entry.worktreePath, ['rev-parse', 'HEAD']);
+          hasGitChanges = headSha !== entry.baseSha;
+          this._appendLog(
+            entry,
+            `[bus-G] Snapshot commit ${headSha.slice(0, 7)} (${changedFiles.length} files)\n`
+          );
+        }
+      } catch (gErr) {
+        this._appendLog(entry, `[bus-G] Git snapshot warning: ${gErr.message}\n`);
+      }
+    }
+
+    entry.logStream.end();
+
+    const summary = summarizeOutput(entry.ring, exitCode);
+    const nextStatus = !verifyPassed
+      ? RUN_STATUS.FAILED
+      : hasGitChanges
+        ? RUN_STATUS.READY_TO_MERGE
+        : RUN_STATUS.SETTLED;
+
+    this.bus.saveArtifact({
+      run_id: entry.runId,
+      node_id: node.id,
+      base_sha: entry.baseSha,
+      head_sha: headSha,
+      summary,
+      changed_files: changedFiles,
+      assertions: {
+        exit_code: exitCode,
+        verify_gate: verifyNote,
+        has_git_changes: hasGitChanges,
+      },
+      open_risks: verifyPassed ? [] : [`Verify gate failed: ${verifyNote}`],
+      raw_log_ref: path.join(this.logsDir, `${entry.runId}.log`),
+      verified: nextStatus === RUN_STATUS.SETTLED,
+    });
+
+    this.bus.updateRun(entry.runId, {
+      status: nextStatus,
+      head_sha: headSha,
+      exit_code: exitCode,
+      error_message: verifyPassed ? '' : verifyNote,
+      finished_at: nowIso(),
+      lease_expires_at: null,
+    });
+
+    if (nextStatus === RUN_STATUS.READY_TO_MERGE) {
+      this.bus.createDecision({
+        kind: 'merge',
+        node_id: node.id,
+        run_id: entry.runId,
+        title: `[待合入] ${node.title} (${changedFiles.length} 个文件变更)`,
+        detail: `Branch ${entry.branchName} (${headSha.slice(0, 7)}) 已通过节点校验，可进入串行合入队列。`,
+      });
+    }
+  }
+
+  shutdownAll() {
+    for (const [runId, entry] of this.active.entries()) {
+      entry.cancelling = true;
+      if (entry.leaseTimer) clearInterval(entry.leaseTimer);
+      if (entry.proc?.pid) killProcessTree(entry.proc.pid);
+      try {
+        entry.logStream.end();
+      } catch {}
+      this.bus.updateRun(runId, {
+        status: RUN_STATUS.INTERRUPTED,
+        finished_at: nowIso(),
+        lease_expires_at: null,
+      });
+    }
+    this.active.clear();
+  }
+}

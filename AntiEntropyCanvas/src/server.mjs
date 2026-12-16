@@ -1,0 +1,316 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import http from 'node:http';
+import { fileURLToPath } from 'node:url';
+import { StrategyBusG } from './bus.mjs';
+import { detectAvailableClis } from './adapters.mjs';
+import { RunExecutor } from './executor.mjs';
+import { SerialMergeQueue } from './merge-queue.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PUBLIC_DIR = path.resolve(__dirname, '../public');
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+};
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let raw = '';
+    req.on('data', (chunk) => {
+      raw += chunk.toString('utf8');
+      if (raw.length > 2 * 1024 * 1024) {
+        reject(new Error('Request body too large'));
+      }
+    });
+    req.on('end', () => {
+      if (!raw.trim()) return resolve({});
+      try {
+        resolve(JSON.parse(raw));
+      } catch {
+        reject(new Error('Invalid JSON body'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function sendJson(res, status, data) {
+  const body = JSON.stringify(data);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    'Cache-Control': 'no-store',
+  });
+  res.end(body);
+}
+
+function serveStatic(res, reqPath) {
+  const rel = reqPath === '/' ? 'index.html' : reqPath.replace(/^\/+/, '');
+  const full = path.resolve(PUBLIC_DIR, rel);
+  if (!full.startsWith(PUBLIC_DIR) || !fs.existsSync(full) || fs.statSync(full).isDirectory()) {
+    return false;
+  }
+  const ext = path.extname(full);
+  const content = fs.readFileSync(full);
+  res.writeHead(200, {
+    'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+    'Cache-Control': 'no-store',
+  });
+  res.end(content);
+  return true;
+}
+
+export function createApp({ dataDir, defaultCwd } = {}) {
+  const resolvedDataDir = dataDir || path.resolve(__dirname, '../data');
+  const resolvedDefaultCwd = defaultCwd || process.cwd();
+  const dbPath = path.join(resolvedDataDir, 'bus.sqlite');
+
+  const bus = new StrategyBusG(dbPath);
+  const executor = new RunExecutor({ bus, dataDir: resolvedDataDir, defaultCwd: resolvedDefaultCwd });
+  const mergeQueue = new SerialMergeQueue({ bus, defaultCwd: resolvedDefaultCwd });
+  const recoveredOrphans = executor.recoverOrphans();
+  const availableClis = detectAvailableClis();
+
+  // Seed initial starter canvas on brand-new DB so first-time users see the paradigm immediately
+  if (bus.listNodes({ includeArchived: true }).length === 0) {
+    const n1 = bus.createNode({
+      type: 'cli',
+      title: '1. 环境与仓库巡检 (Shell)',
+      cli_type: 'shell',
+      command:
+        process.platform === 'win32'
+          ? 'Write-Output "Repo: $(Get-Location)"; Write-Output "Node: $(node -v)"; Write-Output "Summary: Workspace healthy and ready for parallel CLI runs."'
+          : 'echo "Repo: $(pwd)"; echo "Node: $(node -v)"; echo "Summary: Workspace healthy."',
+      cwd: resolvedDefaultCwd,
+      isolate_worktree: false,
+      x: 100,
+      y: 160,
+    });
+    const n2 = bus.createNode({
+      type: 'cli',
+      title: '2. 下游消费上游 Artifact (Shell/CLI)',
+      cli_type: 'shell',
+      command:
+        process.platform === 'win32'
+          ? 'Write-Output "Consumed structured upstream artifact (no raw PTY logs):"; Write-Output $env:AEC_UPSTREAM_JSON; Write-Output "Active G-4 Rules:"; Write-Output $env:AEC_G4_RULES'
+          : 'echo "Consumed structured upstream artifact:"; echo "$AEC_UPSTREAM_JSON"; echo "Active G-4 Rules:"; echo "$AEC_G4_RULES"',
+      cwd: resolvedDefaultCwd,
+      isolate_worktree: false,
+      x: 520,
+      y: 160,
+    });
+    bus.createEdge(n1.id, n2.id, 'artifact');
+    bus.addMemoryRule({
+      tier: 'pinned',
+      rule_text: '禁止在节点间传递裸终端日志，所有跨节点输入必须走标准化 Artifact Envelope。',
+    });
+  }
+
+  // SSE clients
+  const sseClients = new Set();
+
+  const broadcastSse = (eventName, data) => {
+    const payload = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
+    for (const res of sseClients) {
+      try {
+        res.write(payload);
+      } catch {
+        sseClients.delete(res);
+      }
+    }
+  };
+
+  bus.on('bus:event', (evt) => broadcastSse('bus', evt));
+  executor.on('terminal:chunk', (chunk) => broadcastSse('terminal', chunk));
+
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url || '/', 'http://127.0.0.1');
+    const pathname = url.pathname;
+    const method = req.method || 'GET';
+
+    try {
+      // SSE stream
+      if (method === 'GET' && pathname === '/api/events') {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive',
+        });
+        res.write(`event: hello\ndata: ${JSON.stringify({ recovered_orphans: recoveredOrphans })}\n\n`);
+        sseClients.add(res);
+        req.on('close', () => sseClients.delete(res));
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/snapshot') {
+        return sendJson(res, 200, {
+          ...bus.getSnapshot(),
+          available_clis: availableClis,
+          default_cwd: resolvedDefaultCwd,
+          recovered_orphans: recoveredOrphans,
+        });
+      }
+
+      // Nodes
+      if (method === 'POST' && pathname === '/api/nodes') {
+        const body = await readJsonBody(req);
+        const node = bus.createNode({ cwd: resolvedDefaultCwd, ...body });
+        return sendJson(res, 201, node);
+      }
+
+      const nodeMatch = pathname.match(/^\/api\/nodes\/([^/]+)$/);
+      if (nodeMatch && method === 'PATCH') {
+        const body = await readJsonBody(req);
+        const updated = bus.updateNode(nodeMatch[1], body);
+        return updated ? sendJson(res, 200, updated) : sendJson(res, 404, { error: 'Node not found' });
+      }
+      if (nodeMatch && method === 'DELETE') {
+        const ok = bus.deleteNode(nodeMatch[1]);
+        return ok ? sendJson(res, 200, { ok: true }) : sendJson(res, 404, { error: 'Node not found' });
+      }
+
+      // Run a node
+      const nodeRunMatch = pathname.match(/^\/api\/nodes\/([^/]+)\/run$/);
+      if (nodeRunMatch && method === 'POST') {
+        const run = executor.startNodeRun(nodeRunMatch[1]);
+        return sendJson(res, 202, run);
+      }
+
+      // Edges
+      if (method === 'POST' && pathname === '/api/edges') {
+        const body = await readJsonBody(req);
+        const edge = bus.createEdge(body.source_id, body.target_id, body.label || 'artifact');
+        return sendJson(res, 201, edge);
+      }
+      const edgeMatch = pathname.match(/^\/api\/edges\/([^/]+)$/);
+      if (edgeMatch && method === 'DELETE') {
+        const ok = bus.deleteEdge(edgeMatch[1]);
+        return ok ? sendJson(res, 200, { ok: true }) : sendJson(res, 404, { error: 'Edge not found' });
+      }
+
+      // Reversible Capsules
+      if (method === 'POST' && pathname === '/api/capsules/collapse') {
+        const body = await readJsonBody(req);
+        const capsule = bus.collapseToCapsule(body.node_ids || [], body.title || 'Settled Capsule');
+        return sendJson(res, 201, capsule);
+      }
+      const expandMatch = pathname.match(/^\/api\/capsules\/([^/]+)\/expand$/);
+      if (expandMatch && method === 'POST') {
+        const out = bus.expandCapsule(expandMatch[1]);
+        return sendJson(res, 200, out);
+      }
+
+      // Runs: log, input, cancel, merge
+      const runLogMatch = pathname.match(/^\/api\/runs\/([^/]+)\/log$/);
+      if (runLogMatch && method === 'GET') {
+        return sendJson(res, 200, {
+          run_id: runLogMatch[1],
+          content: executor.getRingBuffer(runLogMatch[1]),
+        });
+      }
+      const runInputMatch = pathname.match(/^\/api\/runs\/([^/]+)\/input$/);
+      if (runInputMatch && method === 'POST') {
+        const body = await readJsonBody(req);
+        const out = executor.sendInput(runInputMatch[1], String(body.text ?? ''));
+        return sendJson(res, 200, out);
+      }
+      const runCancelMatch = pathname.match(/^\/api\/runs\/([^/]+)\/cancel$/);
+      if (runCancelMatch && method === 'POST') {
+        const out = executor.cancelRun(runCancelMatch[1]);
+        return sendJson(res, 200, out);
+      }
+      const runMergeMatch = pathname.match(/^\/api\/runs\/([^/]+)\/merge$/);
+      if (runMergeMatch && method === 'POST') {
+        const body = await readJsonBody(req);
+        const out = await mergeQueue.enqueue(runMergeMatch[1], { verifyCmd: body.verify_cmd || '' });
+        return sendJson(res, out.ok ? 200 : 409, out);
+      }
+
+      // Decisions (M2 HITL Gate)
+      const decResolveMatch = pathname.match(/^\/api\/decisions\/([^/]+)\/resolve$/);
+      if (decResolveMatch && method === 'POST') {
+        const body = await readJsonBody(req);
+        const out = bus.resolveDecision(decResolveMatch[1], {
+          status: body.status,
+          reason: body.reason || '',
+          pinRule: Boolean(body.pin_rule),
+        });
+        return out ? sendJson(res, 200, out) : sendJson(res, 404, { error: 'Decision not found' });
+      }
+
+      // Memory Rules (G-4)
+      if (method === 'POST' && pathname === '/api/memory') {
+        const body = await readJsonBody(req);
+        const rule = bus.addMemoryRule({
+          tier: body.tier || 'pinned',
+          rule_text: body.rule_text,
+        });
+        return sendJson(res, 201, rule);
+      }
+      const memMatch = pathname.match(/^\/api\/memory\/([^/]+)$/);
+      if (memMatch && method === 'PATCH') {
+        const body = await readJsonBody(req);
+        const list = bus.toggleMemoryRule(memMatch[1], Boolean(body.active));
+        return sendJson(res, 200, list);
+      }
+
+      // Outer-loop Switches
+      if (method === 'PATCH' && pathname === '/api/switches') {
+        const body = await readJsonBody(req);
+        const updated = bus.setSwitch(body.key, body.value);
+        return sendJson(res, 200, updated);
+      }
+
+      // Static frontend
+      if (method === 'GET' && serveStatic(res, pathname)) {
+        return;
+      }
+
+      sendJson(res, 404, { error: 'Not Found' });
+    } catch (err) {
+      sendJson(res, 400, { error: err.message || 'Bad Request' });
+    }
+  });
+
+  const close = () =>
+    new Promise((resolve) => {
+      for (const client of sseClients) {
+        try {
+          client.end();
+        } catch {}
+      }
+      sseClients.clear();
+      executor.shutdownAll();
+      server.close(() => {
+        bus.close();
+        resolve();
+      });
+    });
+
+  return { server, bus, executor, mergeQueue, close };
+}
+
+// Direct CLI entrypoint
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const port = Number(process.env.PORT || 4310);
+  const host = process.env.HOST || '127.0.0.1';
+  const app = createApp({ defaultCwd: process.env.AEC_DEFAULT_CWD || process.cwd() });
+
+  app.server.listen(port, host, () => {
+    console.log(`[AntiEntropyCanvas] Bus G Daemon running at http://${host}:${port}`);
+  });
+
+  const onSignal = async () => {
+    console.log('\n[AntiEntropyCanvas] Shutting down cleanly...');
+    await app.close();
+    process.exit(0);
+  };
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
+}

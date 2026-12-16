@@ -1,0 +1,11 @@
+{
+  "name": "anti-entropy-canvas",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Anti-Entropy Multi-CLI Collaboration & Infinite Canvas Orchestrator (Dual-Loop + Star Bus G)",
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node --test test/*.test.mjs"
+  }
+}

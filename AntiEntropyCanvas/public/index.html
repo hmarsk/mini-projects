@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Anti-Entropy Canvas — 多 CLI 反熵增协作画布</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <span class="dot live" id="bus-dot"></span>
+        <strong>Anti-Entropy Canvas</strong>
+        <span class="badge muted" id="zoom-tier-badge">中景 · Artifact</span>
+        <span class="badge mono" id="zoom-pct">100%</span>
+      </div>
+
+      <div class="toolbar-actions">
+        <button class="btn primary" data-add-cli="shell">+ Shell</button>
+        <button class="btn" data-add-cli="codex">+ Codex</button>
+        <button class="btn" data-add-cli="claude">+ Claude</button>
+        <button class="btn" data-add-cli="gemini">+ Gemini</button>
+        <span class="divider"></span>
+        <button class="btn accent" id="btn-collapse" disabled>坍缩为胶囊 (0)</button>
+        <button class="btn" id="btn-connect-mode">连线模式: 关</button>
+        <button class="btn" id="btn-fit">重置视口</button>
+      </div>
+
+      <div class="cli-status" id="cli-pills"></div>
+    </header>
+
+    <main class="workspace">
+      <section class="canvas-viewport" id="viewport" data-zoom-tier="mid">
+        <div class="canvas-world" id="world">
+          <svg class="edges-layer" id="edges-layer"></svg>
+          <div class="nodes-layer" id="nodes-layer"></div>
+        </div>
+
+        <div class="canvas-hint">
+          拖拽空白平移 · 滚轮缩放(语义缩放) · Ctrl+点击多选坍缩 · 双击胶囊展开
+        </div>
+
+        <!-- LRU Terminal Dock (Budget: 4 instances) -->
+        <section class="terminal-dock collapsed" id="terminal-dock">
+          <div class="dock-header">
+            <div class="dock-tabs" id="terminal-tabs"></div>
+            <div class="dock-meta">
+              <span class="badge mono" id="lru-budget-badge">LRU 0/4</span>
+              <button class="btn sm" id="btn-toggle-dock">展开终端</button>
+            </div>
+          </div>
+          <div class="dock-body" id="terminal-containers"></div>
+          <form class="dock-input-bar" id="terminal-input-form">
+            <span class="prompt-sign">&gt;</span>
+            <input
+              type="text"
+              id="terminal-stdin"
+              placeholder="向当前聚焦运行中的 CLI 发送 stdin（单焦点独占锁）..."
+              autocomplete="off"
+            />
+            <button type="submit" class="btn sm primary">发送</button>
+          </form>
+        </section>
+      </section>
+
+      <aside class="side-panel">
+        <nav class="side-tabs">
+          <button class="tab active" data-tab="inspector">节点检查器</button>
+          <button class="tab" data-tab="inbox">
+            M2 收件箱 <span class="pill-count" id="inbox-count">0</span>
+          </button>
+          <button class="tab" data-tab="memory">G-4 记忆与开关</button>
+        </nav>
+
+        <div class="tab-pane active" id="pane-inspector">
+          <div id="inspector-empty" class="empty-tip">
+            在画布上点击任意节点查看或编辑其配置、结构化 Artifact 契约与执行控制。
+          </div>
+          <form id="inspector-form" class="inspector-form hidden">
+            <div class="form-row">
+              <label>节点标题</label>
+              <input type="text" name="title" required />
+            </div>
+            <div class="form-grid">
+              <div class="form-row">
+                <label>CLI 执行器</label>
+                <select name="cli_type">
+                  <option value="shell">Shell / Test Runner</option>
+                  <option value="codex">Codex CLI</option>
+                  <option value="claude">Claude Code</option>
+                  <option value="gemini">Gemini CLI</option>
+                </select>
+              </div>
+              <div class="form-row checkbox-row">
+                <label>
+                  <input type="checkbox" name="isolate_worktree" />
+                  Git Worktree 隔离
+                </label>
+              </div>
+            </div>
+            <div class="form-row">
+              <label>工作目录 (cwd)</label>
+              <input type="text" name="cwd" />
+            </div>
+            <div class="form-row">
+              <label>指令 / Prompt（自动注入上游 Artifact + G-4 记忆）</label>
+              <textarea name="prompt" rows="3"></textarea>
+            </div>
+            <div class="form-row">
+              <label>自定义 Shell 命令（留空则走 CLI 默认参数）</label>
+              <textarea name="command" rows="2"></textarea>
+            </div>
+            <div class="form-row">
+              <label>验证门禁命令 (verify_cmd，节点完成与合入复验共用)</label>
+              <input type="text" name="verify_cmd" placeholder="例如: npm test" />
+            </div>
+            <div class="form-actions">
+              <button type="submit" class="btn primary">保存配置</button>
+              <button type="button" class="btn danger" id="btn-delete-node">删除节点</button>
+            </div>
+
+            <div class="artifact-box">
+              <h4>最新结构化 Artifact Envelope（无裸日志）</h4>
+              <pre id="inspector-artifact">暂无产物</pre>
+            </div>
+          </form>
+        </div>
+
+        <div class="tab-pane" id="pane-inbox">
+          <div class="section-desc">
+            M2 人在环路网关：仅推送高杠杆边界裁决（待合入、冲突、等待输入）。驳回理由可一键 Pin 入 G-4。
+          </div>
+          <div id="decisions-list" class="stack-list"></div>
+        </div>
+
+        <div class="tab-pane" id="pane-memory">
+          <div class="section-desc">
+            G-4 分层定长记忆：Pinned 硬约束永不被压缩；Distilled 软经验严格定长滚动。
+          </div>
+          <form id="memory-form" class="inline-form">
+            <select name="tier">
+              <option value="pinned">Pinned 硬约束</option>
+              <option value="distilled">Distilled 经验</option>
+            </select>
+            <input type="text" name="rule_text" placeholder="添加全局约束或经验..." required />
+            <button type="submit" class="btn sm primary">添加</button>
+          </form>
+          <div id="memory-list" class="stack-list"></div>
+
+          <h4 class="sub-heading">外循环多态开关 (Bus G)</h4>
+          <div id="switches-list" class="stack-list"></div>
+        </div>
+      </aside>
+    </main>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
