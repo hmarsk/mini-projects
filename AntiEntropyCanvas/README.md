@@ -34,3 +34,8 @@ npm start
 ```bash
 npm test
 ```
+
+## 开源协议
+
+本项目基于 [MIT License](./LICENSE) 开源，欢迎自由使用、修改、二次开发与分享交流。
+
