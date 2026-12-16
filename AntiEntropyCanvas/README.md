@@ -1,8 +1,10 @@
 # AntiEntropyCanvas
 
-基于**开放业务反熵增通用架构范式**（正交双循环 + 星型单一总线 `G` + 复杂度守恒 + 真值洁癖 + 人在环路最高杠杆）设计的多 CLI 协作与无限画布编排系统（已完成 Phase 1 + Phase 2 + Phase 3 全外循环闭环）。
+基于**开放业务反熵增通用架构范式**（正交双循环 + 星型单一总线 `G` + 复杂度守恒 + 真值洁癖 + 人在环路最高杠杆）设计的多 CLI 协作与无限画布编排系统（已完成 Phase 1~3 + 第一性原理极简 `Autopilot` + Kinetic RSI 可视化）。
 
-> 完整架构设计与双模型交叉评审记录见：[docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)
+> 📖 **[快速使用指南（含实拍截图）](./docs/USAGE.md)** · 📐 **[完整架构设计文档](./docs/ARCHITECTURE.md)**
+
+![AntiEntropyCanvas 极简 macOS 主界面](./docs/images/canvas-minimal.png)
 
 ## 核心特性
 
