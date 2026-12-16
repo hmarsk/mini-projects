@@ -1,5 +1,7 @@
 # AntiEntropyCanvas 使用指南
 
+> 🚀 **免安装在线体验**：[https://anti-entropy-canvas.onrender.com/](https://anti-entropy-canvas.onrender.com/)（已开启安全演示沙箱 `AEC_DEMO_MODE=true`）
+>
 > **第一性原理**：把复杂的多 CLI 编排、分支隔离、串行合入与自进化全部收进后台，你只需要在顶部输入一句目标，画布上实时看全局，只在真正需要拍板时介入。
 
 ---
