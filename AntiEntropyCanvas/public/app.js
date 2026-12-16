@@ -72,6 +72,9 @@ async function api(path, opts = {}) {
     body: opts.body ? JSON.stringify(opts.body) : undefined,
   });
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401) {
+    $('#auth-overlay')?.classList.remove('hidden');
+  }
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
   return data;
 }
@@ -890,6 +893,24 @@ async function handleConnectClick(nodeId) {
 
 function bindEvents() {
   const viewport = $('#viewport');
+
+  // Cloud Auth Login Form
+  $('#auth-form')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const input = $('#auth-token-input');
+    const token = input.value.trim();
+    if (!token) return;
+    try {
+      await api('/api/auth/login', { method: 'POST', body: { token } });
+      input.value = '';
+      $('#auth-overlay').classList.add('hidden');
+      await refreshSnapshot();
+      connectSse();
+      showToast('已解锁进入画布', 'ok');
+    } catch (err) {
+      showToast(err.message, 'danger');
+    }
+  });
 
   // One-Line Spotlight Launcher
   $('#launch-form').addEventListener('submit', async (ev) => {

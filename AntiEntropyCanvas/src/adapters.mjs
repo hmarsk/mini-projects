@@ -73,15 +73,31 @@ export function validateProvidersFile(filePath) {
         errors.push(`${filePath}: providers[${idx}].id must match /^[a-z0-9][a-z0-9_-]{0,31}$/`);
         return;
       }
-      if (typeof p.binary !== 'string' || !p.binary.trim()) {
-        errors.push(`${filePath}: providers[${idx}].binary is required`);
+      const pType = p.type || 'cli';
+      if (!['cli', 'http_api'].includes(pType)) {
+        errors.push(`${filePath}: providers[${idx}].type must be "cli" or "http_api"`);
         return;
       }
-      if (p.args !== undefined && !Array.isArray(p.args)) {
-        errors.push(`${filePath}: providers[${idx}].args must be an array of strings`);
-        return;
+      if (pType === 'http_api') {
+        if (!p.api_url && !p.api_url_env) {
+          errors.push(`${filePath}: http_api provider "${p.id}" requires api_url or api_url_env`);
+          return;
+        }
+        if (!p.api_key_env) {
+          errors.push(`${filePath}: http_api provider "${p.id}" requires api_key_env`);
+          return;
+        }
+      } else {
+        if (typeof p.binary !== 'string' || !p.binary.trim()) {
+          errors.push(`${filePath}: providers[${idx}].binary is required`);
+          return;
+        }
+        if (p.args !== undefined && !Array.isArray(p.args)) {
+          errors.push(`${filePath}: providers[${idx}].args must be an array of strings`);
+          return;
+        }
       }
-      valid.push({ ...p, id: p.id.trim() });
+      valid.push({ ...p, type: pType, id: p.id.trim() });
     });
   }
   return { ok: errors.length === 0, exists: true, file: filePath, errors, providers: valid };
@@ -133,24 +149,48 @@ export function loadCliProviders({ dataDir = null } = {}) {
   return [...map.values()].sort((a, b) => Number(b.priority || 0) - Number(a.priority || 0));
 }
 
-export function detectAvailableClis({ dataDir = null } = {}) {
+export function resolveHttpApiConfig(provider) {
+  const url = (provider.api_url_env && process.env[provider.api_url_env]) || provider.api_url || '';
+  const model = (provider.model_env && process.env[provider.model_env]) || provider.model || '';
+  const apiKey = (provider.api_key_env && process.env[provider.api_key_env]) || '';
+  return { url: String(url).trim(), model: String(model).trim(), apiKey: String(apiKey).trim() };
+}
+
+export function detectAvailableClis({ dataDir = null, disableShell = false } = {}) {
   const providers = loadCliProviders({ dataDir });
   const result = {};
   for (const p of providers) {
     if (p.builtin_shell || p.id === 'shell') {
       result[p.id] = {
         id: p.id,
+        type: 'cli',
         label: p.label || 'Shell / Test Runner',
         binary: IS_WIN ? 'powershell.exe' : process.env.SHELL || '/bin/sh',
-        available: true,
+        available: !disableShell,
         priority: Number(p.priority || 10),
         builtin_shell: true,
+      };
+      continue;
+    }
+    if (p.type === 'http_api') {
+      const cfg = resolveHttpApiConfig(p);
+      // Never expose raw API keys to frontend/API responses
+      result[p.id] = {
+        id: p.id,
+        type: 'http_api',
+        label: p.label || p.id.toUpperCase(),
+        api_url: cfg.url,
+        model: cfg.model,
+        api_key_env: p.api_key_env,
+        available: Boolean(cfg.url && cfg.apiKey),
+        priority: Number(p.priority || 55),
       };
       continue;
     }
     const resolved = detectCommand(p.binary || p.id);
     result[p.id] = {
       id: p.id,
+      type: 'cli',
       label: p.label || p.id.toUpperCase(),
       binary: resolved,
       configured_binary: p.binary || p.id,
@@ -272,6 +312,29 @@ export function buildSpawnSpec({
     );
   }
 
+  if (provider.type === 'http_api') {
+    const cfg = resolveHttpApiConfig(provider);
+    if (!cfg.url) {
+      throw new Error(`HTTP API provider "${provider.id}" has no api_url configured`);
+    }
+    if (!cfg.apiKey) {
+      throw new Error(
+        `HTTP API provider "${provider.id}" requires env var ${provider.api_key_env} to be set`
+      );
+    }
+    return {
+      mode: 'http_api',
+      providerId: provider.id,
+      url: cfg.url,
+      model: cfg.model || 'gpt-4o-mini',
+      apiKey: cfg.apiKey,
+      systemPrompt:
+        provider.system_prompt ||
+        'You are a focused engineering agent inside AntiEntropyCanvas. Return concise, high-signal structured output.',
+      prompt: prompt || 'Inspect context and provide concise output.',
+    };
+  }
+
   const safePrompt = prompt || 'Inspect repository and report concise status.';
   const templateArgs = Array.isArray(provider.args) ? provider.args : ['{{prompt}}'];
   const renderedArgs = templateArgs.map((arg) =>
@@ -281,5 +344,5 @@ export function buildSpawnSpec({
       .replaceAll('{{cwd}}', cwd)
   );
 
-  return buildDirectCliSpec(provider.binary || provider.id, renderedArgs);
+  return { mode: 'cli', ...buildDirectCliSpec(provider.binary || provider.id, renderedArgs) };
 }

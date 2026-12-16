@@ -96,7 +96,26 @@ npm start
 
 ---
 
-## 6. 延伸阅读与测试验证
+## 6. 云端部署与直接调用 LLM API（Docker）
+
+除了本机跑 CLI，系统也支持部署到云服务器并直接调用 OpenAI / DeepSeek / OpenRouter 等兼容 HTTP API（可与 CLI 混编）：
+
+```bash
+export AEC_AUTH_TOKEN="your-strong-secret"
+export OPENAI_API_KEY="sk-..."
+# 可选：切换 DeepSeek / OpenRouter 等兼容端点
+# export OPENAI_API_URL="https://api.deepseek.com/v1/chat/completions"
+# export OPENAI_MODEL="deepseek-chat"
+docker compose up -d
+```
+
+- **公网安全锁**：设置 `AEC_AUTH_TOKEN` 后，浏览器访问会自动弹出 macOS 毛玻璃口令锁；外部 Agent 调用需带 `Authorization: Bearer <token>`。
+- **目录白名单**：通过 `AEC_ALLOWED_ROOTS=/workspace` 锁定允许操作的目录，防止越权路径访问。
+- **纯 API 模式**：设置 `AEC_DISABLE_SHELL=true` 可彻底关闭自定义 Shell 执行，仅运行受控的 `http_api` 节点。
+
+---
+
+## 7. 延伸阅读与测试验证
 
 - 运行端到端自动化验证（覆盖总线契约、并发 Worktree 隔离、串行合入回滚、外循环 `M1/M3/M4` 与 `Autopilot` 一句话闭环）：
   ```bash

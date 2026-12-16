@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import http from 'node:http';
 import { execFileSync } from 'node:child_process';
 import {
   StrategyBusG,
@@ -638,5 +639,119 @@ test('First-Principles Autopilot: One-line /api/launch auto-executes, auto-merge
     await app.close();
     fs.rmSync(dataDir, { recursive: true, force: true });
     fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('Cloud Mode: Streaming HTTP API provider + Auth Token + Allowed Roots + Disable Shell', async () => {
+  const dataDir = makeTmpDir('aec-cloud-');
+  const allowedDir = makeTmpDir('aec-allowed-');
+  const outsideDir = makeTmpDir('aec-outside-');
+
+  // 1. Start a local mock OpenAI-compatible streaming SSE server
+  const mockLlm = http.createServer((req, res) => {
+    if (req.headers.authorization !== 'Bearer mock-api-key-999') {
+      res.writeHead(401);
+      res.end('unauthorized');
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+    res.write('data: {"choices":[{"delta":{"content":"Cloud API "}}]}\n\n');
+    res.write('data: {"choices":[{"delta":{"content":"Streaming OK!"}}]}\n\n');
+    res.write('data: [DONE]\n\n');
+    res.end();
+  });
+  await new Promise((resolve) => mockLlm.listen(0, '127.0.0.1', resolve));
+  const mockPort = mockLlm.address().port;
+
+  process.env.MOCK_CLOUD_API_KEY = 'mock-api-key-999';
+  fs.writeFileSync(
+    path.join(dataDir, 'cli-providers.json'),
+    JSON.stringify({
+      providers: [
+        {
+          id: 'mock-api',
+          label: 'Mock Cloud API',
+          type: 'http_api',
+          api_url: `http://127.0.0.1:${mockPort}/v1/chat/completions`,
+          model: 'mock-gpt',
+          api_key_env: 'MOCK_CLOUD_API_KEY',
+          priority: 200,
+        },
+      ],
+    }),
+    'utf8'
+  );
+
+  const app = createApp({
+    dataDir,
+    defaultCwd: allowedDir,
+    authToken: 'secret-cloud-token',
+    allowedRoots: [allowedDir],
+    disableShell: true,
+  });
+  await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+  const { port } = app.server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // Health endpoint stays public; /api/snapshot requires auth
+    const healthRes = await fetch(`${baseUrl}/api/health`);
+    assert.equal(healthRes.status, 200);
+    const unauthSnap = await fetch(`${baseUrl}/api/snapshot`);
+    assert.equal(unauthSnap.status, 401);
+
+    // Bearer auth works and never leaks API key
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer secret-cloud-token',
+    };
+    const snapRes = await fetch(`${baseUrl}/api/snapshot`, { headers: authHeaders });
+    assert.equal(snapRes.status, 200);
+    const snap = await snapRes.json();
+    assert.equal(snap.available_clis['mock-api'].available, true);
+    assert.equal(JSON.stringify(snap).includes('mock-api-key-999'), false, 'Must never leak API key');
+
+    // Directory allowlist blocks outside paths (403)
+    const outsideRes = await fetch(`${baseUrl}/api/nodes`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ title: 'Escape', cli_type: 'mock-api', cwd: outsideDir }),
+    });
+    assert.equal(outsideRes.status, 403);
+
+    // Disable shell blocks shell execution (403)
+    const shellNodeRes = await fetch(`${baseUrl}/api/nodes`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ title: 'Shell Blocked', cli_type: 'shell', cwd: allowedDir }),
+    });
+    const shellNode = await shellNodeRes.json();
+    const runShellRes = await fetch(`${baseUrl}/api/nodes/${shellNode.id}/run`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
+    assert.equal(runShellRes.status, 403);
+
+    // Launch goal via streaming HTTP API provider
+    const launchRes = await fetch(`${baseUrl}/api/launch`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ goal: 'Summarize cloud architecture', cwd: allowedDir, cli: 'mock-api' }),
+    });
+    assert.equal(launchRes.status, 201);
+    const launched = await launchRes.json();
+    assert.equal(launched.nodes.length, 1);
+
+    const done = await waitForRunTerminalStatus(app.bus, launched.initial_run.run_id);
+    assert.equal(done.status, RUN_STATUS.SETTLED);
+    const log = app.executor.getRingBuffer(launched.initial_run.run_id);
+    assert.match(log, /Cloud API Streaming OK!/);
+  } finally {
+    delete process.env.MOCK_CLOUD_API_KEY;
+    await app.close();
+    await new Promise((resolve) => mockLlm.close(resolve));
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(allowedDir, { recursive: true, force: true });
+    fs.rmSync(outsideDir, { recursive: true, force: true });
   }
 });

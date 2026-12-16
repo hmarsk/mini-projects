@@ -142,6 +142,22 @@
         <!-- macOS Toast Stack -->
         <div class="toast-stack" id="toast-stack"></div>
 
+        <!-- Cloud Auth Lock Overlay (shown only when AEC_AUTH_TOKEN is enabled) -->
+        <div class="auth-overlay hidden" id="auth-overlay">
+          <form class="auth-card" id="auth-form">
+            <div class="auth-title">需要访问口令</div>
+            <div class="auth-sub">当前实例已开启云端访问保护（AEC_AUTH_TOKEN），请输入口令解锁画布。</div>
+            <input
+              type="password"
+              id="auth-token-input"
+              placeholder="输入访问口令…"
+              autocomplete="current-password"
+              required
+            />
+            <button type="submit" class="btn primary">解锁进入</button>
+          </form>
+        </div>
+
         <!-- LRU Terminal Dock -->
         <section class="terminal-dock collapsed" id="terminal-dock">
           <div class="dock-header">

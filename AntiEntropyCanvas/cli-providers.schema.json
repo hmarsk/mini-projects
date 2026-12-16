@@ -13,28 +13,58 @@
       "minItems": 1,
       "items": {
         "type": "object",
-        "required": ["id", "label", "binary"],
+        "required": ["id", "label"],
         "additionalProperties": false,
         "properties": {
           "id": {
             "type": "string",
             "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-            "description": "Unique lowercase identifier for the CLI provider (e.g. agy, codex, claude, qwen, aider)."
+            "description": "Unique lowercase identifier for the provider (e.g. agy, codex, openai-api, deepseek-api)."
           },
           "label": {
             "type": "string",
             "minLength": 1,
             "description": "Human-readable display name shown in the canvas UI."
           },
+          "type": {
+            "type": "string",
+            "enum": ["cli", "http_api"],
+            "default": "cli",
+            "description": "Execution mode: local subprocess CLI ('cli') or OpenAI-compatible HTTP API ('http_api')."
+          },
           "binary": {
             "type": "string",
             "minLength": 1,
-            "description": "Executable name in PATH or absolute path to the CLI binary."
+            "description": "For type='cli': executable name in PATH or absolute path."
           },
           "args": {
             "type": "array",
             "items": { "type": "string" },
-            "description": "Argument array passed directly with shell:false. Supports {{prompt}}, {{context_file}}, and {{cwd}} placeholders."
+            "description": "For type='cli': argument array passed directly with shell:false. Supports {{prompt}}, {{context_file}}, {{cwd}}."
+          },
+          "api_url": {
+            "type": "string",
+            "description": "For type='http_api': OpenAI-compatible chat completions endpoint URL."
+          },
+          "api_url_env": {
+            "type": "string",
+            "description": "Optional env var name overriding api_url (e.g. OPENAI_API_URL)."
+          },
+          "model": {
+            "type": "string",
+            "description": "For type='http_api': default model name (e.g. gpt-4o-mini, deepseek-chat)."
+          },
+          "model_env": {
+            "type": "string",
+            "description": "Optional env var name overriding model."
+          },
+          "api_key_env": {
+            "type": "string",
+            "description": "For type='http_api': env var name holding the Bearer API key (never exposed to frontend)."
+          },
+          "system_prompt": {
+            "type": "string",
+            "description": "Optional system prompt prepended to http_api requests."
           },
           "priority": {
             "type": "integer",

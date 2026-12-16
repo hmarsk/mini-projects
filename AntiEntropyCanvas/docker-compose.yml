@@ -1,0 +1,23 @@
+services:
+  anti-entropy-canvas:
+    build: .
+    container_name: anti-entropy-canvas
+    restart: unless-stopped
+    ports:
+      - "4310:4310"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "4310"
+      # Required: set a strong token before starting (refuses weak default)
+      AEC_AUTH_TOKEN: "${AEC_AUTH_TOKEN:?Please set AEC_AUTH_TOKEN before starting}"
+      AEC_ALLOWED_ROOTS: "/workspace"
+      AEC_DEFAULT_CWD: "/workspace"
+      # Secure by default: disable arbitrary shell in cloud mode unless explicitly opted in
+      AEC_DISABLE_SHELL: "${AEC_DISABLE_SHELL:-true}"
+      # Optional OpenAI-compatible HTTP API provider env vars
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      OPENAI_API_URL: "${OPENAI_API_URL:-https://api.openai.com/v1/chat/completions}"
+      OPENAI_MODEL: "${OPENAI_MODEL:-gpt-4o-mini}"
+    volumes:
+      - ./data:/app/data
+      - ./workspace:/workspace

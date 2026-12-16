@@ -2,6 +2,16 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [语义化版本](https://semver.org/lang/zh-CN/) 规范。
 
+## [0.6.0] - 2026-12-16
+
+### Added
+- **云端 `http_api` 流式执行器**：`cli-providers.json` 支持 `"type": "http_api"`（内置 `openai-api`，兼容 OpenAI / DeepSeek / OpenRouter / Gemini 兼容端点），基于 Node 原生 `fetch` 支持 SSE 流式输出、非流式回退与 `AbortController` 取消，可与本地 CLI 节点混编在同一画布。
+- **云端三道安全边界**（`src/security.mjs`）：
+  - `AEC_AUTH_TOKEN`：保护全部 `/api/*`（`Bearer` + `HttpOnly; SameSite=Strict` Cookie + SHA-256 `timingSafeEqual`）并附带前端 macOS 毛玻璃口令锁；
+  - `AEC_ALLOWED_ROOTS`：工作区目录白名单（`realpathSync` 防符号链接逃逸）；
+  - `AEC_DISABLE_SHELL`：云端纯 API 模式禁止自定义 Shell 执行。
+- **Docker 一键云端部署**：新增 `Dockerfile`、`docker-compose.yml`、`.dockerignore` 与免鉴权探活端点 `GET /api/health`。
+
 ## [0.5.0] - 2026-12-16
 
 ### Added

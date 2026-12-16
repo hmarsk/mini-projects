@@ -34,7 +34,16 @@ function choosePrimaryCli(availableClis, preferredCli) {
  * - Silently runs outer-loop M3 (guardrail verify) -> M4 (distill) -> M1 (advisor) in background
  */
 export class Autopilot {
-  constructor({ bus, executor, mergeQueue, advisor, verifier, distiller, availableClis }) {
+  constructor({
+    bus,
+    executor,
+    mergeQueue,
+    advisor,
+    verifier,
+    distiller,
+    availableClis,
+    disableShell = false,
+  }) {
     this.bus = bus;
     this.executor = executor;
     this.mergeQueue = mergeQueue;
@@ -42,6 +51,7 @@ export class Autopilot {
     this.verifier = verifier;
     this.distiller = distiller;
     this.availableClis = availableClis || {};
+    this.disableShell = Boolean(disableShell);
 
     this._rsiTimer = null;
     this._closed = false;
@@ -69,7 +79,10 @@ export class Autopilot {
     if (!cleanGoal) throw new Error('请输入任务目标');
     const resolvedCwd = path.resolve(String(cwd || process.cwd()));
     const primaryCli = choosePrimaryCli(this.availableClis, cli);
-    const detectedVerify = String(verifyCmd || '').trim() || detectVerifyCommand(resolvedCwd);
+    const isHttpApi = this.availableClis?.[primaryCli]?.type === 'http_api';
+    const detectedVerify = this.disableShell || isHttpApi
+      ? ''
+      : String(verifyCmd || '').trim() || detectVerifyCommand(resolvedCwd);
 
     // Compute clean non-overlapping canvas coordinates
     const visible = this.bus.listNodes().filter((n) => !n.collapsed_into);
@@ -80,17 +93,36 @@ export class Autopilot {
 
     const workerNode = this.bus.createNode({
       type: 'cli',
-      title: `实现 · ${shortTitle}`,
+      title: `${isHttpApi ? 'API' : '实现'} · ${shortTitle}`,
       cli_type: primaryCli,
       prompt: cleanGoal,
-      command: primaryCli === 'shell' ? command || (IS_WIN ? `Write-Output "Task completed: ${cleanGoal.replace(/"/g, "'")}"` : `echo "Task completed: ${cleanGoal.replace(/"/g, "'")}"`) : command,
+      command:
+        primaryCli === 'shell'
+          ? command ||
+            (IS_WIN
+              ? `Write-Output "Task completed: ${cleanGoal.replace(/"/g, "'")}"`
+              : `echo "Task completed: ${cleanGoal.replace(/"/g, "'")}"`)
+          : command,
       cwd: resolvedCwd,
       verify_cmd: detectedVerify,
-      isolate_worktree: true,
+      isolate_worktree: !isHttpApi,
       x: baseX,
       y: baseY,
       meta: { autopilot: true, goal: cleanGoal },
     });
+
+    // When custom shell is disabled (cloud API-only mode), run primary node directly without shell verifier
+    if (this.disableShell) {
+      const run = this.executor.startNodeRun(workerNode.id);
+      return {
+        goal: cleanGoal,
+        primary_cli: primaryCli,
+        verify_cmd: '',
+        nodes: [workerNode],
+        edge: null,
+        initial_run: run,
+      };
+    }
 
     const verifyCommand =
       detectedVerify ||

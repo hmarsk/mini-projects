@@ -4,6 +4,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { RUN_STATUS, genId, nowIso } from './bus.mjs';
 import { buildCompactContext, buildSpawnSpec } from './adapters.mjs';
+import { assertAllowedPath } from './security.mjs';
 
 const IS_WIN = process.platform === 'win32';
 const RING_BUFFER_LIMIT = 128 * 1024; // 128KB per run in memory
@@ -86,15 +87,17 @@ function summarizeOutput(rawText, exitCode) {
  * - Emits structured Artifact Envelopes to StrategyBusG
  */
 export class RunExecutor extends EventEmitter {
-  constructor({ bus, dataDir, defaultCwd }) {
+  constructor({ bus, dataDir, defaultCwd, allowedRoots = [], disableShell = false }) {
     super();
     this.bus = bus;
     this.dataDir = dataDir;
     this.logsDir = path.join(dataDir, 'logs');
     this.defaultCwd = defaultCwd || process.cwd();
+    this.allowedRoots = allowedRoots;
+    this.disableShell = Boolean(disableShell);
     fs.mkdirSync(this.logsDir, { recursive: true });
 
-    this.active = new Map(); // runId -> { proc, logStream, ring, cancelling, leaseTimer, ... }
+    this.active = new Map(); // runId -> { proc, abortController, logStream, ring, cancelling, leaseTimer, ... }
     this.ringArchive = new Map(); // runId -> last ring string (LRU bounded)
     this.nextPortOffset = 100;
   }
@@ -203,6 +206,11 @@ export class RunExecutor extends EventEmitter {
     }
     entry.cancelling = true;
     this.bus.updateRun(runId, { status: RUN_STATUS.CANCELLING });
+    if (entry.abortController) {
+      try {
+        entry.abortController.abort();
+      } catch {}
+    }
     if (entry.proc?.pid) {
       killProcessTree(entry.proc.pid);
     }
@@ -215,6 +223,11 @@ export class RunExecutor extends EventEmitter {
     if (node.type === 'capsule') {
       throw new Error('Cannot execute an Artifact Capsule directly; expand it first');
     }
+    if (this.disableShell && (node.cli_type === 'shell' || String(node.command || '').trim())) {
+      const err = new Error('Custom shell execution is disabled by AEC_DISABLE_SHELL');
+      err.statusCode = 403;
+      throw err;
+    }
 
     const switches = this.bus.getSwitches();
     const maxConcurrent = Number(switches.max_concurrent_runs?.value ?? 3);
@@ -225,7 +238,10 @@ export class RunExecutor extends EventEmitter {
     const runId = genId('run');
     const portOffset = this.nextPortOffset++;
     const logPath = path.join(this.logsDir, `${runId}.log`);
-    const targetCwd = node.cwd ? path.resolve(node.cwd) : this.defaultCwd;
+    const targetCwd = assertAllowedPath(
+      node.cwd ? path.resolve(node.cwd) : this.defaultCwd,
+      this.allowedRoots
+    );
 
     const run = this.bus.createRun({
       run_id: runId,
@@ -331,6 +347,11 @@ export class RunExecutor extends EventEmitter {
         cwd: execCwd,
         dataDir: this.dataDir,
       });
+
+      if (spec.mode === 'http_api') {
+        await this._executeHttpApi(entry, node, run, spec, execCwd);
+        return;
+      }
 
       this._appendLog(
         entry,
@@ -460,30 +481,36 @@ export class RunExecutor extends EventEmitter {
       return;
     }
 
-    // Node-level Verification Gate
+    // Node-level Verification Gate (strictly honors disableShell)
     let verifyPassed = true;
     let verifyNote = 'skipped';
     if (node.verify_cmd && node.verify_cmd.trim()) {
-      this.bus.updateRun(entry.runId, { status: RUN_STATUS.VERIFYING });
-      this._appendLog(entry, `\n[bus-G] Running node verify gate: ${node.verify_cmd}\n`);
-      try {
-        const vOut = IS_WIN
-          ? execFileSync('powershell.exe', ['-NoLogo', '-NoProfile', '-Command', node.verify_cmd], {
-              cwd: execCwd,
-              encoding: 'utf8',
-              timeout: 60_000,
-            })
-          : execFileSync('/bin/sh', ['-lc', node.verify_cmd], {
-              cwd: execCwd,
-              encoding: 'utf8',
-              timeout: 60_000,
-            });
-        this._appendLog(entry, `${vOut}\n[bus-G] Verify gate PASSED.\n`);
-        verifyNote = 'pass';
-      } catch (vErr) {
+      if (this.disableShell) {
         verifyPassed = false;
-        verifyNote = `fail: ${vErr.message}`;
-        this._appendLog(entry, `[bus-G] Verify gate FAILED: ${vErr.message}\n`);
+        verifyNote = 'blocked: AEC_DISABLE_SHELL prevents running verify_cmd';
+        this._appendLog(entry, `\n[bus-G] ${verifyNote}\n`);
+      } else {
+        this.bus.updateRun(entry.runId, { status: RUN_STATUS.VERIFYING });
+        this._appendLog(entry, `\n[bus-G] Running node verify gate: ${node.verify_cmd}\n`);
+        try {
+          const vOut = IS_WIN
+            ? execFileSync('powershell.exe', ['-NoLogo', '-NoProfile', '-Command', node.verify_cmd], {
+                cwd: execCwd,
+                encoding: 'utf8',
+                timeout: 60_000,
+              })
+            : execFileSync('/bin/sh', ['-lc', node.verify_cmd], {
+                cwd: execCwd,
+                encoding: 'utf8',
+                timeout: 60_000,
+              });
+          this._appendLog(entry, `${vOut}\n[bus-G] Verify gate PASSED.\n`);
+          verifyNote = 'pass';
+        } catch (vErr) {
+          verifyPassed = false;
+          verifyNote = `fail: ${vErr.message}`;
+          this._appendLog(entry, `[bus-G] Verify gate FAILED: ${vErr.message}\n`);
+        }
       }
     }
 
@@ -568,10 +595,129 @@ export class RunExecutor extends EventEmitter {
     }
   }
 
+  async _executeHttpApi(entry, node, run, spec, execCwd) {
+    const ac = new AbortController();
+    entry.abortController = ac;
+    const HTTP_TIMEOUT_MS = 120_000;
+    const MAX_HTTP_BYTES = 2 * 1024 * 1024;
+    let timedOut = false;
+    const timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      try {
+        ac.abort();
+      } catch {}
+    }, HTTP_TIMEOUT_MS);
+
+    this._appendLog(
+      entry,
+      `[bus-G] Calling HTTP API [${spec.providerId}] model=${spec.model} endpoint=${spec.url}\n`
+    );
+
+    this.bus.updateRun(run.run_id, {
+      status: RUN_STATUS.RUNNING,
+      lease_expires_at: new Date(Date.now() + LEASE_TTL_MS).toISOString(),
+    });
+
+    entry.leaseTimer = setInterval(() => {
+      if (!entry.cancelling) {
+        this.bus.updateRun(run.run_id, {
+          lease_expires_at: new Date(Date.now() + LEASE_TTL_MS).toISOString(),
+        });
+      }
+    }, HEARTBEAT_MS);
+
+    try {
+      const res = await fetch(spec.url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${spec.apiKey}`,
+        },
+        body: JSON.stringify({
+          model: spec.model,
+          stream: true,
+          messages: [
+            { role: 'system', content: spec.systemPrompt },
+            { role: 'user', content: spec.prompt },
+          ],
+        }),
+        signal: ac.signal,
+      });
+
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => '');
+        throw new Error(`HTTP ${res.status}: ${errBody.slice(0, 300)}`);
+      }
+
+      const contentType = res.headers.get('content-type') || '';
+      if (contentType.includes('text/event-stream') && res.body) {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let totalBytes = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          totalBytes += value.byteLength;
+          if (totalBytes > MAX_HTTP_BYTES) {
+            await reader.cancel().catch(() => {});
+            throw new Error(`HTTP API stream exceeded ${MAX_HTTP_BYTES} bytes limit`);
+          }
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split(/\r?\n/);
+          buffer = lines.pop() || '';
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed.startsWith('data:')) continue;
+            const payload = trimmed.slice(5).trim();
+            if (!payload || payload === '[DONE]') continue;
+            try {
+              const json = JSON.parse(payload);
+              const delta =
+                json?.choices?.[0]?.delta?.content ??
+                json?.choices?.[0]?.message?.content ??
+                '';
+              if (delta) this._appendLog(entry, delta);
+            } catch {}
+          }
+        }
+        this._appendLog(entry, '\n');
+      } else {
+        const rawText = await res.text();
+        if (rawText.length > MAX_HTTP_BYTES) {
+          throw new Error(`HTTP API response exceeded ${MAX_HTTP_BYTES} bytes limit`);
+        }
+        const data = JSON.parse(rawText);
+        const text =
+          data?.choices?.[0]?.message?.content ??
+          data?.output_text ??
+          JSON.stringify(data);
+        this._appendLog(entry, `${text}\n`);
+      }
+
+      this._finalizeRun(entry, node, 0, execCwd, '');
+    } catch (err) {
+      if (entry.cancelling) {
+        this._finalizeRun(entry, node, 130, execCwd, '');
+        return;
+      }
+      const msg = timedOut ? `HTTP API request timed out after ${HTTP_TIMEOUT_MS}ms` : err.message;
+      this._appendLog(entry, `\n[bus-G] HTTP API error: ${msg}\n`);
+      this._finalizeRun(entry, node, 1, execCwd, msg);
+    } finally {
+      clearTimeout(timeoutTimer);
+    }
+  }
+
   shutdownAll() {
     for (const [runId, entry] of this.active.entries()) {
       entry.cancelling = true;
       if (entry.leaseTimer) clearInterval(entry.leaseTimer);
+      if (entry.abortController) {
+        try {
+          entry.abortController.abort();
+        } catch {}
+      }
       if (entry.proc?.pid) killProcessTree(entry.proc.pid);
       try {
         entry.logStream.end();

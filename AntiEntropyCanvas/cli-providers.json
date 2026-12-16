@@ -38,6 +38,17 @@
       "priority": 60
     },
     {
+      "id": "openai-api",
+      "label": "OpenAI / 兼容 API",
+      "type": "http_api",
+      "api_url": "https://api.openai.com/v1/chat/completions",
+      "api_url_env": "OPENAI_API_URL",
+      "model": "gpt-4o-mini",
+      "model_env": "OPENAI_MODEL",
+      "api_key_env": "OPENAI_API_KEY",
+      "priority": 55
+    },
+    {
       "id": "shell",
       "label": "Shell / Test Runner",
       "binary": "shell",

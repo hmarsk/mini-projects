@@ -26,9 +26,10 @@ function runVerifyCommand(cwd, cmd) {
  * Prevents "parallel pass, main branch crash" pseudo-acceleration traps.
  */
 export class SerialMergeQueue {
-  constructor({ bus, defaultCwd }) {
+  constructor({ bus, defaultCwd, disableShell = false }) {
     this.bus = bus;
     this.defaultCwd = defaultCwd || process.cwd();
+    this.disableShell = Boolean(disableShell);
     this.chain = Promise.resolve();
   }
 
@@ -112,7 +113,7 @@ export class SerialMergeQueue {
     }
 
     // 2. Post-Merge Combination Verification on integrated main branch
-    if (autoVerify && verifyCmd) {
+    if (autoVerify && verifyCmd && !this.disableShell) {
       try {
         runVerifyCommand(repoRoot, verifyCmd);
       } catch (vErr) {

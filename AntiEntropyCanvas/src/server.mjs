@@ -10,6 +10,13 @@ import { SidecarAdvisorM1 } from './advisor-m1.mjs';
 import { DenoisedVerifierM3 } from './verifier-m3.mjs';
 import { CognitionDistillerM4 } from './distiller-m4.mjs';
 import { Autopilot } from './autopilot.mjs';
+import {
+  timingSafeTokenEqual,
+  deriveSessionCookie,
+  parseCookies,
+  parseAllowedRoots,
+  assertAllowedPath,
+} from './security.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '../public');
@@ -77,19 +84,33 @@ function serveStatic(res, reqPath) {
   return true;
 }
 
-export function createApp({ dataDir, defaultCwd } = {}) {
+export function createApp({
+  dataDir,
+  defaultCwd,
+  authToken = process.env.AEC_AUTH_TOKEN || '',
+  allowedRoots = parseAllowedRoots(process.env.AEC_ALLOWED_ROOTS || ''),
+  disableShell = process.env.AEC_DISABLE_SHELL === 'true' || process.env.AEC_DISABLE_SHELL === '1',
+} = {}) {
   const resolvedDataDir = dataDir || path.resolve(__dirname, '../data');
   const resolvedDefaultCwd = defaultCwd || process.cwd();
   const dbPath = path.join(resolvedDataDir, 'bus.sqlite');
+  const resolvedRoots = Array.isArray(allowedRoots) ? allowedRoots : parseAllowedRoots(allowedRoots);
+  const resolvedAuthToken = String(authToken || '').trim();
 
   const bus = new StrategyBusG(dbPath);
-  const executor = new RunExecutor({ bus, dataDir: resolvedDataDir, defaultCwd: resolvedDefaultCwd });
-  const mergeQueue = new SerialMergeQueue({ bus, defaultCwd: resolvedDefaultCwd });
+  const executor = new RunExecutor({
+    bus,
+    dataDir: resolvedDataDir,
+    defaultCwd: resolvedDefaultCwd,
+    allowedRoots: resolvedRoots,
+    disableShell,
+  });
+  const mergeQueue = new SerialMergeQueue({ bus, defaultCwd: resolvedDefaultCwd, disableShell });
   const advisor = new SidecarAdvisorM1({ bus });
   const verifier = new DenoisedVerifierM3({ bus });
   const distiller = new CognitionDistillerM4({ bus, dataDir: resolvedDataDir });
   const recoveredOrphans = executor.recoverOrphans();
-  const availableClis = detectAvailableClis({ dataDir: resolvedDataDir });
+  const availableClis = detectAvailableClis({ dataDir: resolvedDataDir, disableShell });
   const autopilot = new Autopilot({
     bus,
     executor,
@@ -98,6 +119,7 @@ export function createApp({ dataDir, defaultCwd } = {}) {
     verifier,
     distiller,
     availableClis,
+    disableShell,
   });
 
   // Keep fresh canvas clean; only seed a single baseline project convention
@@ -125,12 +147,63 @@ export function createApp({ dataDir, defaultCwd } = {}) {
   bus.on('bus:event', (evt) => broadcastSse('bus', evt));
   executor.on('terminal:chunk', (chunk) => broadcastSse('terminal', chunk));
 
+  const expectedSession = resolvedAuthToken ? deriveSessionCookie(resolvedAuthToken) : '';
+
+  const isAuthorized = (req) => {
+    if (!resolvedAuthToken) return true;
+    const authHeader = String(req.headers.authorization || '');
+    if (authHeader.startsWith('Bearer ')) {
+      const token = authHeader.slice(7).trim();
+      if (timingSafeTokenEqual(token, resolvedAuthToken)) return true;
+    }
+    const cookies = parseCookies(req.headers.cookie);
+    if (cookies.aec_sess && timingSafeTokenEqual(cookies.aec_sess, expectedSession)) {
+      return true;
+    }
+    return false;
+  };
+
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url || '/', 'http://127.0.0.1');
     const pathname = url.pathname;
     const method = req.method || 'GET';
 
     try {
+      // Unauthenticated health probe (for Docker / K8s / Cloud load balancers)
+      if (method === 'GET' && pathname === '/api/health') {
+        return sendJson(res, 200, {
+          ok: true,
+          version: PKG_VERSION,
+          auth_required: Boolean(resolvedAuthToken),
+          shell_disabled: Boolean(disableShell),
+        });
+      }
+
+      // Cloud auth login endpoint (sets HttpOnly SameSite=Strict cookie)
+      if (method === 'POST' && pathname === '/api/auth/login') {
+        const body = await readJsonBody(req);
+        if (!resolvedAuthToken) return sendJson(res, 200, { ok: true, auth_required: false });
+        if (!timingSafeTokenEqual(String(body.token || ''), resolvedAuthToken)) {
+          return sendJson(res, 401, { error: 'Invalid access token' });
+        }
+        const isHttps =
+          Boolean(req.socket?.encrypted) ||
+          String(req.headers['x-forwarded-proto'] || '').toLowerCase() === 'https';
+        const secureAttr = isHttps ? '; Secure' : '';
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Set-Cookie': `aec_sess=${expectedSession}; Path=/; HttpOnly; SameSite=Strict${secureAttr}`,
+          'Cache-Control': 'no-store',
+        });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+
+      // Protect all /api/* routes when AEC_AUTH_TOKEN is enabled
+      if (pathname.startsWith('/api/') && !isAuthorized(req)) {
+        return sendJson(res, 401, { error: 'Unauthorized: provide Bearer token or sign in' });
+      }
+
       // SSE stream
       if (method === 'GET' && pathname === '/api/events') {
         res.writeHead(200, {
@@ -194,9 +267,10 @@ export function createApp({ dataDir, defaultCwd } = {}) {
       // First-Principles One-Line Goal Launcher
       if (method === 'POST' && pathname === '/api/launch') {
         const body = await readJsonBody(req);
+        const safeCwd = assertAllowedPath(body.cwd || resolvedDefaultCwd, resolvedRoots);
         const launched = autopilot.launchGoal({
           goal: body.goal,
-          cwd: body.cwd || resolvedDefaultCwd,
+          cwd: safeCwd,
           cli: body.cli || 'auto',
           verifyCmd: body.verify_cmd || '',
           command: body.command || '',
@@ -207,13 +281,17 @@ export function createApp({ dataDir, defaultCwd } = {}) {
       // Nodes
       if (method === 'POST' && pathname === '/api/nodes') {
         const body = await readJsonBody(req);
-        const node = bus.createNode({ cwd: resolvedDefaultCwd, ...body });
+        const safeCwd = assertAllowedPath(body.cwd || resolvedDefaultCwd, resolvedRoots);
+        const node = bus.createNode({ ...body, cwd: safeCwd });
         return sendJson(res, 201, node);
       }
 
       const nodeMatch = pathname.match(/^\/api\/nodes\/([^/]+)$/);
       if (nodeMatch && method === 'PATCH') {
         const body = await readJsonBody(req);
+        if (body.cwd !== undefined) {
+          body.cwd = assertAllowedPath(body.cwd, resolvedRoots);
+        }
         const updated = bus.updateNode(nodeMatch[1], body);
         return updated ? sendJson(res, 200, updated) : sendJson(res, 404, { error: 'Node not found' });
       }
@@ -428,7 +506,8 @@ export function createApp({ dataDir, defaultCwd } = {}) {
 
       sendJson(res, 404, { error: 'Not Found' });
     } catch (err) {
-      sendJson(res, 400, { error: err.message || 'Bad Request' });
+      const code = Number.isInteger(err?.statusCode) ? err.statusCode : 400;
+      sendJson(res, code, { error: err.message || 'Bad Request' });
     }
   });
 
