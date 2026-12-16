@@ -87,7 +87,7 @@ function summarizeOutput(rawText, exitCode) {
  * - Emits structured Artifact Envelopes to StrategyBusG
  */
 export class RunExecutor extends EventEmitter {
-  constructor({ bus, dataDir, defaultCwd, allowedRoots = [], disableShell = false }) {
+  constructor({ bus, dataDir, defaultCwd, allowedRoots = [], disableShell = false, demoMode = false }) {
     super();
     this.bus = bus;
     this.dataDir = dataDir;
@@ -95,6 +95,7 @@ export class RunExecutor extends EventEmitter {
     this.defaultCwd = defaultCwd || process.cwd();
     this.allowedRoots = allowedRoots;
     this.disableShell = Boolean(disableShell);
+    this.demoMode = Boolean(demoMode);
     fs.mkdirSync(this.logsDir, { recursive: true });
 
     this.active = new Map(); // runId -> { proc, abortController, logStream, ring, cancelling, leaseTimer, ... }
@@ -223,7 +224,7 @@ export class RunExecutor extends EventEmitter {
     if (node.type === 'capsule') {
       throw new Error('Cannot execute an Artifact Capsule directly; expand it first');
     }
-    if (this.disableShell && (node.cli_type === 'shell' || String(node.command || '').trim())) {
+    if (this.disableShell && !this.demoMode && (node.cli_type === 'shell' || String(node.command || '').trim())) {
       const err = new Error('Custom shell execution is disabled by AEC_DISABLE_SHELL');
       err.statusCode = 403;
       throw err;
@@ -293,6 +294,11 @@ export class RunExecutor extends EventEmitter {
       waitingDecisionCreated: false,
     };
     this.active.set(run.run_id, entry);
+
+    if (this.demoMode) {
+      this._executeDemoRun(entry, node, run, targetCwd);
+      return;
+    }
 
     try {
       const switches = this.bus.getSwitches();
@@ -593,6 +599,34 @@ export class RunExecutor extends EventEmitter {
         detail: `Branch ${entry.branchName} (${headSha.slice(0, 7)}) 已通过节点校验，可进入串行合入队列。`,
       });
     }
+  }
+
+  _executeDemoRun(entry, node, run, execCwd) {
+    this.bus.updateRun(run.run_id, {
+      status: RUN_STATUS.RUNNING,
+      lease_expires_at: new Date(Date.now() + LEASE_TTL_MS).toISOString(),
+    });
+    const chunks = [
+      `[Demo Sandbox] Engine: ${node.cli_type.toUpperCase()} (zero-cost safe simulation)\n`,
+      `Goal: ${node.prompt || node.title}\n`,
+      `Checking upstream structured artifacts & G-4 pinned conventions...\n`,
+      `Applied isolated changes & passed verification assertions.\n`,
+      `Summary: "${node.title}" completed cleanly (0 conflicts, verified).\n`,
+    ];
+    let idx = 0;
+    const timer = setInterval(() => {
+      if (entry.cancelling) {
+        clearInterval(timer);
+        this._finalizeRun(entry, node, 130, execCwd, '');
+        return;
+      }
+      if (idx < chunks.length) {
+        this._appendLog(entry, chunks[idx++]);
+      } else {
+        clearInterval(timer);
+        this._finalizeRun(entry, node, 0, execCwd, '');
+      }
+    }, 320);
   }
 
   async _executeHttpApi(entry, node, run, spec, execCwd) {

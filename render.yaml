@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: anti-entropy-canvas
+    runtime: docker
+    rootDir: AntiEntropyCanvas
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: HOST
+        value: 0.0.0.0
+      - key: AEC_DISABLE_SHELL
+        value: "true"
+      - key: AEC_DEMO_MODE
+        value: "true"
+      - key: AEC_ALLOWED_ROOTS
+        value: /workspace
+      - key: AEC_DEFAULT_CWD
+        value: /workspace
+      # Optional: set AEC_AUTH_TOKEN in Render Dashboard to enable password lock
+      # Optional: set OPENAI_API_KEY + AEC_DEMO_MODE=false to run live cloud LLM API nodes

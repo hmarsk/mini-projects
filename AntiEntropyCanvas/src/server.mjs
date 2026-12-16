@@ -90,6 +90,7 @@ export function createApp({
   authToken = process.env.AEC_AUTH_TOKEN || '',
   allowedRoots = parseAllowedRoots(process.env.AEC_ALLOWED_ROOTS || ''),
   disableShell = process.env.AEC_DISABLE_SHELL === 'true' || process.env.AEC_DISABLE_SHELL === '1',
+  demoMode = process.env.AEC_DEMO_MODE === 'true' || process.env.AEC_DEMO_MODE === '1',
 } = {}) {
   const resolvedDataDir = dataDir || path.resolve(__dirname, '../data');
   const resolvedDefaultCwd = defaultCwd || process.cwd();
@@ -104,6 +105,7 @@ export function createApp({
     defaultCwd: resolvedDefaultCwd,
     allowedRoots: resolvedRoots,
     disableShell,
+    demoMode,
   });
   const mergeQueue = new SerialMergeQueue({ bus, defaultCwd: resolvedDefaultCwd, disableShell });
   const advisor = new SidecarAdvisorM1({ bus });
@@ -119,14 +121,80 @@ export function createApp({
     verifier,
     distiller,
     availableClis,
-    disableShell,
+    disableShell: demoMode ? false : disableShell,
   });
 
-  // Keep fresh canvas clean; only seed a single baseline project convention
+  // Keep fresh canvas clean; only seed baseline convention (or rich sample topology in AEC_DEMO_MODE)
   if (bus.listMemoryRules({ activeOnly: false }).length === 0) {
     bus.addMemoryRule({
       tier: 'pinned',
       rule_text: '所有跨任务协作仅传递结构化变更摘要与验证结果，不传递冗长原始日志。',
+    });
+  }
+
+  if (demoMode && bus.listNodes({ includeArchived: true }).length === 0) {
+    const n1 = bus.createNode({
+      title: '1. 架构拆解 · AGY',
+      cli_type: 'agy',
+      prompt: '拆分登录限流方案与接口边界',
+      cwd: resolvedDefaultCwd,
+      isolate_worktree: true,
+      x: 90,
+      y: 150,
+      status: 'Settled',
+      meta: { autopilot: true },
+    });
+    const n2 = bus.createNode({
+      title: '2. 并行实现 · Codex',
+      cli_type: 'codex',
+      prompt: '在独立分支实现令牌桶限流中间件与单测',
+      cwd: resolvedDefaultCwd,
+      isolate_worktree: true,
+      x: 470,
+      y: 150,
+      status: 'Settled',
+      meta: { autopilot: true },
+    });
+    const n3 = bus.createNode({
+      title: '3. 自动验收 · 串行合入',
+      cli_type: 'shell',
+      prompt: '执行组合复验并合入主干',
+      cwd: resolvedDefaultCwd,
+      isolate_worktree: false,
+      x: 850,
+      y: 150,
+      status: 'Settled',
+      meta: { autopilot: true },
+    });
+    const r1 = bus.createRun({ node_id: n1.id, cli_type: 'agy', status: 'Settled' });
+    const r2 = bus.createRun({ node_id: n2.id, cli_type: 'codex', status: 'Settled' });
+    const r3 = bus.createRun({ node_id: n3.id, cli_type: 'shell', status: 'Settled' });
+    bus.saveArtifact({
+      run_id: r1.run_id,
+      node_id: n1.id,
+      summary: '已完成接口边界划分：src/rate-limit.mjs 与 test/rate-limit.test.mjs 写域互不重叠。',
+      changed_files: ['docs/plan.md'],
+      verified: true,
+    });
+    bus.saveArtifact({
+      run_id: r2.run_id,
+      node_id: n2.id,
+      summary: '实现滑动窗口限流器，补充 6 组边界单测，独立 Worktree 零冲突。',
+      changed_files: ['src/rate-limit.mjs', 'test/rate-limit.test.mjs'],
+      verified: true,
+    });
+    bus.saveArtifact({
+      run_id: r3.run_id,
+      node_id: n3.id,
+      summary: '串行合入主干成功，组合复验 6/6 全绿，已计入成熟真值窗。',
+      changed_files: ['src/rate-limit.mjs', 'test/rate-limit.test.mjs'],
+      verified: true,
+    });
+    bus.createEdge(n1.id, n2.id, 'artifact');
+    bus.createEdge(n2.id, n3.id, 'artifact');
+    bus.addMemoryRule({
+      tier: 'distilled',
+      rule_text: '[优等生画像] AGY + Codex 协作在近期成熟任务中一次通过率 100%，适合核心架构与实现分工。',
     });
   }
 
