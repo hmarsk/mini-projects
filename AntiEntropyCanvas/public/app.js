@@ -26,6 +26,11 @@ const state = {
   lruPool: new Map(),
   activeTerminalRunId: null,
   terminalOpenSeq: 0,
+
+  // Kinetic RSI Dynamic Island state
+  pulseLog: [],
+  islandTimer: null,
+  auroraFlashUntil: 0,
 };
 
 const STATUS_LABELS = {
@@ -266,8 +271,29 @@ function renderEdges() {
     const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
     path.setAttribute('d', d);
     const art = edge.artifact_id ? getArtifactById(edge.artifact_id) : null;
-    path.setAttribute('class', `edge-path ${art?.verified ? 'verified' : ''}`);
+    const isVerified = Boolean(art?.verified);
+    path.setAttribute('class', `edge-path ${isVerified ? 'verified' : ''}`);
     svg.appendChild(path);
+
+    // Kinetic flow stream + glowing orb along the curve
+    const isActiveFlow =
+      isVerified || ['Running', 'Provisioning', 'Verifying', 'Merging'].includes(src.status);
+    if (isActiveFlow) {
+      const flow = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      flow.setAttribute('d', d);
+      flow.setAttribute('class', `edge-flow ${isVerified ? 'verified' : ''}`);
+      svg.appendChild(flow);
+
+      const orb = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+      orb.setAttribute('r', '3.2');
+      orb.setAttribute('class', `edge-orb ${isVerified ? 'verified' : ''}`);
+      const anim = document.createElementNS('http://www.w3.org/2000/svg', 'animateMotion');
+      anim.setAttribute('dur', isVerified ? '2.8s' : '1.4s');
+      anim.setAttribute('repeatCount', 'indefinite');
+      anim.setAttribute('path', d);
+      orb.appendChild(anim);
+      svg.appendChild(orb);
+    }
   }
 }
 
@@ -281,7 +307,10 @@ function renderNodes() {
   for (const node of nodes) {
     const card = document.createElement('div');
     const isSelected = state.selectedIds.has(node.id);
-    card.className = `node-card ${node.type === 'capsule' ? 'capsule' : ''} status-${node.status} ${isSelected ? 'selected' : ''}`;
+    const isAurora =
+      ['Running', 'Provisioning', 'Verifying', 'Merging'].includes(node.status) ||
+      Date.now() < state.auroraFlashUntil;
+    card.className = `node-card ${node.type === 'capsule' ? 'capsule' : ''} status-${node.status} ${isSelected ? 'selected' : ''} ${isAurora ? 'aurora-active' : ''}`;
     card.style.left = `${node.x}px`;
     card.style.top = `${node.y}px`;
     card.dataset.id = node.id;
@@ -590,6 +619,144 @@ function renderRulesAndHealth() {
   }
 }
 
+function triggerIslandPulse({ title, detail = '', tone = 'aurora', stage = 'distill' }) {
+  const island = $('#rsi-island');
+  const titleEl = $('#island-title');
+  const subEl = $('#island-sub');
+  if (!island) return;
+
+  state.pulseLog.unshift({ title, detail, tone, stage, ts: new Date().toLocaleTimeString() });
+  if (state.pulseLog.length > 12) state.pulseLog.pop();
+
+  island.classList.remove('tone-ok', 'tone-warn', 'tone-danger', 'tone-aurora');
+  island.classList.add('pulsing', `tone-${tone}`);
+  titleEl.textContent = title;
+  if (detail) {
+    subEl.textContent = detail;
+    subEl.classList.remove('hidden');
+  } else {
+    subEl.classList.add('hidden');
+  }
+
+  // Briefly flash Apple Intelligence aurora ring onto canvas nodes during memory distillation
+  if (stage === 'distill') {
+    state.auroraFlashUntil = Date.now() + 3400;
+    renderNodes();
+    setTimeout(() => renderNodes(), 3500);
+  }
+
+  renderPulseOverlay();
+
+  if (state.islandTimer) clearTimeout(state.islandTimer);
+  state.islandTimer = setTimeout(() => {
+    island.classList.remove('pulsing', 'tone-ok', 'tone-warn', 'tone-danger', 'tone-aurora');
+    subEl.classList.add('hidden');
+    renderIslandAmbient();
+  }, 3800);
+}
+
+function renderIslandAmbient() {
+  const island = $('#rsi-island');
+  if (!island || island.classList.contains('pulsing')) return;
+  const t = state.telemetry;
+  const pct = t && t.total_mature > 0 ? `${Math.round(t.settled_rate * 100)}%` : '就绪';
+  $('#island-title').textContent = '自愈运行中';
+  $('#island-rate').textContent = pct;
+}
+
+function renderPulseOverlay() {
+  const t = state.telemetry;
+  const matureRuns = state.runs
+    .filter((r) => ['Settled', 'Failed', 'Conflict'].includes(r.status))
+    .slice(0, 20)
+    .reverse();
+
+  $('#pulse-samples-badge').textContent = `${t?.total_mature || 0} 成熟样本`;
+  $('#pulse-trend-label').textContent =
+    t && t.total_mature > 0 ? `${Math.round(t.settled_rate * 100)}% 通过` : '等待样本';
+
+  // Render smooth SVG entropy-reduction area curve
+  const svg = $('#pulse-svg');
+  if (svg) {
+    const W = 320;
+    const H = 124;
+    const padX = 10;
+    const padY = 14;
+    const points = [];
+    let okCount = 0;
+
+    if (matureRuns.length === 0) {
+      points.push({ x: padX, y: H - padY, status: 'Settled' });
+      points.push({ x: W - padX, y: H - padY, status: 'Settled' });
+    } else {
+      matureRuns.forEach((r, idx) => {
+        if (r.status === 'Settled') okCount++;
+        const rate = okCount / (idx + 1);
+        const x =
+          matureRuns.length === 1
+            ? W / 2
+            : padX + (idx / (matureRuns.length - 1)) * (W - padX * 2);
+        const y = H - padY - rate * (H - padY * 2);
+        points.push({ x, y, status: r.status });
+      });
+    }
+
+    const lineD = points.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(' ');
+    const areaD = `${lineD} L ${points[points.length - 1].x.toFixed(1)} ${H - padY} L ${points[0].x.toFixed(1)} ${H - padY} Z`;
+
+    const dots = points
+      .map((p) => {
+        const fill = p.status === 'Settled' ? '#30d158' : p.status === 'Conflict' ? '#ff9f0a' : '#ff453a';
+        return `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="3.2" fill="${fill}" />`;
+      })
+      .join('');
+
+    svg.innerHTML = `
+      <defs>
+        <linearGradient id="pulseAreaGrad" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="#30d158" stop-opacity="0.38" />
+          <stop offset="100%" stop-color="#30d158" stop-opacity="0.02" />
+        </linearGradient>
+      </defs>
+      <line x1="${padX}" y1="${padY}" x2="${W - padX}" y2="${padY}" stroke="rgba(255,255,255,0.06)" stroke-dasharray="3 3" />
+      <line x1="${padX}" y1="${H / 2}" x2="${W - padX}" y2="${H / 2}" stroke="rgba(255,255,255,0.06)" stroke-dasharray="3 3" />
+      <path d="${areaD}" fill="url(#pulseAreaGrad)" />
+      <path d="${lineD}" fill="none" stroke="#30d158" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+      ${dots}
+    `;
+  }
+
+  // Merge live pulseLog + persisted verifications + distilled rules
+  const feed = $('#pulse-feed');
+  if (!feed) return;
+  const items = [...state.pulseLog];
+  for (const v of state.verifications.slice(0, 4)) {
+    items.push({
+      tone: v.verdict === 'solidified' ? 'ok' : 'danger',
+      title: v.verdict === 'solidified' ? `固化 ${v.switch_key}` : `自动回滚 ${v.switch_key}`,
+      detail: v.rationale,
+    });
+  }
+  for (const r of state.memory_rules.filter((m) => m.tier === 'distilled').slice(0, 3)) {
+    items.push({ tone: 'aurora', title: '自动经验沉淀', detail: r.rule_text });
+  }
+
+  feed.innerHTML = '';
+  if (items.length === 0) {
+    feed.innerHTML = '<div class="section-desc">尚无进化事件，点击上方「演示一轮进化」可预览动态效果。</div>';
+    return;
+  }
+  for (const it of items.slice(0, 6)) {
+    const row = document.createElement('div');
+    row.className = 'pulse-event';
+    row.innerHTML = `
+      <span class="pulse-event-dot ${escapeHtml(it.tone || 'ok')}"></span>
+      <div><strong>${escapeHtml(it.title)}</strong>${it.detail ? `<div style="color:var(--label-secondary);font-size:11px">${escapeHtml(it.detail)}</div>` : ''}</div>
+    `;
+    feed.appendChild(row);
+  }
+}
+
 function renderAll() {
   renderCliPills();
   renderNodes();
@@ -598,6 +765,8 @@ function renderAll() {
   renderInbox();
   renderRulesAndHealth();
   renderTerminalTabs();
+  renderIslandAmbient();
+  renderPulseOverlay();
 }
 
 // ---------- Helpers ----------
@@ -733,6 +902,20 @@ function bindEvents() {
     },
     { passive: false }
   );
+
+  // Dynamic Island & Evolution Pulse Overlay
+  $('#rsi-island').addEventListener('click', (e) => {
+    e.stopPropagation();
+    $('#pulse-overlay').classList.toggle('hidden');
+  });
+  $('#btn-close-pulse').addEventListener('click', () => {
+    $('#pulse-overlay').classList.add('hidden');
+  });
+  $('#btn-demo-pulse').addEventListener('click', async () => {
+    await api('/api/outer/demo-pulse', { method: 'POST', body: {} }).catch((e) =>
+      showToast(e.message, 'danger')
+    );
+  });
 
   // Top-right drawers & menu
   $('#btn-open-inbox').addEventListener('click', () => {
@@ -896,7 +1079,16 @@ async function refreshSnapshot() {
 function connectSse() {
   const es = new EventSource('/api/events');
   es.addEventListener('hello', () => $('#bus-dot').classList.add('live'));
-  es.addEventListener('bus', () => refreshSnapshot().catch(console.error));
+  es.addEventListener('bus', (ev) => {
+    try {
+      const evt = JSON.parse(ev.data);
+      if (evt.type === 'rsi.pulse' && evt.payload) {
+        triggerIslandPulse(evt.payload);
+        return;
+      }
+    } catch {}
+    refreshSnapshot().catch(console.error);
+  });
   es.addEventListener('terminal', (ev) => {
     const data = JSON.parse(ev.data);
     appendTerminalChunk(data.run_id, data.chunk);
@@ -909,6 +1101,15 @@ async function main() {
   applyTransform();
   await refreshSnapshot();
   connectSse();
+  if (new URLSearchParams(window.location.search).get('pulse') === '1') {
+    $('#pulse-overlay').classList.remove('hidden');
+    triggerIslandPulse({
+      stage: 'distill',
+      tone: 'aurora',
+      title: '定长蒸馏完成 · 注入新一代节点记忆',
+      detail: '提炼高胜率引擎画像与边界约定',
+    });
+  }
 }
 
 main().catch(console.error);

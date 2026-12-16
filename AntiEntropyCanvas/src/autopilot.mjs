@@ -193,9 +193,33 @@ export class Autopilot {
       this._rsiTimer = null;
       if (this._closed) return;
       try {
-        this.verifier.verify();
-        this.distiller.distill();
-        this.advisor.analyze();
+        const m3 = this.verifier.verify();
+        if (m3.solidified > 0 || m3.rolled_back > 0) {
+          this.bus._emitChange('rsi.pulse', {
+            stage: 'verify',
+            tone: m3.rolled_back > 0 ? 'danger' : 'ok',
+            title: m3.rolled_back > 0 ? '触发硬护栏，已自动回滚止损' : '策略验真通过，已固化复利',
+            detail: `固化 ${m3.solidified} · 回滚 ${m3.rolled_back}`,
+          });
+        }
+
+        const m4 = this.distiller.distill();
+        this.bus._emitChange('rsi.pulse', {
+          stage: 'distill',
+          tone: 'aurora',
+          title: `已提炼 ${m4.inserted.length} 条长期经验`,
+          detail: `定长记忆 ${m4.used_chars}/${m4.budget_chars} chars`,
+        });
+
+        const m1 = this.advisor.analyze();
+        if (m1.submitted_count > 0) {
+          this.bus._emitChange('rsi.pulse', {
+            stage: 'advise',
+            tone: 'warn',
+            title: `发现 ${m1.submitted_count} 条可优化策略`,
+            detail: m1.submitted[0]?.title || '已推送至右上角待处理',
+          });
+        }
       } catch {
         // Outer loop is strictly sidecar: never crash inner loop
       }

@@ -96,6 +96,45 @@
           </div>
         </div>
 
+        <!-- RSI Dynamic Island (Ambient when idle, Kinetic during evolution) -->
+        <button type="button" class="rsi-island" id="rsi-island" title="点击展开熵减脉搏视图">
+          <span class="island-aurora-ring" aria-hidden="true"></span>
+          <span class="island-dot" id="island-dot"></span>
+          <span class="island-text">
+            <span class="island-title" id="island-title">自愈运行中</span>
+            <span class="island-sub hidden" id="island-sub"></span>
+          </span>
+          <span class="island-rate mono tabular" id="island-rate">100%</span>
+        </button>
+
+        <!-- Evolution Pulse Overlay (toggled by clicking Dynamic Island) -->
+        <section class="pulse-overlay hidden" id="pulse-overlay">
+          <div class="pulse-head">
+            <div class="pulse-head-left">
+              <span class="island-dot"></span>
+              <strong>反熵增进化脉搏</strong>
+              <span class="badge ok tabular" id="pulse-samples-badge">0 成熟样本</span>
+            </div>
+            <div class="pulse-head-right">
+              <button type="button" class="btn sm accent" id="btn-demo-pulse">✨ 演示一轮进化</button>
+              <button type="button" class="icon-close" id="btn-close-pulse" title="关闭">✕</button>
+            </div>
+          </div>
+          <div class="pulse-grid">
+            <div class="pulse-chart-box">
+              <div class="pulse-box-title">
+                <span>任务一次通过率 · 熵减趋势</span>
+                <span class="mono tabular" id="pulse-trend-label">--</span>
+              </div>
+              <svg class="pulse-svg" id="pulse-svg" viewBox="0 0 320 124" preserveAspectRatio="none"></svg>
+            </div>
+            <div class="pulse-feed-box">
+              <div class="pulse-box-title">最近进化心跳</div>
+              <div class="pulse-feed" id="pulse-feed"></div>
+            </div>
+          </div>
+        </section>
+
         <!-- Subtle bottom-left zoom pill -->
         <div class="zoom-pill">
           <span id="zoom-tier-badge">细节视图</span>

@@ -326,6 +326,45 @@ export function createApp({ dataDir, defaultCwd } = {}) {
         const out = verifier.verify({ minSamples });
         return sendJson(res, 200, out);
       }
+
+      // Live visual demo pulse (non-destructive: broadcasts kinetic RSI stages over SSE)
+      if (method === 'POST' && pathname === '/api/outer/demo-pulse') {
+        const steps = [
+          {
+            delay: 0,
+            stage: 'verify',
+            tone: 'ok',
+            title: '去噪验真通过 · 策略已固化复利',
+            detail: '冲突率 0% · 一次通过率稳定提升',
+          },
+          {
+            delay: 1500,
+            stage: 'distill',
+            tone: 'aurora',
+            title: '定长蒸馏完成 · 注入新一代节点记忆',
+            detail: '提炼高胜率引擎画像与边界约定',
+          },
+          {
+            delay: 3000,
+            stage: 'advise',
+            tone: 'warn',
+            title: '旁路巡检完毕 · 复杂度守恒健康',
+            detail: '当前并发与隔离策略处于帕累托最优区间',
+          },
+        ];
+        for (const s of steps) {
+          setTimeout(() => {
+            bus._emitChange('rsi.pulse', {
+              stage: s.stage,
+              tone: s.tone,
+              title: s.title,
+              detail: s.detail,
+              demo: true,
+            });
+          }, s.delay);
+        }
+        return sendJson(res, 202, { ok: true, stages: steps.length });
+      }
       const propResolveMatch = pathname.match(/^\/api\/proposals\/([^/]+)\/resolve$/);
       if (propResolveMatch && method === 'POST') {
         const body = await readJsonBody(req);
