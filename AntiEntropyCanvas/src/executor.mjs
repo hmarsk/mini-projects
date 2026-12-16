@@ -66,11 +66,14 @@ export function hasGitHead(repoRoot) {
 }
 
 function summarizeOutput(rawText, exitCode) {
-  const clean = stripAnsi(rawText)
+  const allClean = stripAnsi(rawText)
     .split(/\r?\n/)
     .map((l) => l.trimEnd())
     .filter((l) => l.trim().length > 0);
-  const tail = clean.slice(-18).join('\n');
+  // Keep Artifact summaries high-SNR by excluding internal [bus-G] orchestration lines
+  const businessLines = allClean.filter((l) => !l.startsWith('[bus-G]'));
+  const lines = businessLines.length > 0 ? businessLines : allClean;
+  const tail = lines.slice(-18).join('\n');
   if (!tail) return `Process exited with code ${exitCode} (no output).`;
   return tail;
 }

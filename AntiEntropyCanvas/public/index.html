@@ -85,15 +85,15 @@
       <aside class="side-panel">
         <div class="side-tabs-wrap">
           <nav class="side-tabs">
-            <button class="tab active" data-tab="inspector">检查器</button>
+            <button class="tab" data-tab="inspector">检查器</button>
             <button class="tab" data-tab="inbox">
               M2 收件箱 <span class="pill-count tabular" id="inbox-count">0</span>
             </button>
-            <button class="tab" data-tab="memory">RSI 进化</button>
+            <button class="tab active" data-tab="memory">RSI 进化</button>
           </nav>
         </div>
 
-        <div class="tab-pane active" id="pane-inspector">
+        <div class="tab-pane" id="pane-inspector">
           <div id="inspector-empty" class="empty-tip">
             在画布上点选任意节点以编辑执行参数、查看标准化 Artifact Envelope 或触发运行。
           </div>
@@ -157,7 +157,7 @@
           <div id="decisions-list" class="stack-list"></div>
         </div>
 
-        <div class="tab-pane" id="pane-memory">
+        <div class="tab-pane active" id="pane-memory">
           <div class="section-desc">
             正交外循环控制面（M1 → M2 → M3 → M4 → G-4）：只消费成熟真值窗（Loss Mask = 0）。
           </div>
