@@ -468,3 +468,86 @@ test('Phase 3: M3 denoised verifier solidifies good switches & auto-rolls back g
     fs.rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test('Full RSI Loop: Real CLI runs -> M1 proposal -> M2 approve -> post-change runs -> M3 solidify -> M4 distill -> next CLI consumes G-4', async () => {
+  const dataDir = makeTmpDir('aec-rsi-');
+  const workDir = makeTmpDir('aec-rsi-cwd-');
+  const app = createApp({ dataDir, defaultCwd: workDir });
+  await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+  const { port } = app.server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Seed conflict-heavy mature history so M1 detects real entropy
+    const worker = app.bus.createNode({
+      title: 'RSI Worker',
+      cli_type: 'shell',
+      command: IS_WIN
+        ? 'Write-Output "RSI_NEXT_GEN_RUN"; Write-Output $env:AEC_G4_RULES'
+        : 'echo "RSI_NEXT_GEN_RUN"; echo "$AEC_G4_RULES"',
+      cwd: workDir,
+      isolate_worktree: false,
+    });
+    app.bus.createRun({ node_id: worker.id, cli_type: 'shell', status: RUN_STATUS.CONFLICT });
+    app.bus.createRun({ node_id: worker.id, cli_type: 'shell', status: RUN_STATUS.CONFLICT });
+    app.bus.createRun({ node_id: worker.id, cli_type: 'shell', status: RUN_STATUS.SETTLED });
+
+    // 2. M1 Sidecar Advisor proposes stepping down concurrency (3 -> 2)
+    const m1 = await (
+      await fetch(`${baseUrl}/api/outer/m1/analyze`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      })
+    ).json();
+    const prop = m1.submitted.find((p) => p.switch_key === 'max_concurrent_runs');
+    assert.ok(prop, 'M1 must propose max_concurrent_runs reduction');
+
+    // 3. M2 Human approves proposal -> switch hot-updated to 2 & switch_history observing
+    await fetch(`${baseUrl}/api/proposals/${prop.id}/resolve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'approved' }),
+    });
+    assert.equal(app.bus.getSwitches().max_concurrent_runs.value, 2);
+
+    // 4. Execute 3 real inner-loop shell runs under the improved switch -> all Settled
+    for (let i = 0; i < 3; i++) {
+      const r = app.executor.startNodeRun(worker.id);
+      const done = await waitForRunTerminalStatus(app.bus, r.run_id);
+      assert.equal(done.status, RUN_STATUS.SETTLED);
+    }
+
+    // 5. M3 Denoised Verifier evaluates post-change cohort -> solidifies (compound gain)
+    const m3 = await (
+      await fetch(`${baseUrl}/api/outer/m3/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ min_samples: 3 }),
+      })
+    ).json();
+    assert.equal(m3.solidified, 1);
+    assert.equal(m3.rolled_back, 0);
+
+    // 6. M4 Self-Cognition Distiller distills G-3 solidified gain into G-4
+    const m4 = await (
+      await fetch(`${baseUrl}/api/outer/m4/distill`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      })
+    ).json();
+    assert.ok(m4.inserted.some((r) => r.rule_text.includes('G-3 固化复利')));
+
+    // 7. Next real CLI run automatically inherits the distilled G-4 cognition!
+    const nextRun = app.executor.startNodeRun(worker.id);
+    const nextDone = await waitForRunTerminalStatus(app.bus, nextRun.run_id);
+    assert.equal(nextDone.status, RUN_STATUS.SETTLED);
+    const nextLog = app.executor.getRingBuffer(nextRun.run_id);
+    assert.match(nextLog, /G-3 固化复利/, 'Next-gen CLI run must inherit M4 distilled G-3 cognition');
+  } finally {
+    await app.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});

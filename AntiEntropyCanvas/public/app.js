@@ -32,6 +32,20 @@ const state = {
 
 const $ = (sel) => document.querySelector(sel);
 
+function showToast(message, tone = 'ok') {
+  const stack = $('#toast-stack');
+  if (!stack) return;
+  const el = document.createElement('div');
+  el.className = `toast-item ${tone}`;
+  el.textContent = message;
+  stack.appendChild(el);
+  setTimeout(() => {
+    el.style.opacity = '0';
+    el.style.transition = 'opacity 0.2s ease';
+    setTimeout(() => el.remove(), 220);
+  }, 3600);
+}
+
 async function api(path, opts = {}) {
   const res = await fetch(path, {
     headers: { 'Content-Type': 'application/json' },
@@ -213,7 +227,9 @@ function resolveAnchorNode(nodeId) {
 
 function renderEdges() {
   const svg = $('#edges-layer');
+  const defs = svg.querySelector('defs');
   svg.innerHTML = '';
+  if (defs) svg.appendChild(defs);
   const drawnPairs = new Set();
 
   for (const edge of state.edges) {
@@ -224,10 +240,10 @@ function renderEdges() {
     if (drawnPairs.has(key)) continue;
     drawnPairs.add(key);
 
-    const x1 = src.x + 310;
-    const y1 = src.y + 72;
-    const x2 = dst.x;
-    const y2 = dst.y + 72;
+    const x1 = src.x + 316;
+    const y1 = src.y + 76;
+    const x2 = dst.x - 4;
+    const y2 = dst.y + 76;
     const dx = Math.max(60, Math.abs(x2 - x1) * 0.45);
     const d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
 
@@ -310,7 +326,7 @@ function renderNodes() {
     if (node.type === 'capsule') {
       card.addEventListener('dblclick', (ev) => {
         ev.stopPropagation();
-        api(`/api/capsules/${node.id}/expand`, { method: 'POST' }).catch((e) => alert(e.message));
+        api(`/api/capsules/${node.id}/expand`, { method: 'POST' }).catch((e) => showToast(e.message, 'danger'));
       });
     }
 
@@ -337,7 +353,7 @@ function renderNodes() {
 
     if (node.type === 'capsule') {
       const expandBtn = makeBtn('展开回溯', 'btn sm accent', () => {
-        api(`/api/capsules/${node.id}/expand`, { method: 'POST' }).catch((e) => alert(e.message));
+        api(`/api/capsules/${node.id}/expand`, { method: 'POST' }).catch((e) => showToast(e.message, 'danger'));
       });
       actions.appendChild(expandBtn);
     } else {
@@ -347,7 +363,7 @@ function renderNodes() {
       if (isRunning && run) {
         actions.appendChild(
           makeBtn('停止', 'btn sm danger', () => {
-            api(`/api/runs/${run.run_id}/cancel`, { method: 'POST' }).catch((e) => alert(e.message));
+            api(`/api/runs/${run.run_id}/cancel`, { method: 'POST' }).catch((e) => showToast(e.message, 'danger'));
           })
         );
       } else {
@@ -355,7 +371,7 @@ function renderNodes() {
           makeBtn('运行', 'btn sm primary', () => {
             api(`/api/nodes/${node.id}/run`, { method: 'POST' })
               .then((r) => openTerminalForRun(r.run_id, node.title))
-              .catch((e) => alert(e.message));
+              .catch((e) => showToast(e.message, 'danger'));
           })
         );
       }
@@ -363,9 +379,9 @@ function renderNodes() {
       if (node.status === 'ReadyToMerge' && run) {
         actions.appendChild(
           makeBtn('串行合入', 'btn sm accent', () => {
-            api(`/api/runs/${run.run_id}/merge`, { method: 'POST', body: {} }).catch((e) =>
-              alert(e.message)
-            );
+            api(`/api/runs/${run.run_id}/merge`, { method: 'POST', body: {} })
+              .then(() => showToast(`节点「${node.title}」合入并复验成功`, 'ok'))
+              .catch((e) => showToast(e.message, 'danger'));
           })
         );
       }
@@ -383,7 +399,7 @@ function renderNodes() {
   }
 
   const collapseBtn = $('#btn-collapse');
-  collapseBtn.textContent = `坍缩为胶囊 (${state.selectedIds.size})`;
+  collapseBtn.textContent = `坍缩胶囊 (${state.selectedIds.size})`;
   collapseBtn.disabled = state.selectedIds.size < 2;
 }
 
@@ -516,12 +532,31 @@ function renderMemoryAndSwitches() {
   const tCard = $('#telemetry-card');
   const t = state.telemetry;
   if (t) {
+    const settledPct = Math.round(t.settled_rate * 100);
+    const conflictPct = Math.round(t.conflict_rate * 100);
+    const budgetPct = Math.min(
+      100,
+      Math.round((t.g4_distilled_chars / Math.max(1, t.g4_distilled_budget)) * 100)
+    );
     tCard.innerHTML = `
       <div class="card-item-head">
         <strong>成熟窗真值遥测 (Loss Mask = 0)</strong>
-        <span class="badge mono">${t.total_mature} 样本</span>
+        <span class="badge mono tabular">${t.total_mature} 样本</span>
       </div>
-      <div class="card-item-body">Settled 率: ${Math.round(t.settled_rate * 100)}% (${t.settled}) · 冲突率: ${Math.round(t.conflict_rate * 100)}% (${t.conflict}) · 失败: ${t.failed}\nG-4 Pinned: ${t.g4_pinned_count} 条 · Distilled 预算: ${t.g4_distilled_chars}/${t.g4_distilled_budget} chars</div>
+      <div class="metric-bars">
+        <div>
+          <div class="metric-row"><span>Settled 验真通过率</span><span class="tabular">${settledPct}% (${t.settled}/${t.total_mature})</span></div>
+          <div class="bar-track"><div class="bar-fill" style="width:${settledPct}%"></div></div>
+        </div>
+        <div>
+          <div class="metric-row"><span>合入冲突率</span><span class="tabular">${conflictPct}% (${t.conflict}) · 失败 ${t.failed}</span></div>
+          <div class="bar-track"><div class="bar-fill warn" style="width:${conflictPct}%"></div></div>
+        </div>
+        <div>
+          <div class="metric-row"><span>G-4 定长记忆预算</span><span class="tabular">Pinned ${t.g4_pinned_count} · ${t.g4_distilled_chars}/${t.g4_distilled_budget}</span></div>
+          <div class="bar-track"><div class="bar-fill blue" style="width:${budgetPct}%"></div></div>
+        </div>
+      </div>
     `;
   } else {
     tCard.innerHTML = '<div class="empty-tip">暂无成熟窗样本</div>';
@@ -808,20 +843,25 @@ function bindEvents() {
 
   $('#btn-run-m1').addEventListener('click', async () => {
     const res = await api('/api/outer/m1/analyze', { method: 'POST', body: {} });
-    alert(`M1 旁路参谋完成：新增 ${res.submitted_count} 条 G-1 提案（跳过限流 ${res.skipped.length} 条）`);
+    showToast(
+      `M1 旁路参谋完成：新增 ${res.submitted_count} 条 G-1 提案（限流跳过 ${res.skipped.length} 条）`,
+      res.submitted_count > 0 ? 'warn' : 'ok'
+    );
   });
 
   $('#btn-run-m3').addEventListener('click', async () => {
     const res = await api('/api/outer/m3/verify', { method: 'POST', body: {} });
-    alert(
-      `M3 去噪验真完成：核验 ${res.checked} 项变更（固化 ${res.solidified} / 自动回滚 ${res.rolled_back} / 继续观测 ${res.observing}）`
+    showToast(
+      `M3 去噪验真完成：固化 ${res.solidified} · 自动回滚 ${res.rolled_back} · 观测中 ${res.observing}`,
+      res.rolled_back > 0 ? 'danger' : 'ok'
     );
   });
 
   $('#btn-run-m4').addEventListener('click', async () => {
     const res = await api('/api/outer/m4/distill', { method: 'POST', body: {} });
-    alert(
-      `M4 自动定长蒸馏完成：更新 ${res.inserted.length} 条 Distilled 记忆（${res.used_chars}/${res.budget_chars} chars）`
+    showToast(
+      `M4 定长蒸馏完成：刷新 ${res.inserted.length} 条经验（${res.used_chars}/${res.budget_chars} chars）`,
+      'ok'
     );
   });
 

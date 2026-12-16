@@ -9,20 +9,27 @@
   <body>
     <header class="topbar">
       <div class="brand">
-        <span class="dot live" id="bus-dot"></span>
-        <strong>Anti-Entropy Canvas</strong>
-        <span class="badge muted" id="zoom-tier-badge">中景 · Artifact</span>
-        <span class="badge mono" id="zoom-pct">100%</span>
+        <div class="traffic-lights" aria-hidden="true">
+          <span class="tl tl-red"></span>
+          <span class="tl tl-yellow"></span>
+          <span class="tl tl-green"></span>
+        </div>
+        <span class="dot live" id="bus-dot" title="Bus G SSE 连接状态"></span>
+        <strong class="brand-title">Anti-Entropy Canvas</strong>
+        <span class="badge pill-subtle" id="zoom-tier-badge">中景 · Artifact</span>
+        <span class="badge mono tabular" id="zoom-pct">100%</span>
       </div>
 
       <div class="toolbar-actions">
-        <button class="btn primary" data-add-cli="shell">+ Shell</button>
-        <button class="btn" data-add-cli="codex">+ Codex</button>
-        <button class="btn" data-add-cli="claude">+ Claude</button>
-        <button class="btn" data-add-cli="gemini">+ Gemini</button>
+        <div class="segmented-group" role="group" aria-label="新增 CLI 节点">
+          <button class="seg-btn" data-add-cli="shell">+ Shell</button>
+          <button class="seg-btn" data-add-cli="codex">+ Codex</button>
+          <button class="seg-btn" data-add-cli="claude">+ Claude</button>
+          <button class="seg-btn" data-add-cli="gemini">+ Gemini</button>
+        </div>
         <span class="divider"></span>
-        <button class="btn accent" id="btn-collapse" disabled>坍缩为胶囊 (0)</button>
-        <button class="btn" id="btn-connect-mode">连线模式: 关</button>
+        <button class="btn accent" id="btn-collapse" disabled>坍缩胶囊 (0)</button>
+        <button class="btn" id="btn-connect-mode">连线模式</button>
         <button class="btn" id="btn-fit">重置视口</button>
       </div>
 
@@ -32,30 +39,42 @@
     <main class="workspace">
       <section class="canvas-viewport" id="viewport" data-zoom-tier="mid">
         <div class="canvas-world" id="world">
-          <svg class="edges-layer" id="edges-layer"></svg>
+          <svg class="edges-layer" id="edges-layer">
+            <defs>
+              <marker id="arrow-default" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#636875" />
+              </marker>
+              <marker id="arrow-verified" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#30D158" />
+              </marker>
+            </defs>
+          </svg>
           <div class="nodes-layer" id="nodes-layer"></div>
         </div>
 
         <div class="canvas-hint">
-          拖拽空白平移 · 滚轮缩放(语义缩放) · Ctrl+点击多选坍缩 · 双击胶囊展开
+          拖拽空白平移 · 滚轮缩放（语义缩放） · ⌘/Ctrl 点击多选坍缩 · 双击胶囊展开
         </div>
+
+        <!-- macOS Toast Stack -->
+        <div class="toast-stack" id="toast-stack"></div>
 
         <!-- LRU Terminal Dock (Budget: 4 instances) -->
         <section class="terminal-dock collapsed" id="terminal-dock">
           <div class="dock-header">
             <div class="dock-tabs" id="terminal-tabs"></div>
             <div class="dock-meta">
-              <span class="badge mono" id="lru-budget-badge">LRU 0/4</span>
+              <span class="badge mono tabular" id="lru-budget-badge">LRU 0/4</span>
               <button class="btn sm" id="btn-toggle-dock">展开终端</button>
             </div>
           </div>
           <div class="dock-body" id="terminal-containers"></div>
           <form class="dock-input-bar" id="terminal-input-form">
-            <span class="prompt-sign">&gt;</span>
+            <span class="prompt-sign">❯</span>
             <input
               type="text"
               id="terminal-stdin"
-              placeholder="向当前聚焦运行中的 CLI 发送 stdin（单焦点独占锁）..."
+              placeholder="向当前聚焦运行中的 CLI 发送 stdin（单焦点独占锁）…"
               autocomplete="off"
             />
             <button type="submit" class="btn sm primary">发送</button>
@@ -64,17 +83,19 @@
       </section>
 
       <aside class="side-panel">
-        <nav class="side-tabs">
-          <button class="tab active" data-tab="inspector">节点检查器</button>
-          <button class="tab" data-tab="inbox">
-            M2 收件箱 <span class="pill-count" id="inbox-count">0</span>
-          </button>
-          <button class="tab" data-tab="memory">G-4 记忆与开关</button>
-        </nav>
+        <div class="side-tabs-wrap">
+          <nav class="side-tabs">
+            <button class="tab active" data-tab="inspector">检查器</button>
+            <button class="tab" data-tab="inbox">
+              M2 收件箱 <span class="pill-count tabular" id="inbox-count">0</span>
+            </button>
+            <button class="tab" data-tab="memory">RSI 进化</button>
+          </nav>
+        </div>
 
         <div class="tab-pane active" id="pane-inspector">
           <div id="inspector-empty" class="empty-tip">
-            在画布上点击任意节点查看或编辑其配置、结构化 Artifact 契约与执行控制。
+            在画布上点选任意节点以编辑执行参数、查看标准化 Artifact Envelope 或触发运行。
           </div>
           <form id="inspector-form" class="inspector-form hidden">
             <div class="form-row">
@@ -94,7 +115,7 @@
               <div class="form-row checkbox-row">
                 <label>
                   <input type="checkbox" name="isolate_worktree" />
-                  Git Worktree 隔离
+                  Worktree 隔离
                 </label>
               </div>
             </div>
@@ -103,7 +124,7 @@
               <input type="text" name="cwd" />
             </div>
             <div class="form-row">
-              <label>指令 / Prompt（自动注入上游 Artifact + G-4 记忆）</label>
+              <label>任务指令 / Prompt（自动注入上游 Artifact + G-4 记忆）</label>
               <textarea name="prompt" rows="3"></textarea>
             </div>
             <div class="form-row">
@@ -111,7 +132,7 @@
               <textarea name="command" rows="2"></textarea>
             </div>
             <div class="form-row">
-              <label>验证门禁命令 (verify_cmd，节点完成与合入复验共用)</label>
+              <label>验证门禁命令 (verify_cmd)</label>
               <input type="text" name="verify_cmd" placeholder="例如: npm test" />
             </div>
             <div class="form-actions">
@@ -128,7 +149,7 @@
 
         <div class="tab-pane" id="pane-inbox">
           <div class="section-desc">
-            M2 人在环路网关：集中审批 G-1 策略提案与运行边界裁决（待合入、冲突、等待输入）。驳回理由可一键 Pin 入 G-4。
+            M2 人在环路网关：集中审批 G-1 策略提案与运行边界裁决。驳回理由可一键 Pin 入 G-4。
           </div>
           <h4 class="sub-heading">G-1 旁路参谋提案 (M1)</h4>
           <div id="proposals-list" class="stack-list"></div>
@@ -138,26 +159,28 @@
 
         <div class="tab-pane" id="pane-memory">
           <div class="section-desc">
-            G-4 分层定长记忆与外循环控制：Pinned 硬约束永不被压缩；Distilled 软经验由 M4 从成熟真值窗自动定长蒸馏。
+            正交外循环控制面（M1 → M2 → M3 → M4 → G-4）：只消费成熟真值窗（Loss Mask = 0）。
           </div>
-          <div id="telemetry-card" class="card-item" style="margin-bottom: 10px"></div>
-          <div class="card-item-actions" style="margin-bottom: 12px">
+          <div id="telemetry-card" class="card-item telemetry-card"></div>
+          <div class="rsi-actions-bar">
             <button type="button" class="btn sm accent" id="btn-run-m1">M1 旁路参谋</button>
             <button type="button" class="btn sm" id="btn-run-m3">M3 去噪验真</button>
             <button type="button" class="btn sm primary" id="btn-run-m4">M4 定长蒸馏</button>
           </div>
-          <form id="memory-form" class="inline-form">
-            <select name="tier">
-              <option value="pinned">Pinned 硬约束</option>
-              <option value="distilled">Distilled 经验</option>
-            </select>
-            <input type="text" name="rule_text" placeholder="添加全局约束或经验..." required />
-            <button type="submit" class="btn sm primary">添加</button>
-          </form>
-          <div id="memory-list" class="stack-list"></div>
 
           <h4 class="sub-heading">G-3 去噪验真与护栏回滚 (M3)</h4>
           <div id="verifications-list" class="stack-list"></div>
+
+          <h4 class="sub-heading">G-4 分层定长记忆</h4>
+          <form id="memory-form" class="inline-form">
+            <select name="tier">
+              <option value="pinned">Pinned</option>
+              <option value="distilled">Distilled</option>
+            </select>
+            <input type="text" name="rule_text" placeholder="添加全局硬约束或经验…" required />
+            <button type="submit" class="btn sm primary">添加</button>
+          </form>
+          <div id="memory-list" class="stack-list"></div>
 
           <h4 class="sub-heading">外循环多态开关 (Bus G)</h4>
           <div id="switches-list" class="stack-list"></div>
