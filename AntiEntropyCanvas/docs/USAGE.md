@@ -7,7 +7,7 @@
 ## 1. 30 秒快速启动
 
 - **运行环境**：Node.js `>= 22.5`（推荐 `v24+`，内置 `node:sqlite`，**零第三方依赖、无需 `npm install`**）。
-- **支持的 CLI**：本机安装任意即可自动识别——`Codex CLI`、`Claude Code`、`Gemini CLI`，以及开箱即用的 `Shell / Test Runner`。
+- **支持的 CLI**：本机安装任意即可自动识别——`AGY CLI (agy)`、`Codex CLI`、`Claude Code`，以及开箱即用的 `Shell / Test Runner`。
 
 ```bash
 git clone https://github.com/hmarsk/mini-projects.git
@@ -26,7 +26,7 @@ npm start
 打开页面后，95% 的日常操作只需要在顶部居中的 **Spotlight 任务栏**完成：
 
 1. **项目目录**：填入你的本地 Git 仓库路径（默认自动填入启动目录）。
-2. **执行引擎**：默认「`自动选择 CLI`」（按本机已安装情况优先选用 `Codex / Claude / Gemini`，未安装则回退 `Shell`），也可手动指定。
+2. **执行引擎**：默认「`自动选择 CLI`」（按本机已安装情况优先选用 `AGY / Codex / Claude`，未安装则回退 `Shell`），也可手动指定。
 3. **输入目标并回车**：例如 `给登录接口加上限流并补充单元测试`，点击 **开始**。
 
 接下来系统后台的 **Autopilot** 会全自动完成整条链路：

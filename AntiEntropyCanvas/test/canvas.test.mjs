@@ -177,7 +177,7 @@ test('Parallel Git Worktree runs + Serial Merge Queue + Post-Merge Verification 
     fs.unlinkSync(path.join(repoDir, 'user-wip.txt'));
 
     // AI CLI spawn specs must never enable shell:true (prevents command injection)
-    for (const cliType of ['codex', 'claude', 'gemini']) {
+    for (const cliType of ['agy', 'codex', 'claude']) {
       const spec = buildSpawnSpec({ cliType, prompt: 'safe & echo INJECTED' });
       assert.equal(spec.useShell, false, `${cliType} must not spawn with shell:true`);
     }

@@ -10,7 +10,7 @@
 
 - **星型单一总线 `G`（Single-Writer + SQLite WAL）**：所有节点、边、执行实例、Artifact 契约、`G-1` 策略提案、人工裁决（`G-2`）、去噪验真（`G-3`）与分层记忆（`G-4`）统一落盘，无限画布仅作为空间投影视图。
 - **结构化 Artifact 流转（禁止裸日志互传）**：节点间连线仅传递 `<= 1k tokens` 的标准化 `Artifact Envelope`，原始输出保存在独立的 Ring Buffer + Append-Only 日志文件，彻底消除上下文熵增与输出背压。
-- **多 CLI 适配与多维隔离**：内置 `Claude Code`、`Codex CLI`、`Gemini CLI`、`Shell / Test Runner` 适配器；Git 仓库节点默认开启独立 **Git Worktree + 端口段（`AEC_PORT_OFFSET`）隔离**。
+- **多 CLI 适配与多维隔离**：内置 `AGY CLI (agy)`、`Codex CLI`、`Claude Code`、`Shell / Test Runner` 适配器；Git 仓库节点默认开启独立 **Git Worktree + 端口段（`AEC_PORT_OFFSET`）隔离**。
 - **可靠状态机 + 串行合入队列**：支持租约心跳、Daemon 崩溃孤儿进程树回收、取消竞态保护；并行分支通过**串行 Merge Queue + 合入后组合复验**合入主干，冲突或复验失败自动安全回滚。
 - **全外循环自进化闭环（`M1 -> M2 -> M3 -> M4 -> G-4`）**：
   - **`M1` 旁路参谋引擎**：只读成熟窗真值（`Loss Mask = 0`），自动归因高冲突并发、隔离缺失、高反差 CLI 错题/优等生与 MDL 零命中冗余规则，按指纹限流提交 `G-1` 提案。

@@ -19,7 +19,7 @@ function detectVerifyCommand(cwd) {
 
 function choosePrimaryCli(availableClis, preferredCli) {
   if (preferredCli && preferredCli !== 'auto') return preferredCli;
-  for (const id of ['codex', 'claude', 'gemini']) {
+  for (const id of ['agy', 'codex', 'claude']) {
     if (availableClis?.[id]?.available) return id;
   }
   return 'shell';

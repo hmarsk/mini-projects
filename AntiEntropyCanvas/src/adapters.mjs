@@ -31,24 +31,27 @@ function detectCommand(bin) {
 }
 
 export function detectAvailableClis() {
+  const agyBin = detectCommand('agy');
+  const codexBin = detectCommand('codex');
+  const claudeBin = detectCommand('claude');
   return {
-    claude: {
-      id: 'claude',
-      label: 'Claude Code',
-      binary: detectCommand('claude'),
-      available: Boolean(detectCommand('claude')),
+    agy: {
+      id: 'agy',
+      label: 'AGY CLI',
+      binary: agyBin,
+      available: Boolean(agyBin),
     },
     codex: {
       id: 'codex',
       label: 'Codex CLI',
-      binary: detectCommand('codex'),
-      available: Boolean(detectCommand('codex')),
+      binary: codexBin,
+      available: Boolean(codexBin),
     },
-    gemini: {
-      id: 'gemini',
-      label: 'Gemini CLI',
-      binary: detectCommand('gemini'),
-      available: Boolean(detectCommand('gemini')),
+    claude: {
+      id: 'claude',
+      label: 'Claude Code',
+      binary: claudeBin,
+      available: Boolean(claudeBin),
     },
     shell: {
       id: 'shell',
@@ -150,14 +153,14 @@ export function buildSpawnSpec({ cliType, command, prompt }) {
   }
 
   const safePrompt = prompt || 'Inspect repository and report concise status.';
+  if (cliType === 'agy' || cliType === 'gemini') {
+    return buildDirectCliSpec('agy', ['-p', safePrompt]);
+  }
   if (cliType === 'codex') {
     return buildDirectCliSpec('codex', ['exec', safePrompt]);
   }
   if (cliType === 'claude') {
     return buildDirectCliSpec('claude', ['-p', safePrompt]);
-  }
-  if (cliType === 'gemini') {
-    return buildDirectCliSpec('gemini', ['-p', safePrompt]);
   }
 
   throw new Error(`Unsupported cliType: ${cliType}`);

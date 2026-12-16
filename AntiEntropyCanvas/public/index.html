@@ -30,9 +30,9 @@
         <span class="cmd-sep"></span>
         <select id="launch-cli" class="cmd-cli" title="执行引擎">
           <option value="auto">自动选择 CLI</option>
+          <option value="agy">AGY</option>
           <option value="codex">Codex</option>
           <option value="claude">Claude</option>
-          <option value="gemini">Gemini</option>
           <option value="shell">Shell</option>
         </select>
         <span class="cmd-sep"></span>
@@ -56,9 +56,9 @@
           <button class="btn" id="btn-more-menu">更多 ▾</button>
           <div class="dropdown-menu hidden" id="more-menu">
             <div class="menu-label">手动编排（高级）</div>
+            <button class="menu-item" data-add-cli="agy">+ 添加 AGY 节点</button>
             <button class="menu-item" data-add-cli="codex">+ 添加 Codex 节点</button>
             <button class="menu-item" data-add-cli="claude">+ 添加 Claude 节点</button>
-            <button class="menu-item" data-add-cli="gemini">+ 添加 Gemini 节点</button>
             <button class="menu-item" data-add-cli="shell">+ 添加 Shell 节点</button>
             <div class="menu-sep"></div>
             <button class="menu-item" id="btn-connect-mode">连线模式：关</button>
@@ -183,10 +183,10 @@
                 <div class="form-row">
                   <label>执行引擎</label>
                   <select name="cli_type">
-                    <option value="shell">Shell</option>
+                    <option value="agy">AGY</option>
                     <option value="codex">Codex</option>
                     <option value="claude">Claude</option>
-                    <option value="gemini">Gemini</option>
+                    <option value="shell">Shell</option>
                   </select>
                 </div>
                 <div class="form-row checkbox-row">

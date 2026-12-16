@@ -2,7 +2,7 @@
 
 ## 1. 为什么「多 CLI 协作 + 无限画布」极易陷入熵增？
 
-将多个 AI CLI（Claude Code、Codex、Gemini CLI、Shell/Test Runner）放到一张无限画布上协同作业，如果不做底层反熵增约束，通常在 30 分钟内就会演变成失控系统：
+将多个 AI CLI（AGY CLI、Codex CLI、Claude Code、Shell/Test Runner）放到一张无限画布上协同作业，如果不做底层反熵增约束，通常在 30 分钟内就会演变成失控系统：
 
 | 熵增维度 | 传统做法的失效现象 | 反熵增解法核心 |
 | :--- | :--- | :--- |
@@ -26,7 +26,7 @@ flowchart TB
     direction LR
     IN["In: 用户意图 / 任务卡 / 上游 Artifact"] --> K1["Knob A: 任务路由与并发开关"]
     K1 --> K2["Knob B: 隔离沙箱 (Worktree + 端口/Env)"]
-    K2 --> K3["Knob C: PTY 托管执行器 (Claude/Codex/Gemini/Shell)"]
+    K2 --> K3["Knob C: PTY 托管执行器 (AGY/Codex/Claude/Shell)"]
     K3 --> K4["Knob D: 串行合入队列 & 组合验收门禁 (Test/Lint/Review)"]
     K4 --> OUT["Out: 结构化 Artifact Envelope + 耗时/Token"]
     K4 --> R["R: 滞后真值 (合入绿灯 / 人工采纳 / 无回归)"]
