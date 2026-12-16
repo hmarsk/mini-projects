@@ -85,6 +85,22 @@ export class CognitionDistillerM4 {
       if (seenSwitchKeys.size >= 3) break;
     }
 
+    // 5. Consume G-3 denoised verification verdicts (solidified gains & rollback lessons)
+    const verifications = this.bus.listVerifications(20);
+    const seenVerKeys = new Set();
+    for (const v of verifications) {
+      if (v.verdict === 'observing') continue;
+      const dedupKey = `${v.switch_key}:${v.verdict}`;
+      if (seenVerKeys.has(dedupKey)) continue;
+      seenVerKeys.add(dedupKey);
+      if (v.verdict === 'rolled_back') {
+        distilledEntries.push(`[G-3 护栏回滚教训] ${v.rationale}`);
+      } else if (v.verdict === 'solidified') {
+        distilledEntries.push(`[G-3 固化复利] ${v.rationale}`);
+      }
+      if (seenVerKeys.size >= 4) break;
+    }
+
     const result = this.bus.replaceDistilledRules(distilledEntries);
     const markdown = this._exportMemorySnapshot();
 

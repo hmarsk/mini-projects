@@ -380,3 +380,91 @@ test('Phase 2: M1 sidecar advisor (rate-limited G-1 proposals) + M4 fixed-length
     fs.rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test('Phase 3: M3 denoised verifier solidifies good switches & auto-rolls back guardrail breaches', async () => {
+  const dataDir = makeTmpDir('aec-p3-');
+  const workDir = makeTmpDir('aec-p3-cwd-');
+  const app = createApp({ dataDir, defaultCwd: workDir });
+  await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+  const { port } = app.server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const node = app.bus.createNode({ title: 'Test Worker', cli_type: 'codex', cwd: workDir });
+
+    // Seed healthy baseline: 4/4 settled (100% settled, 0% conflict)
+    for (let i = 0; i < 4; i++) {
+      app.bus.createRun({ node_id: node.id, cli_type: 'codex', status: RUN_STATUS.SETTLED });
+    }
+
+    // Wait 5ms so switch_history.created_at is strictly after baseline runs
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Scenario A: Risky switch change (max_concurrent_runs 3 -> 8) causes conflict spike
+    app.bus.setSwitch('max_concurrent_runs', 8, { source: 'manual' });
+    assert.equal(app.bus.getSwitches().max_concurrent_runs.value, 8);
+
+    // Only 1 post-switch run -> M3 must keep observing (no premature rollback)
+    app.bus.createRun({ node_id: node.id, cli_type: 'codex', status: RUN_STATUS.CONFLICT });
+    const v1 = await (
+      await fetch(`${baseUrl}/api/outer/m3/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ min_samples: 3 }),
+      })
+    ).json();
+    assert.equal(v1.observing, 1);
+    assert.equal(v1.rolled_back, 0);
+    assert.equal(app.bus.getSwitches().max_concurrent_runs.value, 8);
+
+    // Add 2 more conflict/failed runs -> hits hard guardrail -> auto-rollback to 3!
+    app.bus.createRun({ node_id: node.id, cli_type: 'codex', status: RUN_STATUS.CONFLICT });
+    app.bus.createRun({ node_id: node.id, cli_type: 'codex', status: RUN_STATUS.FAILED });
+
+    const v2 = await (
+      await fetch(`${baseUrl}/api/outer/m3/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ min_samples: 3 }),
+      })
+    ).json();
+    assert.equal(v2.rolled_back, 1);
+    assert.equal(app.bus.getSwitches().max_concurrent_runs.value, 3, 'Switch must auto-rollback to 3');
+
+    // Verify M2 received rollback alert decision
+    const alerts = app.bus.listDecisions('pending');
+    assert.ok(alerts.some((d) => d.title.includes('M3 硬护栏自动回滚')));
+
+    // Scenario B: Good switch change -> 3 settled runs -> solidified (compound gain)
+    await new Promise((r) => setTimeout(r, 10));
+    app.bus.setSwitch('lru_terminal_budget', 6, { source: 'manual' });
+    for (let i = 0; i < 3; i++) {
+      app.bus.createRun({ node_id: node.id, cli_type: 'codex', status: RUN_STATUS.SETTLED });
+    }
+    const v3 = await (
+      await fetch(`${baseUrl}/api/outer/m3/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ min_samples: 3 }),
+      })
+    ).json();
+    assert.equal(v3.solidified, 1);
+    assert.equal(app.bus.getSwitches().lru_terminal_budget.value, 6);
+
+    // M4 consumes G-3 solidified + rolled_back lessons into Distilled memory
+    const m4 = await (
+      await fetch(`${baseUrl}/api/outer/m4/distill`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      })
+    ).json();
+    const md = fs.readFileSync(m4.snapshot_path, 'utf8');
+    assert.match(md, /G-3 护栏回滚教训/);
+    assert.match(md, /G-3 固化复利/);
+  } finally {
+    await app.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});

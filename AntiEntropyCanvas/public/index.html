@@ -142,8 +142,9 @@
           </div>
           <div id="telemetry-card" class="card-item" style="margin-bottom: 10px"></div>
           <div class="card-item-actions" style="margin-bottom: 12px">
-            <button type="button" class="btn sm accent" id="btn-run-m1">运行 M1 旁路参谋</button>
-            <button type="button" class="btn sm primary" id="btn-run-m4">执行 M4 定长蒸馏</button>
+            <button type="button" class="btn sm accent" id="btn-run-m1">M1 旁路参谋</button>
+            <button type="button" class="btn sm" id="btn-run-m3">M3 去噪验真</button>
+            <button type="button" class="btn sm primary" id="btn-run-m4">M4 定长蒸馏</button>
           </div>
           <form id="memory-form" class="inline-form">
             <select name="tier">
@@ -154,6 +155,9 @@
             <button type="submit" class="btn sm primary">添加</button>
           </form>
           <div id="memory-list" class="stack-list"></div>
+
+          <h4 class="sub-heading">G-3 去噪验真与护栏回滚 (M3)</h4>
+          <div id="verifications-list" class="stack-list"></div>
 
           <h4 class="sub-heading">外循环多态开关 (Bus G)</h4>
           <div id="switches-list" class="stack-list"></div>

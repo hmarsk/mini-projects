@@ -7,6 +7,7 @@ import { detectAvailableClis } from './adapters.mjs';
 import { RunExecutor } from './executor.mjs';
 import { SerialMergeQueue } from './merge-queue.mjs';
 import { SidecarAdvisorM1 } from './advisor-m1.mjs';
+import { DenoisedVerifierM3 } from './verifier-m3.mjs';
 import { CognitionDistillerM4 } from './distiller-m4.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -77,6 +78,7 @@ export function createApp({ dataDir, defaultCwd } = {}) {
   const executor = new RunExecutor({ bus, dataDir: resolvedDataDir, defaultCwd: resolvedDefaultCwd });
   const mergeQueue = new SerialMergeQueue({ bus, defaultCwd: resolvedDefaultCwd });
   const advisor = new SidecarAdvisorM1({ bus });
+  const verifier = new DenoisedVerifierM3({ bus });
   const distiller = new CognitionDistillerM4({ bus, dataDir: resolvedDataDir });
   const recoveredOrphans = executor.recoverOrphans();
   const availableClis = detectAvailableClis();
@@ -309,6 +311,25 @@ export function createApp({ dataDir, defaultCwd } = {}) {
         const out = distiller.distill({ windowRuns });
         return sendJson(res, 200, out);
       }
+      if (method === 'GET' && pathname === '/api/verifications') {
+        return sendJson(res, 200, {
+          switch_history: bus.listSwitchHistory(null, 30),
+          verifications: bus.listVerifications(30),
+        });
+      }
+      if (method === 'POST' && pathname === '/api/outer/m3/verify') {
+        const body = await readJsonBody(req);
+        let minSamples;
+        if (body.min_samples !== undefined) {
+          const n = Number(body.min_samples);
+          if (!Number.isInteger(n) || n < 1 || n > 100) {
+            return sendJson(res, 400, { error: 'min_samples must be an integer between 1 and 100' });
+          }
+          minSamples = n;
+        }
+        const out = verifier.verify({ minSamples });
+        return sendJson(res, 200, out);
+      }
       const propResolveMatch = pathname.match(/^\/api\/proposals\/([^/]+)\/resolve$/);
       if (propResolveMatch && method === 'POST') {
         const body = await readJsonBody(req);
@@ -346,7 +367,7 @@ export function createApp({ dataDir, defaultCwd } = {}) {
       });
     });
 
-  return { server, bus, executor, mergeQueue, advisor, distiller, close };
+  return { server, bus, executor, mergeQueue, advisor, verifier, distiller, close };
 }
 
 // Direct CLI entrypoint

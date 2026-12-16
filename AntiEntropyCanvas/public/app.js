@@ -5,6 +5,8 @@ const state = {
   artifacts: [],
   decisions: [],
   proposals: [],
+  switch_history: [],
+  verifications: [],
   memory_rules: [],
   switches: {},
   telemetry: null,
@@ -548,6 +550,38 @@ function renderMemoryAndSwitches() {
     memList.appendChild(item);
   }
 
+  const verList = $('#verifications-list');
+  verList.innerHTML = '';
+  const observingHist = state.switch_history.filter((h) => h.status === 'observing');
+  for (const h of observingHist) {
+    const item = document.createElement('div');
+    item.className = 'card-item';
+    item.innerHTML = `
+      <div class="card-item-head">
+        <span class="badge mono">${escapeHtml(h.switch_key)}: ${escapeHtml(JSON.stringify(h.previous_value))} → ${escapeHtml(JSON.stringify(h.new_value))}</span>
+        <span class="badge warn">observing</span>
+      </div>
+      <div class="card-item-body">来源: ${escapeHtml(h.source)} · 等待成熟样本后由 M3 去噪验真。</div>
+    `;
+    verList.appendChild(item);
+  }
+  for (const v of state.verifications.slice(0, 8)) {
+    const item = document.createElement('div');
+    item.className = 'card-item';
+    const cls = v.verdict === 'solidified' ? 'ok' : v.verdict === 'rolled_back' ? 'danger' : 'warn';
+    item.innerHTML = `
+      <div class="card-item-head">
+        <span class="badge mono">${escapeHtml(v.switch_key)}</span>
+        <span class="badge ${cls}">${escapeHtml(v.verdict)}</span>
+      </div>
+      <div class="card-item-body">${escapeHtml(v.rationale)}</div>
+    `;
+    verList.appendChild(item);
+  }
+  if (observingHist.length === 0 && state.verifications.length === 0) {
+    verList.innerHTML = '<div class="empty-tip">暂无开关变更验真记录。</div>';
+  }
+
   const swList = $('#switches-list');
   swList.innerHTML = '';
   for (const [key, entry] of Object.entries(state.switches)) {
@@ -777,6 +811,13 @@ function bindEvents() {
     alert(`M1 旁路参谋完成：新增 ${res.submitted_count} 条 G-1 提案（跳过限流 ${res.skipped.length} 条）`);
   });
 
+  $('#btn-run-m3').addEventListener('click', async () => {
+    const res = await api('/api/outer/m3/verify', { method: 'POST', body: {} });
+    alert(
+      `M3 去噪验真完成：核验 ${res.checked} 项变更（固化 ${res.solidified} / 自动回滚 ${res.rolled_back} / 继续观测 ${res.observing}）`
+    );
+  });
+
   $('#btn-run-m4').addEventListener('click', async () => {
     const res = await api('/api/outer/m4/distill', { method: 'POST', body: {} });
     alert(
@@ -817,6 +858,8 @@ async function refreshSnapshot() {
   state.artifacts = snap.artifacts || [];
   state.decisions = snap.decisions || [];
   state.proposals = snap.proposals || [];
+  state.switch_history = snap.switch_history || [];
+  state.verifications = snap.verifications || [];
   state.memory_rules = snap.memory_rules || [];
   state.switches = snap.switches || {};
   state.telemetry = snap.telemetry || null;

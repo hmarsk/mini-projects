@@ -208,6 +208,32 @@ export class StrategyBusG extends EventEmitter {
         created_at TEXT NOT NULL,
         resolved_at TEXT
       );
+
+      CREATE TABLE IF NOT EXISTS switch_history (
+        id TEXT PRIMARY KEY,
+        switch_key TEXT NOT NULL,
+        previous_value_json TEXT,
+        new_value_json TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT 'manual', -- proposal | manual | rollback
+        proposal_id TEXT,
+        status TEXT NOT NULL DEFAULT 'observing', -- observing | solidified | rolled_back | superseded
+        baseline_json TEXT NOT NULL DEFAULT '{}',
+        after_run_rowid INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        verified_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS verifications (
+        id TEXT PRIMARY KEY,
+        switch_history_id TEXT NOT NULL,
+        switch_key TEXT NOT NULL,
+        verdict TEXT NOT NULL,         -- observing | solidified | rolled_back
+        rationale TEXT NOT NULL,
+        baseline_json TEXT NOT NULL DEFAULT '{}',
+        observed_json TEXT NOT NULL DEFAULT '{}',
+        rollback_executed INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
     `);
 
     const setMeta = this.db.prepare(
@@ -254,7 +280,7 @@ export class StrategyBusG extends EventEmitter {
     return out;
   }
 
-  setSwitch(key, value) {
+  setSwitch(key, value, { source = 'manual', proposalId = null, recordHistory = true } = {}) {
     const k = String(key || '').trim();
     if (!k) throw new Error('Switch key is required');
     if (['max_concurrent_runs', 'lru_terminal_budget', 'stale_node_hours'].includes(k)) {
@@ -268,14 +294,59 @@ export class StrategyBusG extends EventEmitter {
         throw new Error(`Switch ${k} must be a boolean`);
       }
     }
+    const prevRow = this.db.prepare('SELECT value_json FROM switches WHERE key = ?').get(k);
+    const prevJson = prevRow ? prevRow.value_json : null;
+    const newJson = JSON.stringify(value);
     const ts = nowIso();
+
     this.db
       .prepare(
         `INSERT INTO switches (key, value_json, description, updated_at)
          VALUES (?, ?, COALESCE((SELECT description FROM switches WHERE key = ?), ''), ?)
          ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
       )
-      .run(k, JSON.stringify(value), k, ts);
+      .run(k, newJson, k, ts);
+
+    if (recordHistory && prevJson !== newJson) {
+      // Mark any older still-observing change on the same switch_key as superseded
+      this.db
+        .prepare(
+          "UPDATE switch_history SET status = 'superseded', verified_at = ? WHERE switch_key = ? AND status = 'observing'"
+        )
+        .run(ts, k);
+
+      const baseline = this.getMatureTelemetry({ windowRuns: 50 });
+      const maxRunRow = this.db.prepare('SELECT COALESCE(MAX(rowid), 0) AS max_id FROM runs').get();
+      const afterRunRowid = Number(maxRunRow?.max_id || 0);
+      const histStatus = source === 'rollback' ? 'solidified' : 'observing';
+      this.db
+        .prepare(
+          `INSERT INTO switch_history (
+            id, switch_key, previous_value_json, new_value_json, source, proposal_id,
+            status, baseline_json, after_run_rowid, created_at, verified_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          genId('swh'),
+          k,
+          prevJson,
+          newJson,
+          source,
+          proposalId,
+          histStatus,
+          JSON.stringify({
+            total_mature: baseline.total_mature,
+            settled_rate: baseline.settled_rate,
+            conflict_rate: baseline.conflict_rate,
+            failed: baseline.failed,
+            conflict: baseline.conflict,
+          }),
+          afterRunRowid,
+          ts,
+          histStatus === 'solidified' ? ts : null
+        );
+    }
+
     const sw = this.getSwitches();
     this._emitChange('switches.updated', sw);
     return sw;
@@ -977,7 +1048,10 @@ export class StrategyBusG extends EventEmitter {
 
       if (status === 'approved') {
         if (existing.switch_key && existing.proposed_value !== undefined) {
-          appliedSwitch = this.setSwitch(existing.switch_key, existing.proposed_value);
+          appliedSwitch = this.setSwitch(existing.switch_key, existing.proposed_value, {
+            source: 'proposal',
+            proposalId: id,
+          });
         }
         if (existing.kind === 'rule_pruning' && existing.evidence?.rule_id) {
           this.toggleMemoryRule(existing.evidence.rule_id, false);
@@ -1064,7 +1138,7 @@ export class StrategyBusG extends EventEmitter {
     const pendingProposals = this.listProposals('pending').length;
 
     return {
-      window_runs: windowRuns,
+      window_runs: safeWindow,
       total_mature: total,
       settled,
       failed,
@@ -1080,6 +1154,183 @@ export class StrategyBusG extends EventEmitter {
     };
   }
 
+  // ---------- G-3 Switch History & Denoised Verifications ----------
+  _hydrateSwitchHistory(row) {
+    if (!row) return null;
+    return {
+      ...row,
+      previous_value:
+        row.previous_value_json !== null && row.previous_value_json !== undefined
+          ? JSON.parse(row.previous_value_json)
+          : undefined,
+      new_value: JSON.parse(row.new_value_json),
+      baseline: JSON.parse(row.baseline_json || '{}'),
+    };
+  }
+
+  listSwitchHistory(status = null, limit = 50) {
+    const rows = status
+      ? this.db
+          .prepare('SELECT * FROM switch_history WHERE status = ? ORDER BY created_at DESC LIMIT ?')
+          .all(status, limit)
+      : this.db
+          .prepare('SELECT * FROM switch_history ORDER BY created_at DESC LIMIT ?')
+          .all(limit);
+    return rows.map((r) => this._hydrateSwitchHistory(r));
+  }
+
+  listMatureRunsAfterRowid(afterRunRowid, limit = 200) {
+    return this.db
+      .prepare(
+        `SELECT * FROM runs
+         WHERE status IN (?, ?, ?) AND rowid > ?
+         ORDER BY rowid DESC
+         LIMIT ?`
+      )
+      .all(RUN_STATUS.SETTLED, RUN_STATUS.FAILED, RUN_STATUS.CONFLICT, Number(afterRunRowid || 0), limit);
+  }
+
+  _hydrateVerification(row) {
+    if (!row) return null;
+    return {
+      ...row,
+      baseline: JSON.parse(row.baseline_json || '{}'),
+      observed: JSON.parse(row.observed_json || '{}'),
+      rollback_executed: Boolean(row.rollback_executed),
+    };
+  }
+
+  listVerifications(limit = 50) {
+    return this.db
+      .prepare('SELECT * FROM verifications ORDER BY created_at DESC LIMIT ?')
+      .all(limit)
+      .map((r) => this._hydrateVerification(r));
+  }
+
+  /**
+   * Atomically record M3 verification verdict (G-3) and execute guardrail rollback if needed.
+   * Performs CAS re-check inside BEGIN IMMEDIATE to prevent stale observations overwriting newer switch values.
+   */
+  applyVerificationVerdict({
+    switchHistoryId,
+    verdict,
+    rationale,
+    baseline,
+    observed,
+    shouldRollback = false,
+  }) {
+    if (!['observing', 'solidified', 'rolled_back'].includes(verdict)) {
+      throw new Error(`Invalid verification verdict: ${verdict}`);
+    }
+
+    const ts = nowIso();
+    const verId = genId('ver');
+    let rollbackExecuted = false;
+    let alertDecision = null;
+    let skippedResult = null;
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const hist = this._hydrateSwitchHistory(
+        this.db.prepare('SELECT * FROM switch_history WHERE id = ?').get(switchHistoryId)
+      );
+      if (!hist) {
+        this.db.exec('ROLLBACK');
+        throw new Error(`Switch history not found: ${switchHistoryId}`);
+      }
+      if (hist.status !== 'observing') {
+        this.db.exec('ROLLBACK');
+        return { skipped: true, reason: `already_${hist.status}`, history: hist };
+      }
+
+      // CAS guard: ensure active switch value still matches hist.new_value_json
+      const currentSwitchRow = this.db
+        .prepare('SELECT value_json FROM switches WHERE key = ?')
+        .get(hist.switch_key);
+      if (currentSwitchRow && currentSwitchRow.value_json !== hist.new_value_json) {
+        this.db
+          .prepare("UPDATE switch_history SET status = 'superseded', verified_at = ? WHERE id = ?")
+          .run(ts, switchHistoryId);
+        this.db.exec('COMMIT');
+        skippedResult = { skipped: true, reason: 'switch_value_changed', history: hist };
+      } else {
+        if (verdict !== 'observing') {
+          this.db
+            .prepare('UPDATE switch_history SET status = ?, verified_at = ? WHERE id = ?')
+            .run(verdict, ts, switchHistoryId);
+        }
+
+        if (verdict === 'rolled_back' && shouldRollback && hist.previous_value !== undefined) {
+          this.setSwitch(hist.switch_key, hist.previous_value, {
+            source: 'rollback',
+            proposalId: hist.proposal_id,
+            recordHistory: true,
+          });
+          rollbackExecuted = true;
+        }
+
+        this.db
+          .prepare(
+            `INSERT INTO verifications (
+              id, switch_history_id, switch_key, verdict, rationale,
+              baseline_json, observed_json, rollback_executed, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            verId,
+            switchHistoryId,
+            hist.switch_key,
+            verdict,
+            String(rationale || ''),
+            JSON.stringify(baseline || {}),
+            JSON.stringify(observed || {}),
+            rollbackExecuted ? 1 : 0,
+            ts
+          );
+
+        if (rollbackExecuted) {
+          const decId = genId('dec');
+          this.db
+            .prepare(
+              `INSERT INTO decisions (id, kind, node_id, run_id, title, detail, status, reason, created_at)
+               VALUES (?, 'policy', NULL, NULL, ?, ?, 'pending', '', ?)`
+            )
+            .run(
+              decId,
+              `[M3 硬护栏自动回滚] ${hist.switch_key} (${JSON.stringify(hist.new_value)} -> ${JSON.stringify(hist.previous_value)})`,
+              String(rationale || ''),
+              ts
+            );
+          alertDecision = this.db.prepare('SELECT * FROM decisions WHERE id = ?').get(decId);
+        }
+
+        this.db.exec('COMMIT');
+      }
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {}
+      throw err;
+    }
+
+    if (skippedResult) return skippedResult;
+
+    const verification = this._hydrateVerification(
+      this.db.prepare('SELECT * FROM verifications WHERE id = ?').get(verId)
+    );
+    this._emitChange('verification.recorded', {
+      verification,
+      rollback_executed: rollbackExecuted,
+      alert_decision: alertDecision,
+    });
+    return {
+      skipped: false,
+      verification,
+      rollback_executed: rollbackExecuted,
+      alert_decision: alertDecision,
+    };
+  }
+
   // ---------- Full Projection Snapshot ----------
   getSnapshot() {
     return {
@@ -1090,6 +1341,8 @@ export class StrategyBusG extends EventEmitter {
       artifacts: this.listArtifacts(60),
       decisions: this.listDecisions(),
       proposals: this.listProposals(),
+      switch_history: this.listSwitchHistory(null, 30),
+      verifications: this.listVerifications(30),
       memory_rules: this.listMemoryRules(),
       switches: this.getSwitches(),
       telemetry: this.getMatureTelemetry(),
