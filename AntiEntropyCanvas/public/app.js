@@ -4,8 +4,10 @@ const state = {
   runs: [],
   artifacts: [],
   decisions: [],
+  proposals: [],
   memory_rules: [],
   switches: {},
+  telemetry: null,
   available_clis: {},
   default_cwd: '',
 
@@ -408,10 +410,54 @@ function renderInspector() {
 }
 
 function renderInbox() {
+  const propList = $('#proposals-list');
+  propList.innerHTML = '';
+  const pendingProps = state.proposals.filter((p) => p.status === 'pending');
+
+  if (state.proposals.length === 0) {
+    propList.innerHTML = '<div class="empty-tip">暂无 M1 策略提案（可在 G-4 面板触发旁路巡检）。</div>';
+  } else {
+    for (const prop of state.proposals) {
+      const item = document.createElement('div');
+      item.className = 'card-item';
+      item.innerHTML = `
+        <div class="card-item-head">
+          <strong>${escapeHtml(prop.title)}</strong>
+          <span class="badge ${prop.status === 'pending' ? 'warn' : prop.status === 'approved' ? 'ok' : 'danger'}">${escapeHtml(prop.status)}</span>
+        </div>
+        <div class="card-item-body">${escapeHtml(prop.rationale)}${prop.switch_key ? `\n开关变更: ${prop.switch_key} = ${JSON.stringify(prop.proposed_value)}` : ''}</div>
+      `;
+      if (prop.status === 'pending') {
+        const actions = document.createElement('div');
+        actions.className = 'card-item-actions';
+        actions.appendChild(
+          makeBtn('采纳执行', 'btn sm primary', async () => {
+            await api(`/api/proposals/${prop.id}/resolve`, {
+              method: 'POST',
+              body: { status: 'approved' },
+            });
+          })
+        );
+        actions.appendChild(
+          makeBtn('驳回并 Pin 到 G-4', 'btn sm danger', async () => {
+            const reason = prompt('请输入驳回理由（将写入冷却期，可选 Pin 到 G-4 免打扰）：');
+            if (reason === null) return;
+            await api(`/api/proposals/${prop.id}/resolve`, {
+              method: 'POST',
+              body: { status: 'rejected', reason, pin_rule: Boolean(reason.trim()) },
+            });
+          })
+        );
+        item.appendChild(actions);
+      }
+      propList.appendChild(item);
+    }
+  }
+
   const list = $('#decisions-list');
   list.innerHTML = '';
-  const pending = state.decisions.filter((d) => d.status === 'pending');
-  $('#inbox-count').textContent = String(pending.length);
+  const pendingDecs = state.decisions.filter((d) => d.status === 'pending');
+  $('#inbox-count').textContent = String(pendingProps.length + pendingDecs.length);
 
   if (state.decisions.length === 0) {
     list.innerHTML = '<div class="empty-tip">暂无待处理决策事件。</div>';
@@ -465,6 +511,20 @@ function renderInbox() {
 }
 
 function renderMemoryAndSwitches() {
+  const tCard = $('#telemetry-card');
+  const t = state.telemetry;
+  if (t) {
+    tCard.innerHTML = `
+      <div class="card-item-head">
+        <strong>成熟窗真值遥测 (Loss Mask = 0)</strong>
+        <span class="badge mono">${t.total_mature} 样本</span>
+      </div>
+      <div class="card-item-body">Settled 率: ${Math.round(t.settled_rate * 100)}% (${t.settled}) · 冲突率: ${Math.round(t.conflict_rate * 100)}% (${t.conflict}) · 失败: ${t.failed}\nG-4 Pinned: ${t.g4_pinned_count} 条 · Distilled 预算: ${t.g4_distilled_chars}/${t.g4_distilled_budget} chars</div>
+    `;
+  } else {
+    tCard.innerHTML = '<div class="empty-tip">暂无成熟窗样本</div>';
+  }
+
   const memList = $('#memory-list');
   memList.innerHTML = '';
   for (const r of state.memory_rules) {
@@ -701,7 +761,7 @@ function bindEvents() {
     state.focusedNodeId = null;
   });
 
-  // Memory add
+  // Memory add & Outer-loop triggers (M1 / M4)
   $('#memory-form').addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const f = ev.target.elements;
@@ -710,6 +770,18 @@ function bindEvents() {
       body: { tier: f.tier.value, rule_text: f.rule_text.value },
     });
     f.rule_text.value = '';
+  });
+
+  $('#btn-run-m1').addEventListener('click', async () => {
+    const res = await api('/api/outer/m1/analyze', { method: 'POST', body: {} });
+    alert(`M1 旁路参谋完成：新增 ${res.submitted_count} 条 G-1 提案（跳过限流 ${res.skipped.length} 条）`);
+  });
+
+  $('#btn-run-m4').addEventListener('click', async () => {
+    const res = await api('/api/outer/m4/distill', { method: 'POST', body: {} });
+    alert(
+      `M4 自动定长蒸馏完成：更新 ${res.inserted.length} 条 Distilled 记忆（${res.used_chars}/${res.budget_chars} chars）`
+    );
   });
 
   // Terminal dock toggle & stdin
@@ -744,8 +816,10 @@ async function refreshSnapshot() {
   state.runs = snap.runs || [];
   state.artifacts = snap.artifacts || [];
   state.decisions = snap.decisions || [];
+  state.proposals = snap.proposals || [];
   state.memory_rules = snap.memory_rules || [];
   state.switches = snap.switches || {};
+  state.telemetry = snap.telemetry || null;
   state.available_clis = snap.available_clis || {};
   state.default_cwd = snap.default_cwd || '';
   renderAll();

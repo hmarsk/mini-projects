@@ -128,14 +128,22 @@
 
         <div class="tab-pane" id="pane-inbox">
           <div class="section-desc">
-            M2 人在环路网关：仅推送高杠杆边界裁决（待合入、冲突、等待输入）。驳回理由可一键 Pin 入 G-4。
+            M2 人在环路网关：集中审批 G-1 策略提案与运行边界裁决（待合入、冲突、等待输入）。驳回理由可一键 Pin 入 G-4。
           </div>
+          <h4 class="sub-heading">G-1 旁路参谋提案 (M1)</h4>
+          <div id="proposals-list" class="stack-list"></div>
+          <h4 class="sub-heading">运行态裁决事件 (G-2)</h4>
           <div id="decisions-list" class="stack-list"></div>
         </div>
 
         <div class="tab-pane" id="pane-memory">
           <div class="section-desc">
-            G-4 分层定长记忆：Pinned 硬约束永不被压缩；Distilled 软经验严格定长滚动。
+            G-4 分层定长记忆与外循环控制：Pinned 硬约束永不被压缩；Distilled 软经验由 M4 从成熟真值窗自动定长蒸馏。
+          </div>
+          <div id="telemetry-card" class="card-item" style="margin-bottom: 10px"></div>
+          <div class="card-item-actions" style="margin-bottom: 12px">
+            <button type="button" class="btn sm accent" id="btn-run-m1">运行 M1 旁路参谋</button>
+            <button type="button" class="btn sm primary" id="btn-run-m4">执行 M4 定长蒸馏</button>
           </div>
           <form id="memory-form" class="inline-form">
             <select name="tier">

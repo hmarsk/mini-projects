@@ -284,3 +284,99 @@ test('Upstream structured Artifact & G-4 Pinned Rule injection + Crash orphan re
     fs.rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test('Phase 2: M1 sidecar advisor (rate-limited G-1 proposals) + M4 fixed-length distillation', async () => {
+  const dataDir = makeTmpDir('aec-p2-');
+  const workDir = makeTmpDir('aec-p2-cwd-');
+  const app = createApp({ dataDir, defaultCwd: workDir });
+  await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+  const { port } = app.server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const codexNode = app.bus.createNode({ title: 'Codex Node', cli_type: 'codex', cwd: workDir });
+    const claudeNode = app.bus.createNode({ title: 'Claude Node', cli_type: 'claude', cwd: workDir });
+
+    // Seed mature window runs: codex 3/3 settled, claude 2 conflict + 1 failed, plus 2 unverified Running (Loss Mask = 0)
+    for (let i = 0; i < 3; i++) {
+      app.bus.createRun({ node_id: codexNode.id, cli_type: 'codex', status: RUN_STATUS.SETTLED });
+    }
+    app.bus.createRun({ node_id: claudeNode.id, cli_type: 'claude', status: RUN_STATUS.CONFLICT });
+    app.bus.createRun({ node_id: claudeNode.id, cli_type: 'claude', status: RUN_STATUS.CONFLICT });
+    app.bus.createRun({ node_id: claudeNode.id, cli_type: 'claude', status: RUN_STATUS.FAILED });
+    // Unverified runs must NOT count toward mature telemetry
+    app.bus.createRun({ node_id: claudeNode.id, cli_type: 'claude', status: RUN_STATUS.RUNNING });
+    app.bus.createRun({ node_id: claudeNode.id, cli_type: 'claude', status: RUN_STATUS.CANCELLED });
+
+    const telRes = await fetch(`${baseUrl}/api/telemetry`);
+    const tel = await telRes.json();
+    assert.equal(tel.total_mature, 6, 'Running/Cancelled runs must have Loss Mask = 0');
+    assert.equal(tel.conflict, 2);
+    assert.equal(tel.by_cli.codex.settled_rate, 1);
+    assert.equal(tel.by_cli.claude.settled_rate, 0);
+
+    // 1. Trigger M1 advisor via HTTP -> should propose concurrency step-down + routing attribution
+    const m1Res = await fetch(`${baseUrl}/api/outer/m1/analyze`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    const m1 = await m1Res.json();
+    assert.ok(m1.submitted_count >= 2);
+    const switchProp = m1.submitted.find((p) => p.switch_key === 'max_concurrent_runs');
+    assert.ok(switchProp, 'M1 should propose stepping down max_concurrent_runs');
+    assert.equal(switchProp.proposed_value, 2);
+
+    // Re-running M1 immediately must be rate-limited (0 new duplicate proposals)
+    const m1Dup = await (
+      await fetch(`${baseUrl}/api/outer/m1/analyze`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      })
+    ).json();
+    assert.equal(m1Dup.submitted_count, 0);
+
+    // 2. Approve switch proposal -> hot-updates Bus G switch immediately
+    const approveRes = await fetch(`${baseUrl}/api/proposals/${switchProp.id}/resolve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'approved' }),
+    });
+    assert.equal(approveRes.status, 200);
+    assert.equal(app.bus.getSwitches().max_concurrent_runs.value, 2);
+
+    // Reject routing proposal with reason & pin rule
+    const routeProp = m1.submitted.find((p) => p.kind === 'cli_routing');
+    assert.ok(routeProp);
+    await fetch(`${baseUrl}/api/proposals/${routeProp.id}/resolve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        status: 'rejected',
+        reason: 'KEEP_CLAUDE_FOR_UI_COPY',
+        pin_rule: true,
+      }),
+    });
+
+    // 3. Trigger M4 distiller -> populates Distilled tier, preserves Pinned, writes .canvas-memory.md
+    const m4Res = await fetch(`${baseUrl}/api/outer/m4/distill`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    const m4 = await m4Res.json();
+    assert.ok(m4.inserted.length >= 2);
+    assert.ok(m4.used_chars <= MAX_DISTILLED_MEMORY_CHARS);
+    assert.ok(fs.existsSync(m4.snapshot_path));
+
+    const snapMd = fs.readFileSync(m4.snapshot_path, 'utf8');
+    assert.match(snapMd, /KEEP_CLAUDE_FOR_UI_COPY/);
+    assert.match(snapMd, /CODEX/);
+    assert.match(snapMd, /CLAUDE/);
+  } finally {
+    await app.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});

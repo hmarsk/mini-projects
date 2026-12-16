@@ -6,6 +6,8 @@ import { StrategyBusG } from './bus.mjs';
 import { detectAvailableClis } from './adapters.mjs';
 import { RunExecutor } from './executor.mjs';
 import { SerialMergeQueue } from './merge-queue.mjs';
+import { SidecarAdvisorM1 } from './advisor-m1.mjs';
+import { CognitionDistillerM4 } from './distiller-m4.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '../public');
@@ -74,6 +76,8 @@ export function createApp({ dataDir, defaultCwd } = {}) {
   const bus = new StrategyBusG(dbPath);
   const executor = new RunExecutor({ bus, dataDir: resolvedDataDir, defaultCwd: resolvedDefaultCwd });
   const mergeQueue = new SerialMergeQueue({ bus, defaultCwd: resolvedDefaultCwd });
+  const advisor = new SidecarAdvisorM1({ bus });
+  const distiller = new CognitionDistillerM4({ bus, dataDir: resolvedDataDir });
   const recoveredOrphans = executor.recoverOrphans();
   const availableClis = detectAvailableClis();
 
@@ -267,6 +271,55 @@ export function createApp({ dataDir, defaultCwd } = {}) {
         return sendJson(res, 200, updated);
       }
 
+      // Phase 2: Mature Telemetry, M1 Sidecar Advisor, G-1 Proposals, M4 Distiller
+      if (method === 'GET' && pathname === '/api/telemetry') {
+        return sendJson(res, 200, bus.getMatureTelemetry());
+      }
+      if (method === 'POST' && pathname === '/api/outer/m1/analyze') {
+        const body = await readJsonBody(req);
+        let windowRuns;
+        if (body.window_runs !== undefined) {
+          const n = Number(body.window_runs);
+          if (!Number.isInteger(n) || n < 1 || n > 500) {
+            return sendJson(res, 400, { error: 'window_runs must be an integer between 1 and 500' });
+          }
+          windowRuns = n;
+        }
+        let staleRuleAgeDays;
+        if (body.stale_rule_age_days !== undefined) {
+          const d = Number(body.stale_rule_age_days);
+          if (!Number.isFinite(d) || d < 0 || d > 3650) {
+            return sendJson(res, 400, { error: 'stale_rule_age_days must be between 0 and 3650' });
+          }
+          staleRuleAgeDays = d;
+        }
+        const out = advisor.analyze({ windowRuns, staleRuleAgeDays });
+        return sendJson(res, 200, out);
+      }
+      if (method === 'POST' && pathname === '/api/outer/m4/distill') {
+        const body = await readJsonBody(req);
+        let windowRuns;
+        if (body.window_runs !== undefined) {
+          const n = Number(body.window_runs);
+          if (!Number.isInteger(n) || n < 1 || n > 500) {
+            return sendJson(res, 400, { error: 'window_runs must be an integer between 1 and 500' });
+          }
+          windowRuns = n;
+        }
+        const out = distiller.distill({ windowRuns });
+        return sendJson(res, 200, out);
+      }
+      const propResolveMatch = pathname.match(/^\/api\/proposals\/([^/]+)\/resolve$/);
+      if (propResolveMatch && method === 'POST') {
+        const body = await readJsonBody(req);
+        const out = bus.resolveProposal(propResolveMatch[1], {
+          status: body.status,
+          reason: body.reason || '',
+          pinRule: Boolean(body.pin_rule),
+        });
+        return out ? sendJson(res, 200, out) : sendJson(res, 404, { error: 'Proposal not found' });
+      }
+
       // Static frontend
       if (method === 'GET' && serveStatic(res, pathname)) {
         return;
@@ -293,7 +346,7 @@ export function createApp({ dataDir, defaultCwd } = {}) {
       });
     });
 
-  return { server, bus, executor, mergeQueue, close };
+  return { server, bus, executor, mergeQueue, advisor, distiller, close };
 }
 
 // Direct CLI entrypoint

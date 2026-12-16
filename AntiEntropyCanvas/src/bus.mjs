@@ -193,6 +193,21 @@ export class StrategyBusG extends EventEmitter {
         description TEXT NOT NULL DEFAULT '',
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS proposals (
+        id TEXT PRIMARY KEY,
+        fingerprint TEXT NOT NULL,
+        kind TEXT NOT NULL,            -- switch_tuning | cli_routing | rule_pruning
+        title TEXT NOT NULL,
+        rationale TEXT NOT NULL,
+        switch_key TEXT,
+        proposed_value_json TEXT,
+        evidence_json TEXT NOT NULL DEFAULT '{}',
+        status TEXT NOT NULL DEFAULT 'pending', -- pending | approved | rejected
+        reason TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        resolved_at TEXT
+      );
     `);
 
     const setMeta = this.db.prepare(
@@ -240,6 +255,19 @@ export class StrategyBusG extends EventEmitter {
   }
 
   setSwitch(key, value) {
+    const k = String(key || '').trim();
+    if (!k) throw new Error('Switch key is required');
+    if (['max_concurrent_runs', 'lru_terminal_budget', 'stale_node_hours'].includes(k)) {
+      const n = Number(value);
+      if (!Number.isInteger(n) || n < 1 || n > 1000) {
+        throw new Error(`Switch ${k} must be an integer between 1 and 1000`);
+      }
+      value = n;
+    } else if (['enforce_worktree_isolation', 'auto_verify_on_merge'].includes(k)) {
+      if (typeof value !== 'boolean') {
+        throw new Error(`Switch ${k} must be a boolean`);
+      }
+    }
     const ts = nowIso();
     this.db
       .prepare(
@@ -247,7 +275,7 @@ export class StrategyBusG extends EventEmitter {
          VALUES (?, ?, COALESCE((SELECT description FROM switches WHERE key = ?), ''), ?)
          ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
       )
-      .run(key, JSON.stringify(value), key, ts);
+      .run(k, JSON.stringify(value), k, ts);
     const sw = this.getSwitches();
     this._emitChange('switches.updated', sw);
     return sw;
@@ -815,6 +843,243 @@ export class StrategyBusG extends EventEmitter {
     for (const id of ruleIds) stmt.run(ts, id);
   }
 
+  /**
+   * Atomically replace Distilled layer rules while strictly preserving Pinned rules.
+   * Enforces MAX_DISTILLED_MEMORY_CHARS hard budget inside a single SQLite transaction.
+   */
+  replaceDistilledRules(ruleTexts) {
+    const cleanList = [...new Set((ruleTexts || []).map((t) => String(t || '').trim()).filter(Boolean))];
+    const ts = nowIso();
+    const inserted = [];
+    let usedChars = 0;
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare("UPDATE memory_rules SET active = 0 WHERE tier = 'distilled' AND active = 1").run();
+      const insertStmt = this.db.prepare(
+        `INSERT INTO memory_rules (id, tier, rule_text, source_decision_id, hit_count, active, created_at)
+         VALUES (?, 'distilled', ?, NULL, 0, 1, ?)`
+      );
+
+      for (const text of cleanList) {
+        if (usedChars + text.length > MAX_DISTILLED_MEMORY_CHARS) break;
+        const id = genId('mem');
+        insertStmt.run(id, text, ts);
+        usedChars += text.length;
+        inserted.push({ id, tier: 'distilled', rule_text: text, active: true, created_at: ts });
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+
+    this._emitChange('memory.updated', this.listMemoryRules());
+    return { inserted, used_chars: usedChars, budget_chars: MAX_DISTILLED_MEMORY_CHARS };
+  }
+
+  // ---------- G-1 Strategy Proposals (Rate-Limited by Fingerprint) ----------
+  createProposal(input, { rejectCooldownMs = 7 * 24 * 3600 * 1000 } = {}) {
+    const fingerprint = String(input.fingerprint || '').trim();
+    if (!fingerprint) throw new Error('Proposal fingerprint is required');
+
+    // Rate-limit: skip if an identical proposal is already pending
+    const pending = this.db
+      .prepare("SELECT id FROM proposals WHERE fingerprint = ? AND status = 'pending' LIMIT 1")
+      .get(fingerprint);
+    if (pending) return { created: false, reason: 'duplicate_pending', id: pending.id };
+
+    // Rate-limit: respect cooldown if user recently rejected this fingerprint
+    const recentReject = this.db
+      .prepare(
+        "SELECT id, resolved_at FROM proposals WHERE fingerprint = ? AND status = 'rejected' ORDER BY resolved_at DESC LIMIT 1"
+      )
+      .get(fingerprint);
+    if (recentReject?.resolved_at) {
+      const age = Date.now() - Date.parse(recentReject.resolved_at);
+      if (Number.isFinite(age) && age < rejectCooldownMs) {
+        return { created: false, reason: 'rejected_cooldown', id: recentReject.id };
+      }
+    }
+
+    const id = genId('prop');
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO proposals (
+          id, fingerprint, kind, title, rationale, switch_key, proposed_value_json,
+          evidence_json, status, reason, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', ?)`
+      )
+      .run(
+        id,
+        fingerprint,
+        String(input.kind || 'switch_tuning'),
+        String(input.title || 'Strategy Proposal'),
+        String(input.rationale || ''),
+        input.switch_key || null,
+        input.proposed_value !== undefined ? JSON.stringify(input.proposed_value) : null,
+        JSON.stringify(input.evidence || {}),
+        ts
+      );
+
+    const proposal = this._hydrateProposal(
+      this.db.prepare('SELECT * FROM proposals WHERE id = ?').get(id)
+    );
+    this._emitChange('proposal.created', proposal);
+    return { created: true, proposal };
+  }
+
+  _hydrateProposal(row) {
+    if (!row) return null;
+    return {
+      ...row,
+      proposed_value:
+        row.proposed_value_json !== null && row.proposed_value_json !== undefined
+          ? JSON.parse(row.proposed_value_json)
+          : undefined,
+      evidence: JSON.parse(row.evidence_json || '{}'),
+    };
+  }
+
+  listProposals(status = null) {
+    const rows = status
+      ? this.db
+          .prepare('SELECT * FROM proposals WHERE status = ? ORDER BY created_at DESC LIMIT 60')
+          .all(status)
+      : this.db.prepare('SELECT * FROM proposals ORDER BY created_at DESC LIMIT 60').all();
+    return rows.map((r) => this._hydrateProposal(r));
+  }
+
+  resolveProposal(id, { status, reason = '', pinRule = false }) {
+    if (!['approved', 'rejected'].includes(status)) {
+      throw new Error('Proposal status must be approved or rejected');
+    }
+    const reasonStr = String(reason ?? '');
+    const existing = this._hydrateProposal(
+      this.db.prepare('SELECT * FROM proposals WHERE id = ?').get(id)
+    );
+    if (!existing) return null;
+    if (existing.status !== 'pending') {
+      throw new Error(`Proposal ${id} is already ${existing.status}`);
+    }
+
+    const ts = nowIso();
+    let appliedSwitch = null;
+    let prunedRuleId = null;
+    let pinnedRule = null;
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db
+        .prepare('UPDATE proposals SET status = ?, reason = ?, resolved_at = ? WHERE id = ?')
+        .run(status, reasonStr, ts, id);
+
+      if (status === 'approved') {
+        if (existing.switch_key && existing.proposed_value !== undefined) {
+          appliedSwitch = this.setSwitch(existing.switch_key, existing.proposed_value);
+        }
+        if (existing.kind === 'rule_pruning' && existing.evidence?.rule_id) {
+          this.toggleMemoryRule(existing.evidence.rule_id, false);
+          prunedRuleId = existing.evidence.rule_id;
+        }
+      } else if (status === 'rejected' && reasonStr.trim() && pinRule) {
+        pinnedRule = this.addMemoryRule({
+          tier: 'pinned',
+          rule_text: reasonStr.trim(),
+          source_decision_id: id,
+        });
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+
+    const updated = this._hydrateProposal(
+      this.db.prepare('SELECT * FROM proposals WHERE id = ?').get(id)
+    );
+    this._emitChange('proposal.resolved', {
+      proposal: updated,
+      applied_switch: appliedSwitch,
+      pruned_rule_id: prunedRuleId,
+      pinned_rule: pinnedRule,
+    });
+    return {
+      proposal: updated,
+      applied_switch: appliedSwitch,
+      pruned_rule_id: prunedRuleId,
+      pinned_rule: pinnedRule,
+    };
+  }
+
+  // ---------- Mature-Window Telemetry (Truth Hygiene: Loss Mask = 0 for unverified) ----------
+  getMatureTelemetry({ windowRuns = 50 } = {}) {
+    const parsedWindow = Number(windowRuns);
+    const safeWindow = Number.isFinite(parsedWindow)
+      ? Math.max(1, Math.min(500, Math.trunc(parsedWindow)))
+      : 50;
+    const matureRows = this.db
+      .prepare(
+        `SELECT * FROM runs
+         WHERE status IN (?, ?, ?)
+         ORDER BY started_at DESC
+         LIMIT ?`
+      )
+      .all(RUN_STATUS.SETTLED, RUN_STATUS.FAILED, RUN_STATUS.CONFLICT, safeWindow);
+
+    const byCli = {};
+    let settled = 0;
+    let failed = 0;
+    let conflict = 0;
+
+    for (const r of matureRows) {
+      if (!byCli[r.cli_type]) {
+        byCli[r.cli_type] = { total: 0, settled: 0, failed: 0, conflict: 0, settled_rate: 0 };
+      }
+      const bucket = byCli[r.cli_type];
+      bucket.total++;
+      if (r.status === RUN_STATUS.SETTLED) {
+        settled++;
+        bucket.settled++;
+      } else if (r.status === RUN_STATUS.CONFLICT) {
+        conflict++;
+        bucket.conflict++;
+      } else {
+        failed++;
+        bucket.failed++;
+      }
+    }
+
+    for (const b of Object.values(byCli)) {
+      b.settled_rate = b.total > 0 ? Number((b.settled / b.total).toFixed(3)) : 0;
+    }
+
+    const total = matureRows.length;
+    const activeRules = this.listMemoryRules({ activeOnly: true });
+    const distilledChars = activeRules
+      .filter((r) => r.tier === 'distilled')
+      .reduce((s, r) => s + r.rule_text.length, 0);
+    const pinnedCount = activeRules.filter((r) => r.tier === 'pinned').length;
+    const pendingProposals = this.listProposals('pending').length;
+
+    return {
+      window_runs: windowRuns,
+      total_mature: total,
+      settled,
+      failed,
+      conflict,
+      settled_rate: total > 0 ? Number((settled / total).toFixed(3)) : 0,
+      conflict_rate: total > 0 ? Number((conflict / total).toFixed(3)) : 0,
+      by_cli: byCli,
+      g4_pinned_count: pinnedCount,
+      g4_distilled_chars: distilledChars,
+      g4_distilled_budget: MAX_DISTILLED_MEMORY_CHARS,
+      pending_proposals: pendingProposals,
+      ts: nowIso(),
+    };
+  }
+
   // ---------- Full Projection Snapshot ----------
   getSnapshot() {
     return {
@@ -824,8 +1089,10 @@ export class StrategyBusG extends EventEmitter {
       runs: this.listRuns(60),
       artifacts: this.listArtifacts(60),
       decisions: this.listDecisions(),
+      proposals: this.listProposals(),
       memory_rules: this.listMemoryRules(),
       switches: this.getSwitches(),
+      telemetry: this.getMatureTelemetry(),
       ts: nowIso(),
     };
   }
