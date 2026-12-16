@@ -82,7 +82,7 @@ export function createApp({ dataDir, defaultCwd } = {}) {
   const verifier = new DenoisedVerifierM3({ bus });
   const distiller = new CognitionDistillerM4({ bus, dataDir: resolvedDataDir });
   const recoveredOrphans = executor.recoverOrphans();
-  const availableClis = detectAvailableClis();
+  const availableClis = detectAvailableClis({ dataDir: resolvedDataDir });
   const autopilot = new Autopilot({
     bus,
     executor,

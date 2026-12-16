@@ -327,6 +327,9 @@ export class RunExecutor extends EventEmitter {
         cliType: node.cli_type,
         command: node.command,
         prompt: compactContext || node.prompt,
+        contextFile,
+        cwd: execCwd,
+        dataDir: this.dataDir,
       });
 
       this._appendLog(

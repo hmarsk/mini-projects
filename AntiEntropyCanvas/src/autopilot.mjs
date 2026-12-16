@@ -19,9 +19,10 @@ function detectVerifyCommand(cwd) {
 
 function choosePrimaryCli(availableClis, preferredCli) {
   if (preferredCli && preferredCli !== 'auto') return preferredCli;
-  for (const id of ['agy', 'codex', 'claude']) {
-    if (availableClis?.[id]?.available) return id;
-  }
+  const sorted = Object.values(availableClis || {})
+    .filter((c) => c.available && !c.builtin_shell && c.id !== 'shell')
+    .sort((a, b) => Number(b.priority || 0) - Number(a.priority || 0));
+  if (sorted.length > 0) return sorted[0].id;
   return 'shell';
 }
 

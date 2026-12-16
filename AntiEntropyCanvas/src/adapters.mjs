@@ -1,8 +1,22 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 
 const IS_WIN = process.platform === 'win32';
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DEFAULT_PROVIDERS_FILE = path.resolve(__dirname, '../cli-providers.json');
+
+const FALLBACK_PROVIDERS = [
+  { id: 'agy', label: 'AGY CLI', binary: 'agy', args: ['-p', '{{prompt}}'], priority: 100 },
+  { id: 'codex', label: 'Codex CLI', binary: 'codex', args: ['exec', '{{prompt}}'], priority: 90 },
+  { id: 'claude', label: 'Claude Code', binary: 'claude', args: ['-p', '{{prompt}}'], priority: 80 },
+  { id: 'shell', label: 'Shell / Test Runner', binary: 'shell', builtin_shell: true, priority: 10 },
+];
 
 function detectCommandAll(bin) {
+  if (!bin) return [];
+  if (path.isAbsolute(bin) && fs.existsSync(bin)) return [bin];
   try {
     const checker = IS_WIN ? 'where.exe' : 'which';
     const out = execFileSync(checker, [bin], {
@@ -19,7 +33,6 @@ function detectCommandAll(bin) {
 function detectCommand(bin) {
   const all = detectCommandAll(bin);
   if (IS_WIN) {
-    // Prefer direct .exe or .ps1 over .cmd to avoid cmd.exe shell parsing
     return (
       all.find((p) => /\.exe$/i.test(p)) ||
       all.find((p) => /\.ps1$/i.test(p)) ||
@@ -30,36 +43,63 @@ function detectCommand(bin) {
   return all[0] || null;
 }
 
-export function detectAvailableClis() {
-  const agyBin = detectCommand('agy');
-  const codexBin = detectCommand('codex');
-  const claudeBin = detectCommand('claude');
-  return {
-    agy: {
-      id: 'agy',
-      label: 'AGY CLI',
-      binary: agyBin,
-      available: Boolean(agyBin),
-    },
-    codex: {
-      id: 'codex',
-      label: 'Codex CLI',
-      binary: codexBin,
-      available: Boolean(codexBin),
-    },
-    claude: {
-      id: 'claude',
-      label: 'Claude Code',
-      binary: claudeBin,
-      available: Boolean(claudeBin),
-    },
-    shell: {
-      id: 'shell',
-      label: 'Shell / Test Runner',
-      binary: IS_WIN ? 'powershell.exe' : process.env.SHELL || '/bin/sh',
-      available: true,
-    },
-  };
+function readProvidersFromFile(filePath) {
+  if (!filePath || !fs.existsSync(filePath)) return [];
+  try {
+    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (!Array.isArray(raw?.providers)) return [];
+    return raw.providers.filter((p) => p && typeof p.id === 'string' && p.id.trim());
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Load declarative CLI providers from cli-providers.json + optional user override data/cli-providers.json.
+ */
+export function loadCliProviders({ dataDir = null } = {}) {
+  const map = new Map();
+  const baseList = readProvidersFromFile(DEFAULT_PROVIDERS_FILE);
+  const seed = baseList.length > 0 ? baseList : FALLBACK_PROVIDERS;
+  for (const p of seed) map.set(p.id.trim(), { ...p, id: p.id.trim() });
+
+  if (dataDir) {
+    const localFile = path.join(dataDir, 'cli-providers.json');
+    for (const p of readProvidersFromFile(localFile)) {
+      map.set(p.id.trim(), { ...p, id: p.id.trim() });
+    }
+  }
+
+  return [...map.values()].sort((a, b) => Number(b.priority || 0) - Number(a.priority || 0));
+}
+
+export function detectAvailableClis({ dataDir = null } = {}) {
+  const providers = loadCliProviders({ dataDir });
+  const result = {};
+  for (const p of providers) {
+    if (p.builtin_shell || p.id === 'shell') {
+      result[p.id] = {
+        id: p.id,
+        label: p.label || 'Shell / Test Runner',
+        binary: IS_WIN ? 'powershell.exe' : process.env.SHELL || '/bin/sh',
+        available: true,
+        priority: Number(p.priority || 10),
+        builtin_shell: true,
+      };
+      continue;
+    }
+    const resolved = detectCommand(p.binary || p.id);
+    result[p.id] = {
+      id: p.id,
+      label: p.label || p.id.toUpperCase(),
+      binary: resolved,
+      configured_binary: p.binary || p.id,
+      args: Array.isArray(p.args) ? p.args : ['{{prompt}}'],
+      available: Boolean(resolved),
+      priority: Number(p.priority || 50),
+    };
+  }
+  return result;
 }
 
 /**
@@ -115,7 +155,7 @@ export function buildCompactContext({ node, upstreamArtifacts, memoryRules }) {
 }
 
 /**
- * Resolve spawn specification for each supported CLI executor.
+ * Resolve spawn specification for any configured CLI executor.
  * Always disables shell:true for AI CLIs to prevent command injection from upstream artifacts.
  */
 function buildDirectCliSpec(binName, args) {
@@ -134,10 +174,20 @@ function buildDirectCliSpec(binName, args) {
   };
 }
 
-export function buildSpawnSpec({ cliType, command, prompt }) {
+export function buildSpawnSpec({
+  cliType,
+  command,
+  prompt,
+  contextFile = '',
+  cwd = '',
+  dataDir = null,
+}) {
   const customCmd = String(command || '').trim();
   if (cliType === 'shell' || customCmd) {
-    const cmdLine = customCmd || prompt || (IS_WIN ? 'Write-Output "Shell node ready"' : 'echo "Shell node ready"');
+    const cmdLine =
+      customCmd ||
+      prompt ||
+      (IS_WIN ? 'Write-Output "Shell node ready"' : 'echo "Shell node ready"');
     if (IS_WIN) {
       return {
         file: 'powershell.exe',
@@ -152,16 +202,24 @@ export function buildSpawnSpec({ cliType, command, prompt }) {
     };
   }
 
-  const safePrompt = prompt || 'Inspect repository and report concise status.';
-  if (cliType === 'agy' || cliType === 'gemini') {
-    return buildDirectCliSpec('agy', ['-p', safePrompt]);
-  }
-  if (cliType === 'codex') {
-    return buildDirectCliSpec('codex', ['exec', safePrompt]);
-  }
-  if (cliType === 'claude') {
-    return buildDirectCliSpec('claude', ['-p', safePrompt]);
+  // Backward-compatible alias: legacy "gemini" nodes map to "agy"
+  const normalizedType = cliType === 'gemini' ? 'agy' : cliType;
+  const providers = loadCliProviders({ dataDir });
+  const provider = providers.find((p) => p.id === normalizedType);
+  if (!provider) {
+    throw new Error(
+      `Unsupported cliType: ${cliType}. Add it to cli-providers.json or data/cli-providers.json.`
+    );
   }
 
-  throw new Error(`Unsupported cliType: ${cliType}`);
+  const safePrompt = prompt || 'Inspect repository and report concise status.';
+  const templateArgs = Array.isArray(provider.args) ? provider.args : ['{{prompt}}'];
+  const renderedArgs = templateArgs.map((arg) =>
+    String(arg)
+      .replaceAll('{{prompt}}', safePrompt)
+      .replaceAll('{{context_file}}', contextFile)
+      .replaceAll('{{cwd}}', cwd)
+  );
+
+  return buildDirectCliSpec(provider.binary || provider.id, renderedArgs);
 }

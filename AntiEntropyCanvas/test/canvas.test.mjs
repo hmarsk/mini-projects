@@ -13,7 +13,7 @@ import {
 import { RunExecutor } from '../src/executor.mjs';
 import { SerialMergeQueue } from '../src/merge-queue.mjs';
 import { createApp } from '../src/server.mjs';
-import { buildSpawnSpec } from '../src/adapters.mjs';
+import { buildSpawnSpec, loadCliProviders } from '../src/adapters.mjs';
 
 const IS_WIN = process.platform === 'win32';
 
@@ -591,6 +591,33 @@ test('First-Principles Autopilot: One-line /api/launch auto-executes, auto-merge
     assert.equal(app.bus.getNode(workerNode.id).status, RUN_STATUS.SETTLED);
     assert.equal(app.bus.getNode(verifyNode.id).status, RUN_STATUS.SETTLED);
     assert.ok(fs.existsSync(path.join(repoDir, 'hello.txt')), 'Worker change must be auto-merged to main');
+
+    // Custom CLI provider loaded from data/cli-providers.json works without code changes
+    fs.writeFileSync(
+      path.join(dataDir, 'cli-providers.json'),
+      JSON.stringify({
+        providers: [
+          {
+            id: 'qwen-custom',
+            label: 'Qwen Custom',
+            binary: 'qwen',
+            args: ['--non-interactive', '{{prompt}}', '--ctx', '{{context_file}}'],
+            priority: 120,
+          },
+        ],
+      }),
+      'utf8'
+    );
+    const loaded = loadCliProviders({ dataDir });
+    assert.equal(loaded[0].id, 'qwen-custom');
+    const customSpec = buildSpawnSpec({
+      cliType: 'qwen-custom',
+      prompt: 'fix bug',
+      contextFile: '/tmp/ctx.md',
+      dataDir,
+    });
+    assert.equal(customSpec.useShell, false);
+    assert.deepEqual(customSpec.args, ['--non-interactive', 'fix bug', '--ctx', '/tmp/ctx.md']);
 
     // Wait briefly for debounced background RSI to silently distill .canvas-memory.md
     await new Promise((r) => setTimeout(r, 500));

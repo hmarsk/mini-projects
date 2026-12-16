@@ -63,7 +63,40 @@ npm start
 
 ---
 
-## 5. 延伸阅读与测试验证
+## 5. 接入任意其他 CLI（零代码配置 / 让 AI 帮你配）
+
+系统通过声明式配置文件 **[`cli-providers.json`](../cli-providers.json)**（以及不纳入 Git 追踪的个人本地覆盖文件 `data/cli-providers.json`）动态驱动所有 CLI 引擎。前后端无需改任何代码，新增配置后重启 `npm start` 即可自动探测并出现在画布下拉框与菜单中。
+
+### 配置格式
+在 `cli-providers.json` 或 `data/cli-providers.json` 的 `providers` 数组中追加一条即可：
+
+```json
+{
+  "providers": [
+    {
+      "id": "qwen",
+      "label": "Qwen Code",
+      "binary": "qwen",
+      "args": ["-p", "{{prompt}}"],
+      "priority": 75
+    }
+  ]
+}
+```
+
+- `id`：唯一英文标识（如 `qwen`、`kimi`、`goose`、`cursor-agent`）。
+- `label`：前端显示的引擎名称。
+- `binary`：终端命令名或绝对路径（系统自动用 `where.exe` / `which` 探测，且强制禁用 `shell: true` 防命令注入）。
+- `args`：参数数组，支持占位符 `{{prompt}}`（已拼装上游结构化摘要与团队硬规矩）、`{{context_file}}`（上下文文件路径）、`{{cwd}}`（当前工作目录）。
+- `priority`：数字越大，在「自动选择 CLI」模式下优先级越高。
+
+### 一键让 AI 帮你自动配置（直接复制给你的 AI 助手）
+
+> 帮我检查本机已安装的 `<某某 CLI>` 命令行名称和它的非交互单次执行参数（`--help`），然后把它按规范添加到 `AntiEntropyCanvas/data/cli-providers.json`（格式参考 `AntiEntropyCanvas/cli-providers.json`）。
+
+---
+
+## 6. 延伸阅读与测试验证
 
 - 运行端到端自动化验证（覆盖总线契约、并发 Worktree 隔离、串行合入回滚、外循环 `M1/M3/M4` 与 `Autopilot` 一句话闭环）：
   ```bash

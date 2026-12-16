@@ -1,0 +1,47 @@
+{
+  "$schema_note": "Declare any CLI executor here (or override locally in data/cli-providers.json). Supported placeholders in args: {{prompt}}, {{context_file}}, {{cwd}}.",
+  "providers": [
+    {
+      "id": "agy",
+      "label": "AGY CLI",
+      "binary": "agy",
+      "args": ["-p", "{{prompt}}"],
+      "priority": 100
+    },
+    {
+      "id": "codex",
+      "label": "Codex CLI",
+      "binary": "codex",
+      "args": ["exec", "{{prompt}}"],
+      "priority": 90
+    },
+    {
+      "id": "claude",
+      "label": "Claude Code",
+      "binary": "claude",
+      "args": ["-p", "{{prompt}}"],
+      "priority": 80
+    },
+    {
+      "id": "opencode",
+      "label": "OpenCode",
+      "binary": "opencode",
+      "args": ["run", "{{prompt}}"],
+      "priority": 70
+    },
+    {
+      "id": "aider",
+      "label": "Aider",
+      "binary": "aider",
+      "args": ["--message", "{{prompt}}", "--yes-always"],
+      "priority": 60
+    },
+    {
+      "id": "shell",
+      "label": "Shell / Test Runner",
+      "binary": "shell",
+      "builtin_shell": true,
+      "priority": 10
+    }
+  ]
+}

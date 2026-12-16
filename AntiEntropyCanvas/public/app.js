@@ -236,13 +236,73 @@ function resolveAnchorNode(nodeId) {
 }
 
 function renderCliPills() {
+  const clis = Object.values(state.available_clis);
+
+  // 1. Status badges in "More" menu
   const el = $('#cli-pills');
   el.innerHTML = '';
-  for (const cli of Object.values(state.available_clis)) {
+  for (const cli of clis) {
     const span = document.createElement('span');
     span.className = `badge ${cli.available ? 'ok' : 'muted'}`;
     span.textContent = `${cli.label}${cli.available ? ' ✓' : ''}`;
     el.appendChild(span);
+  }
+
+  // 2. Dynamic Spotlight CLI selector
+  const launchSel = $('#launch-cli');
+  if (launchSel && clis.length > 0) {
+    const prev = launchSel.value || 'auto';
+    launchSel.innerHTML = '<option value="auto">自动选择 CLI</option>';
+    for (const cli of clis) {
+      const opt = document.createElement('option');
+      opt.value = cli.id;
+      opt.textContent = cli.available ? cli.label : `${cli.label} (未安装)`;
+      launchSel.appendChild(opt);
+    }
+    if ([...launchSel.options].some((o) => o.value === prev)) launchSel.value = prev;
+  }
+
+  // 3. Dynamic Inspector CLI selector
+  const inspSel = $('#inspector-form')?.elements?.cli_type;
+  if (inspSel && clis.length > 0) {
+    const prev = inspSel.value;
+    inspSel.innerHTML = '';
+    for (const cli of clis) {
+      const opt = document.createElement('option');
+      opt.value = cli.id;
+      opt.textContent = cli.label;
+      inspSel.appendChild(opt);
+    }
+    if (prev && [...inspSel.options].some((o) => o.value === prev)) inspSel.value = prev;
+  }
+
+  // 4. Dynamic "More -> Add node" items
+  const addWrap = $('#menu-add-clis');
+  if (addWrap) {
+    addWrap.innerHTML = '';
+    for (const cli of clis) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'menu-item';
+      btn.textContent = `+ 添加 ${cli.label} 节点`;
+      btn.onclick = async () => {
+        $('#more-menu').classList.add('hidden');
+        const offset = visibleNodes().length * 36;
+        const node = await api('/api/nodes', {
+          method: 'POST',
+          body: {
+            type: 'cli',
+            title: `${cli.label} 任务 #${state.nodes.length + 1}`,
+            cli_type: cli.id,
+            cwd: $('#launch-cwd').value.trim() || state.default_cwd,
+            x: Math.round((160 - state.panX) / state.zoom + (offset % 240)),
+            y: Math.round((140 - state.panY) / state.zoom + (offset % 180)),
+          },
+        });
+        selectNode(node.id, false, true);
+      };
+      addWrap.appendChild(btn);
+    }
   }
 }
 
@@ -938,27 +998,7 @@ function bindEvents() {
     if (!e.target.closest('.menu-wrap')) $('#more-menu').classList.add('hidden');
   });
 
-  // Manual node creation inside "More" menu
-  document.querySelectorAll('[data-add-cli]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      $('#more-menu').classList.add('hidden');
-      const cliType = btn.dataset.addCli;
-      const offset = visibleNodes().length * 36;
-      const node = await api('/api/nodes', {
-        method: 'POST',
-        body: {
-          type: 'cli',
-          title: `${cliType.toUpperCase()} 任务 #${state.nodes.length + 1}`,
-          cli_type: cliType,
-          cwd: $('#launch-cwd').value.trim() || state.default_cwd,
-          x: Math.round((160 - state.panX) / state.zoom + (offset % 240)),
-          y: Math.round((140 - state.panY) / state.zoom + (offset % 180)),
-        },
-      });
-      selectNode(node.id, false, true);
-    });
-  });
-
+  // Collapse capsule inside "More" menu
   $('#btn-collapse').addEventListener('click', async () => {
     $('#more-menu').classList.add('hidden');
     const ids = [...state.selectedIds];
