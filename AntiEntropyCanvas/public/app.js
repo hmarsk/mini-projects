@@ -13,21 +13,35 @@ const state = {
   available_clis: {},
   default_cwd: '',
 
-  // Canvas viewport transform
   panX: 40,
   panY: 40,
   zoom: 1,
 
-  // Selection & interaction
   selectedIds: new Set(),
   focusedNodeId: null,
+  activeDrawer: null, // null | 'inspector' | 'inbox' | 'rules'
   connectMode: false,
   connectSourceId: null,
 
-  // LRU Terminal Pool (budget from switch, default 4)
-  lruPool: new Map(), // runId -> { runId, nodeTitle, el, content }
+  lruPool: new Map(),
   activeTerminalRunId: null,
   terminalOpenSeq: 0,
+};
+
+const STATUS_LABELS = {
+  Idle: '待开始',
+  Queued: '排队中',
+  Provisioning: '准备隔离环境',
+  Running: '执行中',
+  WaitingInput: '等待输入',
+  Verifying: '自动验收中',
+  ReadyToMerge: '待合入',
+  Merging: '合入中',
+  Settled: '已完成',
+  Conflict: '有冲突',
+  Failed: '未通过',
+  Cancelled: '已停止',
+  Interrupted: '已中断',
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -43,7 +57,7 @@ function showToast(message, tone = 'ok') {
     el.style.opacity = '0';
     el.style.transition = 'opacity 0.2s ease';
     setTimeout(() => el.remove(), 220);
-  }, 3600);
+  }, 3400);
 }
 
 async function api(path, opts = {}) {
@@ -53,9 +67,7 @@ async function api(path, opts = {}) {
     body: opts.body ? JSON.stringify(opts.body) : undefined,
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data.error || `HTTP ${res.status}`);
-  }
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
   return data;
 }
 
@@ -80,20 +92,31 @@ function applyTransform() {
   const tier = getZoomTier(state.zoom);
   viewport.dataset.zoomTier = tier;
   $('#zoom-pct').textContent = `${Math.round(state.zoom * 100)}%`;
-  const labels = {
-    macro: '远景 · 健康灯',
-    mid: '中景 · Artifact',
-    micro: '近景 · 终端交互',
-  };
+  const labels = { macro: '全局健康灯', mid: '任务概览', micro: '细节视图' };
   $('#zoom-tier-badge').textContent = labels[tier];
+}
+
+function openDrawer(pane) {
+  state.activeDrawer = pane;
+  const drawer = $('#drawer');
+  drawer.classList.remove('hidden');
+  document.querySelectorAll('.drawer-pane').forEach((el) => el.classList.add('hidden'));
+  $(`#pane-${pane}`).classList.remove('hidden');
+  const titles = { inspector: '节点详情', inbox: '待处理', rules: '团队约定与自愈' };
+  $('#drawer-title').textContent = titles[pane] || '详情';
+}
+
+function closeDrawer() {
+  state.activeDrawer = null;
+  $('#drawer').classList.add('hidden');
 }
 
 function focusOnNode(nodeId) {
   const node = state.nodes.find((n) => n.id === nodeId);
   if (!node) return;
   const vp = $('#viewport').getBoundingClientRect();
-  state.zoom = Math.max(0.75, Math.min(1.1, state.zoom));
-  state.panX = vp.width / 2 - (node.x + 155) * state.zoom;
+  state.zoom = Math.max(0.8, Math.min(1.05, state.zoom));
+  state.panX = vp.width / 2 - (node.x + 158) * state.zoom;
   state.panY = vp.height / 2 - (node.y + 90) * state.zoom;
   state.selectedIds = new Set([nodeId]);
   state.focusedNodeId = nodeId;
@@ -119,14 +142,13 @@ async function openTerminalForRun(runId, nodeTitle) {
   const seq = ++state.terminalOpenSeq;
   const dock = $('#terminal-dock');
   dock.classList.remove('collapsed');
-  $('#btn-toggle-dock').textContent = '收起终端';
+  $('#btn-toggle-dock').textContent = '收起';
 
   const container = $('#terminal-containers');
   let entry;
   let needLoad = false;
 
   if (state.lruPool.has(runId)) {
-    // Refresh LRU order
     entry = state.lruPool.get(runId);
     state.lruPool.delete(runId);
     state.lruPool.set(runId, entry);
@@ -137,13 +159,11 @@ async function openTerminalForRun(runId, nodeTitle) {
       const oldest = state.lruPool.get(oldestKey);
       oldest.el.remove();
       state.lruPool.delete(oldestKey);
-      if (state.activeTerminalRunId === oldestKey) {
-        state.activeTerminalRunId = null;
-      }
+      if (state.activeTerminalRunId === oldestKey) state.activeTerminalRunId = null;
     }
     const pre = document.createElement('pre');
     pre.className = 'term-view';
-    pre.textContent = '[loading ring buffer...]\n';
+    pre.textContent = '加载输出中…\n';
     container.appendChild(pre);
     entry = { runId, nodeTitle: nodeTitle || runId, el: pre };
     state.lruPool.set(runId, entry);
@@ -156,12 +176,12 @@ async function openTerminalForRun(runId, nodeTitle) {
   if (needLoad) {
     try {
       const data = await api(`/api/runs/${runId}/log`);
-      if (state.lruPool.get(runId) !== entry) return; // Evicted while fetching
-      entry.el.textContent = data.content || '(no output yet)';
+      if (state.lruPool.get(runId) !== entry) return;
+      entry.el.textContent = data.content || '(暂无输出)';
       entry.el.scrollTop = entry.el.scrollHeight;
     } catch (err) {
       if (state.lruPool.get(runId) !== entry) return;
-      entry.el.textContent = `[error] ${err.message}`;
+      entry.el.textContent = `[错误] ${err.message}`;
     }
     if (seq === state.terminalOpenSeq && state.lruPool.has(runId)) {
       state.activeTerminalRunId = runId;
@@ -173,12 +193,9 @@ async function openTerminalForRun(runId, nodeTitle) {
 function appendTerminalChunk(runId, chunk) {
   const entry = state.lruPool.get(runId);
   if (!entry) return;
-  const nearBottom =
-    entry.el.scrollHeight - entry.el.scrollTop - entry.el.clientHeight < 40;
+  const nearBottom = entry.el.scrollHeight - entry.el.scrollTop - entry.el.clientHeight < 40;
   entry.el.textContent += chunk;
-  if (nearBottom) {
-    entry.el.scrollTop = entry.el.scrollHeight;
-  }
+  if (nearBottom) entry.el.scrollTop = entry.el.scrollHeight;
 }
 
 function renderTerminalTabs() {
@@ -189,29 +206,17 @@ function renderTerminalTabs() {
     entry.el.classList.toggle('active', isActive);
     const btn = document.createElement('button');
     btn.className = `term-tab ${isActive ? 'active' : ''}`;
-    btn.textContent = `${entry.nodeTitle} (${runId.slice(-4)})`;
+    btn.textContent = `${entry.nodeTitle}`;
     btn.onclick = () => {
       state.activeTerminalRunId = runId;
       renderTerminalTabs();
     };
     tabsEl.appendChild(btn);
   }
-  $('#lru-budget-badge').textContent = `LRU ${state.lruPool.size}/${getLruBudget()}`;
+  $('#lru-budget-badge').textContent = `${state.lruPool.size}/${getLruBudget()}`;
 }
 
 // ---------- Rendering ----------
-function renderCliPills() {
-  const el = $('#cli-pills');
-  el.innerHTML = '';
-  for (const cli of Object.values(state.available_clis)) {
-    const span = document.createElement('span');
-    span.className = `badge ${cli.available ? 'ok' : 'muted'}`;
-    span.textContent = `${cli.label}${cli.available ? ' ✓' : ''}`;
-    span.title = cli.binary || '未检测到本机 CLI';
-    el.appendChild(span);
-  }
-}
-
 function visibleNodes() {
   return state.nodes.filter((n) => !n.collapsed_into && !n.archived);
 }
@@ -223,6 +228,17 @@ function resolveAnchorNode(nodeId) {
     return state.nodes.find((n) => n.id === node.collapsed_into) || null;
   }
   return node;
+}
+
+function renderCliPills() {
+  const el = $('#cli-pills');
+  el.innerHTML = '';
+  for (const cli of Object.values(state.available_clis)) {
+    const span = document.createElement('span');
+    span.className = `badge ${cli.available ? 'ok' : 'muted'}`;
+    span.textContent = `${cli.label}${cli.available ? ' ✓' : ''}`;
+    el.appendChild(span);
+  }
 }
 
 function renderEdges() {
@@ -260,6 +276,8 @@ function renderNodes() {
   layer.innerHTML = '';
 
   const nodes = visibleNodes();
+  $('#empty-canvas').classList.toggle('hidden', nodes.length > 0);
+
   for (const node of nodes) {
     const card = document.createElement('div');
     const isSelected = state.selectedIds.has(node.id);
@@ -275,14 +293,13 @@ function renderNodes() {
     header.className = 'node-header';
     header.innerHTML = `
       <span class="node-title" title="${escapeHtml(node.title)}">${escapeHtml(node.title)}</span>
-      <span class="badge ${statusBadgeClass(node.status)}">${escapeHtml(node.status)}</span>
+      <span class="badge ${statusBadgeClass(node.status)}">${escapeHtml(STATUS_LABELS[node.status] || node.status)}</span>
     `;
 
-    // Drag node
     header.addEventListener('mousedown', (ev) => {
       if (ev.button !== 0) return;
       ev.stopPropagation();
-      selectNode(node.id, ev.ctrlKey || ev.metaKey || ev.shiftKey);
+      selectNode(node.id, ev.ctrlKey || ev.metaKey || ev.shiftKey, false);
       const startX = ev.clientX;
       const startY = ev.clientY;
       const origX = node.x;
@@ -299,15 +316,11 @@ function renderNodes() {
         card.style.top = `${node.y}px`;
         renderEdges();
       };
-
       const onUp = () => {
         window.removeEventListener('mousemove', onMove);
         window.removeEventListener('mouseup', onUp);
         if (moved) {
-          api(`/api/nodes/${node.id}`, {
-            method: 'PATCH',
-            body: { x: node.x, y: node.y },
-          }).catch(console.error);
+          api(`/api/nodes/${node.id}`, { method: 'PATCH', body: { x: node.x, y: node.y } }).catch(console.error);
         }
       };
       window.addEventListener('mousemove', onMove);
@@ -320,7 +333,7 @@ function renderNodes() {
         handleConnectClick(node.id);
         return;
       }
-      selectNode(node.id, ev.ctrlKey || ev.metaKey || ev.shiftKey);
+      selectNode(node.id, ev.ctrlKey || ev.metaKey || ev.shiftKey, !(ev.ctrlKey || ev.metaKey || ev.shiftKey));
     });
 
     if (node.type === 'capsule') {
@@ -334,12 +347,12 @@ function renderNodes() {
     body.className = 'node-body';
     const metaLine =
       node.type === 'capsule'
-        ? `胶囊成员: ${node.meta?.member_ids?.length || 0} 个节点 · 变更文件: ${art?.changed_files?.length || 0}`
-        : `CLI: ${node.cli_type.toUpperCase()} · Worktree: ${node.isolate_worktree ? 'ON' : 'OFF'}${art ? ` · 文件: ${art.changed_files.length}` : ''}`;
+        ? `已收纳 ${node.meta?.member_ids?.length || 0} 个任务 · 变更 ${art?.changed_files?.length || 0} 文件`
+        : `${node.cli_type.toUpperCase()}${node.isolate_worktree ? ' · 隔离分支' : ''}${art?.changed_files?.length ? ` · ${art.changed_files.length} 文件变更` : ''}`;
 
     const summaryText = art
       ? art.summary
-      : node.prompt || node.command || '点击右侧检查器配置 Prompt / 命令后运行';
+      : node.prompt || node.command || '等待执行…';
 
     body.innerHTML = `
       <div>${escapeHtml(metaLine)}</div>
@@ -352,14 +365,13 @@ function renderNodes() {
     actions.className = 'node-actions';
 
     if (node.type === 'capsule') {
-      const expandBtn = makeBtn('展开回溯', 'btn sm accent', () => {
-        api(`/api/capsules/${node.id}/expand`, { method: 'POST' }).catch((e) => showToast(e.message, 'danger'));
-      });
-      actions.appendChild(expandBtn);
-    } else {
-      const isRunning = ['Queued', 'Provisioning', 'Running', 'WaitingInput', 'Verifying'].includes(
-        node.status
+      actions.appendChild(
+        makeBtn('展开', 'btn sm accent', () => {
+          api(`/api/capsules/${node.id}/expand`, { method: 'POST' }).catch((e) => showToast(e.message, 'danger'));
+        })
       );
+    } else {
+      const isRunning = ['Queued', 'Provisioning', 'Running', 'WaitingInput', 'Verifying'].includes(node.status);
       if (isRunning && run) {
         actions.appendChild(
           makeBtn('停止', 'btn sm danger', () => {
@@ -368,7 +380,7 @@ function renderNodes() {
         );
       } else {
         actions.appendChild(
-          makeBtn('运行', 'btn sm primary', () => {
+          makeBtn(run ? '重跑' : '运行', 'btn sm primary', () => {
             api(`/api/nodes/${node.id}/run`, { method: 'POST' })
               .then((r) => openTerminalForRun(r.run_id, node.title))
               .catch((e) => showToast(e.message, 'danger'));
@@ -378,18 +390,16 @@ function renderNodes() {
 
       if (node.status === 'ReadyToMerge' && run) {
         actions.appendChild(
-          makeBtn('串行合入', 'btn sm accent', () => {
+          makeBtn('合入主干', 'btn sm accent', () => {
             api(`/api/runs/${run.run_id}/merge`, { method: 'POST', body: {} })
-              .then(() => showToast(`节点「${node.title}」合入并复验成功`, 'ok'))
+              .then(() => showToast(`「${node.title}」已合入并验收通过`, 'ok'))
               .catch((e) => showToast(e.message, 'danger'));
           })
         );
       }
 
       if (run) {
-        actions.appendChild(
-          makeBtn('终端', 'btn sm', () => openTerminalForRun(run.run_id, node.title))
-        );
+        actions.appendChild(makeBtn('终端', 'btn sm', () => openTerminalForRun(run.run_id, node.title)));
       }
     }
 
@@ -399,21 +409,14 @@ function renderNodes() {
   }
 
   const collapseBtn = $('#btn-collapse');
-  collapseBtn.textContent = `坍缩胶囊 (${state.selectedIds.size})`;
+  collapseBtn.textContent = `收纳选中节点为胶囊 (${state.selectedIds.size})`;
   collapseBtn.disabled = state.selectedIds.size < 2;
 }
 
 function renderInspector() {
-  const empty = $('#inspector-empty');
   const form = $('#inspector-form');
   const node = state.nodes.find((n) => n.id === state.focusedNodeId);
-  if (!node || node.type === 'capsule') {
-    empty.classList.remove('hidden');
-    form.classList.add('hidden');
-    return;
-  }
-  empty.classList.add('hidden');
-  form.classList.remove('hidden');
+  if (!node || node.type === 'capsule') return;
 
   form.elements.title.value = node.title || '';
   form.elements.cli_type.value = node.cli_type || 'shell';
@@ -424,142 +427,124 @@ function renderInspector() {
   form.elements.verify_cmd.value = node.verify_cmd || '';
 
   const art = node.latest_artifact_id ? getArtifactById(node.latest_artifact_id) : null;
-  $('#inspector-artifact').textContent = art ? JSON.stringify(art, null, 2) : '暂无产物';
+  $('#inspector-artifact').textContent = art
+    ? `${art.summary}\n\n变更文件: ${art.changed_files.length ? art.changed_files.join(', ') : '(无)'}`
+    : '暂无产出';
 }
 
 function renderInbox() {
   const propList = $('#proposals-list');
   propList.innerHTML = '';
   const pendingProps = state.proposals.filter((p) => p.status === 'pending');
-
-  if (state.proposals.length === 0) {
-    propList.innerHTML = '<div class="empty-tip">暂无 M1 策略提案（可在 G-4 面板触发旁路巡检）。</div>';
-  } else {
-    for (const prop of state.proposals) {
-      const item = document.createElement('div');
-      item.className = 'card-item';
-      item.innerHTML = `
-        <div class="card-item-head">
-          <strong>${escapeHtml(prop.title)}</strong>
-          <span class="badge ${prop.status === 'pending' ? 'warn' : prop.status === 'approved' ? 'ok' : 'danger'}">${escapeHtml(prop.status)}</span>
-        </div>
-        <div class="card-item-body">${escapeHtml(prop.rationale)}${prop.switch_key ? `\n开关变更: ${prop.switch_key} = ${JSON.stringify(prop.proposed_value)}` : ''}</div>
-      `;
-      if (prop.status === 'pending') {
-        const actions = document.createElement('div');
-        actions.className = 'card-item-actions';
-        actions.appendChild(
-          makeBtn('采纳执行', 'btn sm primary', async () => {
-            await api(`/api/proposals/${prop.id}/resolve`, {
-              method: 'POST',
-              body: { status: 'approved' },
-            });
-          })
-        );
-        actions.appendChild(
-          makeBtn('驳回并 Pin 到 G-4', 'btn sm danger', async () => {
-            const reason = prompt('请输入驳回理由（将写入冷却期，可选 Pin 到 G-4 免打扰）：');
-            if (reason === null) return;
-            await api(`/api/proposals/${prop.id}/resolve`, {
-              method: 'POST',
-              body: { status: 'rejected', reason, pin_rule: Boolean(reason.trim()) },
-            });
-          })
-        );
-        item.appendChild(actions);
-      }
-      propList.appendChild(item);
-    }
-  }
-
-  const list = $('#decisions-list');
-  list.innerHTML = '';
   const pendingDecs = state.decisions.filter((d) => d.status === 'pending');
-  $('#inbox-count').textContent = String(pendingProps.length + pendingDecs.length);
+  const totalPending = pendingProps.length + pendingDecs.length;
 
-  if (state.decisions.length === 0) {
-    list.innerHTML = '<div class="empty-tip">暂无待处理决策事件。</div>';
-    return;
+  const badge = $('#inbox-count');
+  badge.textContent = String(totalPending);
+  badge.classList.toggle('hidden', totalPending === 0);
+
+  for (const prop of pendingProps) {
+    const item = document.createElement('div');
+    item.className = 'card-item';
+    item.innerHTML = `
+      <div class="card-item-head">
+        <strong>${escapeHtml(prop.title)}</strong>
+        <span class="badge warn">优化建议</span>
+      </div>
+      <div class="card-item-body">${escapeHtml(prop.rationale)}</div>
+    `;
+    const actions = document.createElement('div');
+    actions.className = 'card-item-actions';
+    actions.appendChild(
+      makeBtn('同意并生效', 'btn sm primary', async () => {
+        await api(`/api/proposals/${prop.id}/resolve`, { method: 'POST', body: { status: 'approved' } });
+        showToast('已采纳，后台将持续观察效果并在异常时自动回滚', 'ok');
+      })
+    );
+    actions.appendChild(
+      makeBtn('不需要', 'btn sm danger', async () => {
+        const reason = prompt('可选：告诉系统原因，以后不再打扰：');
+        if (reason === null) return;
+        await api(`/api/proposals/${prop.id}/resolve`, {
+          method: 'POST',
+          body: { status: 'rejected', reason, pin_rule: Boolean(reason.trim()) },
+        });
+        showToast('已忽略并记住你的偏好', 'ok');
+      })
+    );
+    item.appendChild(actions);
+    propList.appendChild(item);
   }
 
-  for (const dec of state.decisions) {
+  const decList = $('#decisions-list');
+  decList.innerHTML = '';
+  for (const dec of pendingDecs) {
     const item = document.createElement('div');
     item.className = 'card-item';
     item.innerHTML = `
       <div class="card-item-head">
         <strong>${escapeHtml(dec.title)}</strong>
-        <span class="badge ${dec.status === 'pending' ? 'warn' : dec.status === 'approved' ? 'ok' : 'danger'}">${escapeHtml(dec.status)}</span>
+        <span class="badge warn">需确认</span>
       </div>
-      <div class="card-item-body">${escapeHtml(dec.detail || dec.reason || '')}</div>
+      <div class="card-item-body">${escapeHtml(dec.detail || '')}</div>
     `;
     const actions = document.createElement('div');
     actions.className = 'card-item-actions';
-
     if (dec.node_id) {
-      actions.appendChild(makeBtn('定位节点', 'btn sm', () => focusOnNode(dec.node_id)));
+      actions.appendChild(makeBtn('定位', 'btn sm', () => focusOnNode(dec.node_id)));
     }
-    if (dec.status === 'pending') {
-      actions.appendChild(
-        makeBtn('批准 (Approve)', 'btn sm primary', async () => {
-          await api(`/api/decisions/${dec.id}/resolve`, {
-            method: 'POST',
-            body: { status: 'approved' },
-          });
-          if (dec.kind === 'merge' && dec.run_id) {
-            await api(`/api/runs/${dec.run_id}/merge`, { method: 'POST', body: {} }).catch((e) =>
-              alert(e.message)
-            );
-          }
-        })
-      );
-      actions.appendChild(
-        makeBtn('驳回并 Pin 到 G-4', 'btn sm danger', async () => {
-          const reason = prompt('请输入驳回理由（将作为硬约束自动 Pin 入 G-4，供后续所有 CLI 遵守）：');
-          if (reason === null) return;
-          await api(`/api/decisions/${dec.id}/resolve`, {
-            method: 'POST',
-            body: { status: 'rejected', reason, pin_rule: Boolean(reason.trim()) },
-          });
-        })
-      );
-    }
+    actions.appendChild(
+      makeBtn('同意', 'btn sm primary', async () => {
+        await api(`/api/decisions/${dec.id}/resolve`, { method: 'POST', body: { status: 'approved' } });
+        if (dec.kind === 'merge' && dec.run_id) {
+          await api(`/api/runs/${dec.run_id}/merge`, { method: 'POST', body: {} }).catch((e) =>
+            showToast(e.message, 'danger')
+          );
+        }
+      })
+    );
+    actions.appendChild(
+      makeBtn('驳回并记规矩', 'btn sm danger', async () => {
+        const reason = prompt('写一句原因，以后所有任务都会自动遵守：');
+        if (reason === null) return;
+        await api(`/api/decisions/${dec.id}/resolve`, {
+          method: 'POST',
+          body: { status: 'rejected', reason, pin_rule: Boolean(reason.trim()) },
+        });
+        showToast('已驳回并记入团队约定', 'ok');
+      })
+    );
     item.appendChild(actions);
-    list.appendChild(item);
+    decList.appendChild(item);
+  }
+
+  if (totalPending === 0) {
+    decList.innerHTML = '<div class="section-desc">一切运转正常，暂无需要你拍板的事项。</div>';
   }
 }
 
-function renderMemoryAndSwitches() {
+function renderRulesAndHealth() {
   const tCard = $('#telemetry-card');
   const t = state.telemetry;
   if (t) {
     const settledPct = Math.round(t.settled_rate * 100);
     const conflictPct = Math.round(t.conflict_rate * 100);
-    const budgetPct = Math.min(
-      100,
-      Math.round((t.g4_distilled_chars / Math.max(1, t.g4_distilled_budget)) * 100)
-    );
     tCard.innerHTML = `
       <div class="card-item-head">
-        <strong>成熟窗真值遥测 (Loss Mask = 0)</strong>
-        <span class="badge mono tabular">${t.total_mature} 样本</span>
+        <strong>后台自动运转健康度</strong>
+        <span class="badge ok">自动运行中</span>
       </div>
       <div class="metric-bars">
         <div>
-          <div class="metric-row"><span>Settled 验真通过率</span><span class="tabular">${settledPct}% (${t.settled}/${t.total_mature})</span></div>
+          <div class="metric-row"><span>任务一次通过率</span><span class="tabular">${settledPct}% (${t.settled}/${t.total_mature})</span></div>
           <div class="bar-track"><div class="bar-fill" style="width:${settledPct}%"></div></div>
         </div>
         <div>
-          <div class="metric-row"><span>合入冲突率</span><span class="tabular">${conflictPct}% (${t.conflict}) · 失败 ${t.failed}</span></div>
+          <div class="metric-row"><span>并发冲突率</span><span class="tabular">${conflictPct}% (${t.conflict})</span></div>
           <div class="bar-track"><div class="bar-fill warn" style="width:${conflictPct}%"></div></div>
-        </div>
-        <div>
-          <div class="metric-row"><span>G-4 定长记忆预算</span><span class="tabular">Pinned ${t.g4_pinned_count} · ${t.g4_distilled_chars}/${t.g4_distilled_budget}</span></div>
-          <div class="bar-track"><div class="bar-fill blue" style="width:${budgetPct}%"></div></div>
         </div>
       </div>
     `;
-  } else {
-    tCard.innerHTML = '<div class="empty-tip">暂无成熟窗样本</div>';
   }
 
   const memList = $('#memory-list');
@@ -569,15 +554,15 @@ function renderMemoryAndSwitches() {
     item.className = 'card-item';
     item.innerHTML = `
       <div class="card-item-head">
-        <span class="badge ${r.tier === 'pinned' ? 'warn' : 'muted'}">${r.tier}</span>
-        <span class="badge mono">hits: ${r.hit_count}</span>
+        <span class="badge ${r.tier === 'pinned' ? 'warn' : 'muted'}">${r.tier === 'pinned' ? '硬规矩' : '自动经验'}</span>
+        <span class="badge mono tabular">已生效 ${r.hit_count} 次</span>
       </div>
       <div class="card-item-body">${escapeHtml(r.rule_text)}</div>
     `;
     const actions = document.createElement('div');
     actions.className = 'card-item-actions';
     actions.appendChild(
-      makeBtn('停用瘦身', 'btn sm', () => {
+      makeBtn('移除', 'btn sm', () => {
         api(`/api/memory/${r.id}`, { method: 'PATCH', body: { active: false } }).catch(console.error);
       })
     );
@@ -587,49 +572,21 @@ function renderMemoryAndSwitches() {
 
   const verList = $('#verifications-list');
   verList.innerHTML = '';
-  const observingHist = state.switch_history.filter((h) => h.status === 'observing');
-  for (const h of observingHist) {
+  for (const v of state.verifications.slice(0, 6)) {
     const item = document.createElement('div');
     item.className = 'card-item';
-    item.innerHTML = `
-      <div class="card-item-head">
-        <span class="badge mono">${escapeHtml(h.switch_key)}: ${escapeHtml(JSON.stringify(h.previous_value))} → ${escapeHtml(JSON.stringify(h.new_value))}</span>
-        <span class="badge warn">observing</span>
-      </div>
-      <div class="card-item-body">来源: ${escapeHtml(h.source)} · 等待成熟样本后由 M3 去噪验真。</div>
-    `;
-    verList.appendChild(item);
-  }
-  for (const v of state.verifications.slice(0, 8)) {
-    const item = document.createElement('div');
-    item.className = 'card-item';
-    const cls = v.verdict === 'solidified' ? 'ok' : v.verdict === 'rolled_back' ? 'danger' : 'warn';
+    const cls = v.verdict === 'solidified' ? 'ok' : 'danger';
     item.innerHTML = `
       <div class="card-item-head">
         <span class="badge mono">${escapeHtml(v.switch_key)}</span>
-        <span class="badge ${cls}">${escapeHtml(v.verdict)}</span>
+        <span class="badge ${cls}">${v.verdict === 'solidified' ? '已固化' : '已自动回滚'}</span>
       </div>
       <div class="card-item-body">${escapeHtml(v.rationale)}</div>
     `;
     verList.appendChild(item);
   }
-  if (observingHist.length === 0 && state.verifications.length === 0) {
-    verList.innerHTML = '<div class="empty-tip">暂无开关变更验真记录。</div>';
-  }
-
-  const swList = $('#switches-list');
-  swList.innerHTML = '';
-  for (const [key, entry] of Object.entries(state.switches)) {
-    const item = document.createElement('div');
-    item.className = 'card-item';
-    item.innerHTML = `
-      <div class="card-item-head">
-        <span class="badge mono">${escapeHtml(key)}</span>
-        <span class="badge ok">${escapeHtml(String(entry.value))}</span>
-      </div>
-      <div class="card-item-body">${escapeHtml(entry.description || '')}</div>
-    `;
-    swList.appendChild(item);
+  if (state.verifications.length === 0) {
+    verList.innerHTML = '<div class="section-desc">系统会在后台静默观察每次参数调整，效果变差自动回滚。</div>';
   }
 }
 
@@ -639,11 +596,11 @@ function renderAll() {
   renderEdges();
   renderInspector();
   renderInbox();
-  renderMemoryAndSwitches();
+  renderRulesAndHealth();
   renderTerminalTabs();
 }
 
-// ---------- Helpers & Interactions ----------
+// ---------- Helpers ----------
 function makeBtn(label, cls, onClick) {
   const btn = document.createElement('button');
   btn.type = 'button';
@@ -664,7 +621,7 @@ function escapeHtml(s) {
     .replaceAll('"', '&quot;');
 }
 
-function selectNode(id, multi) {
+function selectNode(id, multi, openInspectorDrawer) {
   if (multi) {
     if (state.selectedIds.has(id)) state.selectedIds.delete(id);
     else state.selectedIds.add(id);
@@ -674,44 +631,77 @@ function selectNode(id, multi) {
   state.focusedNodeId = id;
   renderNodes();
   renderInspector();
+  if (openInspectorDrawer) {
+    const node = state.nodes.find((n) => n.id === id);
+    if (node && node.type !== 'capsule') openDrawer('inspector');
+  }
 }
 
 async function handleConnectClick(nodeId) {
   if (!state.connectSourceId) {
     state.connectSourceId = nodeId;
-    $('#btn-connect-mode').textContent = '连线模式: 请点目标节点';
+    showToast('已选定起点，请点击目标节点', 'ok');
     return;
   }
-  if (state.connectSourceId === nodeId) {
-    state.connectSourceId = null;
-    $('#btn-connect-mode').textContent = '连线模式: 请点源节点';
-    return;
-  }
-  try {
-    await api('/api/edges', {
-      method: 'POST',
-      body: { source_id: state.connectSourceId, target_id: nodeId, label: 'artifact' },
-    });
-  } catch (err) {
-    alert(err.message);
+  if (state.connectSourceId !== nodeId) {
+    try {
+      await api('/api/edges', {
+        method: 'POST',
+        body: { source_id: state.connectSourceId, target_id: nodeId, label: 'artifact' },
+      });
+      showToast('已建立结构化产物连线', 'ok');
+    } catch (err) {
+      showToast(err.message, 'danger');
+    }
   }
   state.connectSourceId = null;
   state.connectMode = false;
-  $('#btn-connect-mode').textContent = '连线模式: 关';
+  $('#btn-connect-mode').textContent = '连线模式：关';
 }
 
 function bindEvents() {
   const viewport = $('#viewport');
 
-  // Pan canvas
+  // One-Line Spotlight Launcher
+  $('#launch-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const goalInput = $('#launch-goal');
+    const cwdInput = $('#launch-cwd');
+    const cliSelect = $('#launch-cli');
+    const goal = goalInput.value.trim();
+    if (!goal) return;
+
+    try {
+      const res = await api('/api/launch', {
+        method: 'POST',
+        body: {
+          goal,
+          cwd: cwdInput.value.trim() || state.default_cwd,
+          cli: cliSelect.value,
+        },
+      });
+      goalInput.value = '';
+      showToast(`已启动自动编排（${res.primary_cli.toUpperCase()} → 自动验收）`, 'ok');
+      if (res.initial_run?.run_id) {
+        openTerminalForRun(res.initial_run.run_id, res.nodes[0]?.title);
+      }
+    } catch (err) {
+      showToast(err.message, 'danger');
+    }
+  });
+
+  // Pan canvas & dismiss popovers on blank click
   viewport.addEventListener('mousedown', (ev) => {
     if (ev.target !== viewport && ev.target !== $('#world')) return;
+    $('#more-menu').classList.add('hidden');
     const startX = ev.clientX;
     const startY = ev.clientY;
     const origPanX = state.panX;
     const origPanY = state.panY;
+    let dragged = false;
 
     const onMove = (mEv) => {
+      if (Math.abs(mEv.clientX - startX) > 3 || Math.abs(mEv.clientY - startY) > 3) dragged = true;
       state.panX = origPanX + (mEv.clientX - startX);
       state.panY = origPanY + (mEv.clientY - startY);
       applyTransform();
@@ -719,6 +709,7 @@ function bindEvents() {
     const onUp = () => {
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
+      if (!dragged && state.activeDrawer === 'inspector') closeDrawer();
     };
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
@@ -728,7 +719,7 @@ function bindEvents() {
   viewport.addEventListener(
     'wheel',
     (ev) => {
-      if (ev.target.closest('.terminal-dock')) return;
+      if (ev.target.closest('.terminal-dock') || ev.target.closest('.floating-drawer')) return;
       ev.preventDefault();
       const rect = viewport.getBoundingClientRect();
       const mx = ev.clientX - rect.left;
@@ -743,68 +734,80 @@ function bindEvents() {
     { passive: false }
   );
 
-  // Add CLI node buttons
+  // Top-right drawers & menu
+  $('#btn-open-inbox').addEventListener('click', () => {
+    $('#more-menu').classList.add('hidden');
+    if (state.activeDrawer === 'inbox') closeDrawer();
+    else openDrawer('inbox');
+  });
+  $('#btn-open-rules').addEventListener('click', () => {
+    $('#more-menu').classList.add('hidden');
+    if (state.activeDrawer === 'rules') closeDrawer();
+    else openDrawer('rules');
+  });
+  $('#btn-close-drawer').addEventListener('click', closeDrawer);
+
+  $('#btn-more-menu').addEventListener('click', (e) => {
+    e.stopPropagation();
+    $('#more-menu').classList.toggle('hidden');
+  });
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('.menu-wrap')) $('#more-menu').classList.add('hidden');
+  });
+
+  // Manual node creation inside "More" menu
   document.querySelectorAll('[data-add-cli]').forEach((btn) => {
     btn.addEventListener('click', async () => {
+      $('#more-menu').classList.add('hidden');
       const cliType = btn.dataset.addCli;
       const offset = visibleNodes().length * 36;
       const node = await api('/api/nodes', {
         method: 'POST',
         body: {
           type: 'cli',
-          title: `${cliType.toUpperCase()} 节点 #${state.nodes.length + 1}`,
+          title: `${cliType.toUpperCase()} 任务 #${state.nodes.length + 1}`,
           cli_type: cliType,
-          cwd: state.default_cwd,
+          cwd: $('#launch-cwd').value.trim() || state.default_cwd,
           x: Math.round((160 - state.panX) / state.zoom + (offset % 240)),
           y: Math.round((140 - state.panY) / state.zoom + (offset % 180)),
         },
       });
-      selectNode(node.id, false);
+      selectNode(node.id, false, true);
     });
   });
 
-  // Collapse capsule
   $('#btn-collapse').addEventListener('click', async () => {
+    $('#more-menu').classList.add('hidden');
     const ids = [...state.selectedIds];
     if (ids.length < 2) return;
-    const title = prompt('输入成果胶囊名称：', `成果胶囊 (${ids.length} 节点)`);
+    const title = prompt('胶囊名称：', `已完成任务组 (${ids.length})`);
     if (!title) return;
     try {
       await api('/api/capsules/collapse', { method: 'POST', body: { node_ids: ids, title } });
       state.selectedIds.clear();
+      showToast('已收纳为成果胶囊，双击可随时展开', 'ok');
     } catch (err) {
-      alert(err.message);
+      showToast(err.message, 'danger');
     }
   });
 
-  // Connect mode
   $('#btn-connect-mode').addEventListener('click', () => {
+    $('#more-menu').classList.add('hidden');
     state.connectMode = !state.connectMode;
     state.connectSourceId = null;
-    $('#btn-connect-mode').textContent = state.connectMode
-      ? '连线模式: 请点源节点'
-      : '连线模式: 关';
+    $('#btn-connect-mode').textContent = state.connectMode ? '连线模式：开' : '连线模式：关';
+    if (state.connectMode) showToast('请依次点击上游节点和下游节点', 'ok');
   });
 
-  // Fit view
   $('#btn-fit').addEventListener('click', () => {
+    $('#more-menu').classList.add('hidden');
     state.panX = 40;
     state.panY = 40;
     state.zoom = 1;
     applyTransform();
   });
 
-  // Side tabs
-  document.querySelectorAll('.side-tabs .tab').forEach((tab) => {
-    tab.addEventListener('click', () => {
-      document.querySelectorAll('.side-tabs .tab').forEach((t) => t.classList.remove('active'));
-      document.querySelectorAll('.tab-pane').forEach((p) => p.classList.remove('active'));
-      tab.classList.add('active');
-      $(`#pane-${tab.dataset.tab}`).classList.add('active');
-    });
-  });
-
-  // Inspector submit
+  // Inspector form
   $('#inspector-form').addEventListener('submit', async (ev) => {
     ev.preventDefault();
     if (!state.focusedNodeId) return;
@@ -821,6 +824,7 @@ function bindEvents() {
         verify_cmd: f.verify_cmd.value,
       },
     });
+    showToast('节点配置已保存', 'ok');
   });
 
   $('#btn-delete-node').addEventListener('click', async () => {
@@ -828,48 +832,26 @@ function bindEvents() {
     await api(`/api/nodes/${state.focusedNodeId}`, { method: 'DELETE' });
     state.selectedIds.delete(state.focusedNodeId);
     state.focusedNodeId = null;
+    closeDrawer();
   });
 
-  // Memory add & Outer-loop triggers (M1 / M4)
+  // Rules form
   $('#memory-form').addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const f = ev.target.elements;
     await api('/api/memory', {
       method: 'POST',
-      body: { tier: f.tier.value, rule_text: f.rule_text.value },
+      body: { tier: 'pinned', rule_text: f.rule_text.value },
     });
     f.rule_text.value = '';
+    showToast('已记入硬规矩，后续所有任务自动遵守', 'ok');
   });
 
-  $('#btn-run-m1').addEventListener('click', async () => {
-    const res = await api('/api/outer/m1/analyze', { method: 'POST', body: {} });
-    showToast(
-      `M1 旁路参谋完成：新增 ${res.submitted_count} 条 G-1 提案（限流跳过 ${res.skipped.length} 条）`,
-      res.submitted_count > 0 ? 'warn' : 'ok'
-    );
-  });
-
-  $('#btn-run-m3').addEventListener('click', async () => {
-    const res = await api('/api/outer/m3/verify', { method: 'POST', body: {} });
-    showToast(
-      `M3 去噪验真完成：固化 ${res.solidified} · 自动回滚 ${res.rolled_back} · 观测中 ${res.observing}`,
-      res.rolled_back > 0 ? 'danger' : 'ok'
-    );
-  });
-
-  $('#btn-run-m4').addEventListener('click', async () => {
-    const res = await api('/api/outer/m4/distill', { method: 'POST', body: {} });
-    showToast(
-      `M4 定长蒸馏完成：刷新 ${res.inserted.length} 条经验（${res.used_chars}/${res.budget_chars} chars）`,
-      'ok'
-    );
-  });
-
-  // Terminal dock toggle & stdin
+  // Terminal dock
   $('#btn-toggle-dock').addEventListener('click', () => {
     const dock = $('#terminal-dock');
     const collapsed = dock.classList.toggle('collapsed');
-    $('#btn-toggle-dock').textContent = collapsed ? '展开终端' : '收起终端';
+    $('#btn-toggle-dock').textContent = collapsed ? '终端' : '收起';
   });
 
   $('#terminal-input-form').addEventListener('submit', async (ev) => {
@@ -885,7 +867,7 @@ function bindEvents() {
       });
       input.value = '';
     } catch (err) {
-      alert(err.message);
+      showToast(err.message, 'danger');
     }
   });
 }
@@ -905,24 +887,21 @@ async function refreshSnapshot() {
   state.telemetry = snap.telemetry || null;
   state.available_clis = snap.available_clis || {};
   state.default_cwd = snap.default_cwd || '';
+
+  const cwdInput = $('#launch-cwd');
+  if (cwdInput && !cwdInput.value) cwdInput.value = state.default_cwd;
   renderAll();
 }
 
 function connectSse() {
   const es = new EventSource('/api/events');
-  es.addEventListener('hello', () => {
-    $('#bus-dot').classList.add('live');
-  });
-  es.addEventListener('bus', () => {
-    refreshSnapshot().catch(console.error);
-  });
+  es.addEventListener('hello', () => $('#bus-dot').classList.add('live'));
+  es.addEventListener('bus', () => refreshSnapshot().catch(console.error));
   es.addEventListener('terminal', (ev) => {
     const data = JSON.parse(ev.data);
     appendTerminalChunk(data.run_id, data.chunk);
   });
-  es.onerror = () => {
-    $('#bus-dot').classList.remove('live');
-  };
+  es.onerror = () => $('#bus-dot').classList.remove('live');
 }
 
 async function main() {

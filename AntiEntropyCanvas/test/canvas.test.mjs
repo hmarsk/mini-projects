@@ -551,3 +551,53 @@ test('Full RSI Loop: Real CLI runs -> M1 proposal -> M2 approve -> post-change r
     fs.rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test('First-Principles Autopilot: One-line /api/launch auto-executes, auto-merges, auto-relays, and silently distills', async () => {
+  const repoDir = initTempGitRepo();
+  const dataDir = makeTmpDir('aec-auto-');
+  const app = createApp({ dataDir, defaultCwd: repoDir });
+  await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+  const { port } = app.server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const res = await fetch(`${baseUrl}/api/launch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        goal: 'Add hello feature and verify',
+        cwd: repoDir,
+        cli: 'shell',
+        command: IS_WIN
+          ? 'Set-Content -Path "hello.txt" -Value "autopilot works"; Write-Output "Feature implemented"'
+          : 'echo "autopilot works" > hello.txt && echo "Feature implemented"',
+      }),
+    });
+    assert.equal(res.status, 201);
+    const launched = await res.json();
+    assert.equal(launched.nodes.length, 2);
+
+    const [workerNode, verifyNode] = launched.nodes;
+
+    // Wait for BOTH nodes to become Settled with ZERO manual clicks (auto-merge + auto-relay)
+    const start = Date.now();
+    while (Date.now() - start < 20_000) {
+      const n1 = app.bus.getNode(workerNode.id);
+      const n2 = app.bus.getNode(verifyNode.id);
+      if (n1?.status === RUN_STATUS.SETTLED && n2?.status === RUN_STATUS.SETTLED) break;
+      await new Promise((r) => setTimeout(r, 150));
+    }
+
+    assert.equal(app.bus.getNode(workerNode.id).status, RUN_STATUS.SETTLED);
+    assert.equal(app.bus.getNode(verifyNode.id).status, RUN_STATUS.SETTLED);
+    assert.ok(fs.existsSync(path.join(repoDir, 'hello.txt')), 'Worker change must be auto-merged to main');
+
+    // Wait briefly for debounced background RSI to silently distill .canvas-memory.md
+    await new Promise((r) => setTimeout(r, 500));
+    assert.ok(fs.existsSync(path.join(dataDir, '.canvas-memory.md')), 'Background M4 must silently export memory');
+  } finally {
+    await app.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});

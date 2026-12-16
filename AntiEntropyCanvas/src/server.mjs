@@ -9,6 +9,7 @@ import { SerialMergeQueue } from './merge-queue.mjs';
 import { SidecarAdvisorM1 } from './advisor-m1.mjs';
 import { DenoisedVerifierM3 } from './verifier-m3.mjs';
 import { CognitionDistillerM4 } from './distiller-m4.mjs';
+import { Autopilot } from './autopilot.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '../public');
@@ -82,39 +83,21 @@ export function createApp({ dataDir, defaultCwd } = {}) {
   const distiller = new CognitionDistillerM4({ bus, dataDir: resolvedDataDir });
   const recoveredOrphans = executor.recoverOrphans();
   const availableClis = detectAvailableClis();
+  const autopilot = new Autopilot({
+    bus,
+    executor,
+    mergeQueue,
+    advisor,
+    verifier,
+    distiller,
+    availableClis,
+  });
 
-  // Seed initial starter canvas on brand-new DB so first-time users see the paradigm immediately
-  if (bus.listNodes({ includeArchived: true }).length === 0) {
-    const n1 = bus.createNode({
-      type: 'cli',
-      title: '1. 环境与仓库巡检 (Shell)',
-      cli_type: 'shell',
-      command:
-        process.platform === 'win32'
-          ? 'Write-Output "Repo: $(Get-Location)"; Write-Output "Node: $(node -v)"; Write-Output "Summary: Workspace healthy and ready for parallel CLI runs."'
-          : 'echo "Repo: $(pwd)"; echo "Node: $(node -v)"; echo "Summary: Workspace healthy."',
-      cwd: resolvedDefaultCwd,
-      isolate_worktree: false,
-      x: 100,
-      y: 160,
-    });
-    const n2 = bus.createNode({
-      type: 'cli',
-      title: '2. 下游消费上游 Artifact (Shell/CLI)',
-      cli_type: 'shell',
-      command:
-        process.platform === 'win32'
-          ? 'Write-Output "Consumed structured upstream artifact (no raw PTY logs):"; Write-Output $env:AEC_UPSTREAM_JSON; Write-Output "Active G-4 Rules:"; Write-Output $env:AEC_G4_RULES'
-          : 'echo "Consumed structured upstream artifact:"; echo "$AEC_UPSTREAM_JSON"; echo "Active G-4 Rules:"; echo "$AEC_G4_RULES"',
-      cwd: resolvedDefaultCwd,
-      isolate_worktree: false,
-      x: 520,
-      y: 160,
-    });
-    bus.createEdge(n1.id, n2.id, 'artifact');
+  // Keep fresh canvas clean; only seed a single baseline project convention
+  if (bus.listMemoryRules({ activeOnly: false }).length === 0) {
     bus.addMemoryRule({
       tier: 'pinned',
-      rule_text: '禁止在节点间传递裸终端日志，所有跨节点输入必须走标准化 Artifact Envelope。',
+      rule_text: '所有跨任务协作仅传递结构化变更摘要与验证结果，不传递冗长原始日志。',
     });
   }
 
@@ -161,6 +144,19 @@ export function createApp({ dataDir, defaultCwd } = {}) {
           default_cwd: resolvedDefaultCwd,
           recovered_orphans: recoveredOrphans,
         });
+      }
+
+      // First-Principles One-Line Goal Launcher
+      if (method === 'POST' && pathname === '/api/launch') {
+        const body = await readJsonBody(req);
+        const launched = autopilot.launchGoal({
+          goal: body.goal,
+          cwd: body.cwd || resolvedDefaultCwd,
+          cli: body.cli || 'auto',
+          verifyCmd: body.verify_cmd || '',
+          command: body.command || '',
+        });
+        return sendJson(res, 201, launched);
       }
 
       // Nodes
@@ -354,6 +350,7 @@ export function createApp({ dataDir, defaultCwd } = {}) {
 
   const close = () =>
     new Promise((resolve) => {
+      autopilot.close();
       for (const client of sseClients) {
         try {
           client.end();
@@ -367,7 +364,7 @@ export function createApp({ dataDir, defaultCwd } = {}) {
       });
     });
 
-  return { server, bus, executor, mergeQueue, advisor, verifier, distiller, close };
+  return { server, bus, executor, mergeQueue, advisor, verifier, distiller, autopilot, close };
 }
 
 // Direct CLI entrypoint

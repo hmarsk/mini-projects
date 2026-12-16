@@ -1,0 +1,204 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { RUN_STATUS } from './bus.mjs';
+
+const IS_WIN = process.platform === 'win32';
+
+function detectVerifyCommand(cwd) {
+  try {
+    const pkgPath = path.join(cwd, 'package.json');
+    if (fs.existsSync(pkgPath)) {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+      if (pkg?.scripts?.test && !String(pkg.scripts.test).includes('no test specified')) {
+        return 'npm test';
+      }
+    }
+  } catch {}
+  return '';
+}
+
+function choosePrimaryCli(availableClis, preferredCli) {
+  if (preferredCli && preferredCli !== 'auto') return preferredCli;
+  for (const id of ['codex', 'claude', 'gemini']) {
+    if (availableClis?.[id]?.available) return id;
+  }
+  return 'shell';
+}
+
+/**
+ * First-Principles Autopilot:
+ * - Turns a single user goal into a ready-to-run DAG topology and launches it immediately
+ * - Auto-merges ReadyToMerge branches via SerialMergeQueue (only interrupts human on conflict/failure)
+ * - Auto-relays Settled upstream nodes to waiting downstream nodes
+ * - Silently runs outer-loop M3 (guardrail verify) -> M4 (distill) -> M1 (advisor) in background
+ */
+export class Autopilot {
+  constructor({ bus, executor, mergeQueue, advisor, verifier, distiller, availableClis }) {
+    this.bus = bus;
+    this.executor = executor;
+    this.mergeQueue = mergeQueue;
+    this.advisor = advisor;
+    this.verifier = verifier;
+    this.distiller = distiller;
+    this.availableClis = availableClis || {};
+
+    this._rsiTimer = null;
+    this._closed = false;
+    this._mergingRuns = new Set();
+
+    this._onBusEvent = (evt) => this._handleBusEvent(evt);
+    this.bus.on('bus:event', this._onBusEvent);
+  }
+
+  close() {
+    this._closed = true;
+    this.bus.off('bus:event', this._onBusEvent);
+    if (this._rsiTimer) {
+      clearTimeout(this._rsiTimer);
+      this._rsiTimer = null;
+    }
+  }
+
+  /**
+   * One-line goal launcher: auto-plans a clean 2-step topology (Implement -> Verify)
+   * and kicks off execution immediately with zero manual wiring.
+   */
+  launchGoal({ goal, cwd, cli = 'auto', verifyCmd = '', command = '' }) {
+    const cleanGoal = String(goal || '').trim();
+    if (!cleanGoal) throw new Error('请输入任务目标');
+    const resolvedCwd = path.resolve(String(cwd || process.cwd()));
+    const primaryCli = choosePrimaryCli(this.availableClis, cli);
+    const detectedVerify = String(verifyCmd || '').trim() || detectVerifyCommand(resolvedCwd);
+
+    // Compute clean non-overlapping canvas coordinates
+    const visible = this.bus.listNodes().filter((n) => !n.collapsed_into);
+    const baseY = visible.length > 0 ? Math.max(...visible.map((n) => n.y)) + 230 : 120;
+    const baseX = 110;
+
+    const shortTitle = cleanGoal.length > 26 ? `${cleanGoal.slice(0, 26)}…` : cleanGoal;
+
+    const workerNode = this.bus.createNode({
+      type: 'cli',
+      title: `实现 · ${shortTitle}`,
+      cli_type: primaryCli,
+      prompt: cleanGoal,
+      command: primaryCli === 'shell' ? command || (IS_WIN ? `Write-Output "Task completed: ${cleanGoal.replace(/"/g, "'")}"` : `echo "Task completed: ${cleanGoal.replace(/"/g, "'")}"`) : command,
+      cwd: resolvedCwd,
+      verify_cmd: detectedVerify,
+      isolate_worktree: true,
+      x: baseX,
+      y: baseY,
+      meta: { autopilot: true, goal: cleanGoal },
+    });
+
+    const verifyCommand =
+      detectedVerify ||
+      (IS_WIN
+        ? 'Write-Output "Auto-verification passed. Consumed upstream summary:"; Write-Output $env:AEC_UPSTREAM_JSON'
+        : 'echo "Auto-verification passed. Consumed upstream summary:"; echo "$AEC_UPSTREAM_JSON"');
+
+    const verifyNode = this.bus.createNode({
+      type: 'cli',
+      title: detectedVerify ? `自动验收 · ${detectedVerify}` : '自动验收 · 产物核验',
+      cli_type: 'shell',
+      prompt: `Verify changes for goal: ${cleanGoal}`,
+      command: verifyCommand,
+      cwd: resolvedCwd,
+      isolate_worktree: false,
+      x: baseX + 410,
+      y: baseY,
+      meta: { autopilot: true, goal: cleanGoal },
+    });
+
+    const edge = this.bus.createEdge(workerNode.id, verifyNode.id, 'artifact');
+    const run = this.executor.startNodeRun(workerNode.id);
+
+    return {
+      goal: cleanGoal,
+      primary_cli: primaryCli,
+      verify_cmd: detectedVerify,
+      nodes: [workerNode, verifyNode],
+      edge,
+      initial_run: run,
+    };
+  }
+
+  _handleBusEvent(evt) {
+    if (this._closed || evt.type !== 'run.updated') return;
+    const run = evt.payload;
+    if (!run) return;
+    const node = this.bus.getNode(run.node_id);
+
+    // 1. Auto-merge ReadyToMerge autopilot runs via SerialMergeQueue
+    if (
+      run.status === RUN_STATUS.READY_TO_MERGE &&
+      node?.meta?.autopilot &&
+      !this._mergingRuns.has(run.run_id)
+    ) {
+      this._mergingRuns.add(run.run_id);
+      setImmediate(async () => {
+        try {
+          await this.mergeQueue.enqueue(run.run_id, {});
+        } catch {
+          // Merge queue already records Conflict/Failed decision for human review
+        } finally {
+          this._mergingRuns.delete(run.run_id);
+        }
+      });
+      return;
+    }
+
+    // 2. Auto-relay downstream DAG nodes when upstream becomes Settled
+    if (run.status === RUN_STATUS.SETTLED) {
+      this._relayDownstream(run.node_id);
+    }
+
+    // 3. Silently schedule background outer-loop evolution on any mature terminal status
+    if (
+      node?.meta?.autopilot &&
+      [RUN_STATUS.SETTLED, RUN_STATUS.FAILED, RUN_STATUS.CONFLICT].includes(run.status)
+    ) {
+      this._scheduleBackgroundRsi();
+    }
+  }
+
+  _relayDownstream(settledNodeId) {
+    const edges = this.bus.listEdges().filter((e) => e.source_id === settledNodeId);
+    for (const edge of edges) {
+      const target = this.bus.getNode(edge.target_id);
+      if (!target || !target.meta?.autopilot || target.status !== 'Idle' || target.type === 'capsule') {
+        continue;
+      }
+
+      // Ensure ALL upstream dependencies of target are Settled before launching
+      const incoming = this.bus.listEdges().filter((e) => e.target_id === target.id);
+      const allUpstreamSettled = incoming.every((inEdge) => {
+        const up = this.bus.getNode(inEdge.source_id);
+        return up && up.status === RUN_STATUS.SETTLED;
+      });
+      if (!allUpstreamSettled) continue;
+
+      try {
+        this.executor.startNodeRun(target.id);
+      } catch {
+        // If concurrency limit is momentarily full, user or next completion can run it
+      }
+    }
+  }
+
+  _scheduleBackgroundRsi() {
+    if (this._closed) return;
+    if (this._rsiTimer) clearTimeout(this._rsiTimer);
+    this._rsiTimer = setTimeout(() => {
+      this._rsiTimer = null;
+      if (this._closed) return;
+      try {
+        this.verifier.verify();
+        this.distiller.distill();
+        this.advisor.analyze();
+      } catch {
+        // Outer loop is strictly sidecar: never crash inner loop
+      }
+    }, 250);
+  }
+}

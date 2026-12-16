@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Anti-Entropy Canvas — 多 CLI 反熵增协作画布</title>
+    <title>Anti-Entropy Canvas</title>
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
@@ -14,26 +14,62 @@
           <span class="tl tl-yellow"></span>
           <span class="tl tl-green"></span>
         </div>
-        <span class="dot live" id="bus-dot" title="Bus G SSE 连接状态"></span>
-        <strong class="brand-title">Anti-Entropy Canvas</strong>
-        <span class="badge pill-subtle" id="zoom-tier-badge">中景 · Artifact</span>
-        <span class="badge mono tabular" id="zoom-pct">100%</span>
+        <span class="dot live" id="bus-dot" title="实时连接"></span>
+        <strong class="brand-title">Canvas</strong>
       </div>
 
-      <div class="toolbar-actions">
-        <div class="segmented-group" role="group" aria-label="新增 CLI 节点">
-          <button class="seg-btn" data-add-cli="shell">+ Shell</button>
-          <button class="seg-btn" data-add-cli="codex">+ Codex</button>
-          <button class="seg-btn" data-add-cli="claude">+ Claude</button>
-          <button class="seg-btn" data-add-cli="gemini">+ Gemini</button>
+      <!-- First-Principles Spotlight Command Bar -->
+      <form class="command-bar" id="launch-form">
+        <input
+          type="text"
+          id="launch-cwd"
+          class="cmd-cwd"
+          placeholder="项目目录"
+          title="目标项目或 Git 仓库路径"
+        />
+        <span class="cmd-sep"></span>
+        <select id="launch-cli" class="cmd-cli" title="执行引擎">
+          <option value="auto">自动选择 CLI</option>
+          <option value="codex">Codex</option>
+          <option value="claude">Claude</option>
+          <option value="gemini">Gemini</option>
+          <option value="shell">Shell</option>
+        </select>
+        <span class="cmd-sep"></span>
+        <input
+          type="text"
+          id="launch-goal"
+          class="cmd-goal"
+          placeholder="输入你要做的事情，回车自动拆解、并行执行并验收…"
+          autocomplete="off"
+          required
+        />
+        <button type="submit" class="btn primary cmd-submit">开始</button>
+      </form>
+
+      <div class="top-right">
+        <button class="btn" id="btn-open-inbox">
+          待处理 <span class="pill-count tabular hidden" id="inbox-count">0</span>
+        </button>
+        <button class="btn" id="btn-open-rules">团队约定</button>
+        <div class="menu-wrap">
+          <button class="btn" id="btn-more-menu">更多 ▾</button>
+          <div class="dropdown-menu hidden" id="more-menu">
+            <div class="menu-label">手动编排（高级）</div>
+            <button class="menu-item" data-add-cli="codex">+ 添加 Codex 节点</button>
+            <button class="menu-item" data-add-cli="claude">+ 添加 Claude 节点</button>
+            <button class="menu-item" data-add-cli="gemini">+ 添加 Gemini 节点</button>
+            <button class="menu-item" data-add-cli="shell">+ 添加 Shell 节点</button>
+            <div class="menu-sep"></div>
+            <button class="menu-item" id="btn-connect-mode">连线模式：关</button>
+            <button class="menu-item" id="btn-collapse" disabled>收纳选中节点为胶囊 (0)</button>
+            <button class="menu-item" id="btn-fit">重置画布视口</button>
+            <div class="menu-sep"></div>
+            <div class="menu-label">本机已就绪引擎</div>
+            <div class="menu-clis" id="cli-pills"></div>
+          </div>
         </div>
-        <span class="divider"></span>
-        <button class="btn accent" id="btn-collapse" disabled>坍缩胶囊 (0)</button>
-        <button class="btn" id="btn-connect-mode">连线模式</button>
-        <button class="btn" id="btn-fit">重置视口</button>
       </div>
-
-      <div class="cli-status" id="cli-pills"></div>
     </header>
 
     <main class="workspace">
@@ -52,20 +88,30 @@
           <div class="nodes-layer" id="nodes-layer"></div>
         </div>
 
-        <div class="canvas-hint">
-          拖拽空白平移 · 滚轮缩放（语义缩放） · ⌘/Ctrl 点击多选坍缩 · 双击胶囊展开
+        <!-- Clean Empty State -->
+        <div class="empty-canvas hidden" id="empty-canvas">
+          <div class="empty-title">把复杂交给系统，把专注留给自己</div>
+          <div class="empty-sub">
+            在顶部输入一句目标，系统会自动分配独立隔离环境、并行执行、验收合入，并在后台持续总结经验。
+          </div>
+        </div>
+
+        <!-- Subtle bottom-left zoom pill -->
+        <div class="zoom-pill">
+          <span id="zoom-tier-badge">细节视图</span>
+          <span class="mono tabular" id="zoom-pct">100%</span>
         </div>
 
         <!-- macOS Toast Stack -->
         <div class="toast-stack" id="toast-stack"></div>
 
-        <!-- LRU Terminal Dock (Budget: 4 instances) -->
+        <!-- LRU Terminal Dock -->
         <section class="terminal-dock collapsed" id="terminal-dock">
           <div class="dock-header">
             <div class="dock-tabs" id="terminal-tabs"></div>
             <div class="dock-meta">
-              <span class="badge mono tabular" id="lru-budget-badge">LRU 0/4</span>
-              <button class="btn sm" id="btn-toggle-dock">展开终端</button>
+              <span class="badge mono tabular" id="lru-budget-badge">0/4</span>
+              <button class="btn sm" id="btn-toggle-dock">终端</button>
             </div>
           </div>
           <div class="dock-body" id="terminal-containers"></div>
@@ -74,118 +120,93 @@
             <input
               type="text"
               id="terminal-stdin"
-              placeholder="向当前聚焦运行中的 CLI 发送 stdin（单焦点独占锁）…"
+              placeholder="向当前终端发送输入…"
               autocomplete="off"
             />
             <button type="submit" class="btn sm primary">发送</button>
           </form>
         </section>
-      </section>
 
-      <aside class="side-panel">
-        <div class="side-tabs-wrap">
-          <nav class="side-tabs">
-            <button class="tab" data-tab="inspector">检查器</button>
-            <button class="tab" data-tab="inbox">
-              M2 收件箱 <span class="pill-count tabular" id="inbox-count">0</span>
-            </button>
-            <button class="tab active" data-tab="memory">RSI 进化</button>
-          </nav>
-        </div>
-
-        <div class="tab-pane" id="pane-inspector">
-          <div id="inspector-empty" class="empty-tip">
-            在画布上点选任意节点以编辑执行参数、查看标准化 Artifact Envelope 或触发运行。
+        <!-- On-Demand Floating Inspector Drawer (hidden by default so canvas gets 100% space) -->
+        <aside class="floating-drawer hidden" id="drawer">
+          <div class="drawer-head">
+            <strong id="drawer-title">详情</strong>
+            <button class="icon-close" id="btn-close-drawer" title="关闭">✕</button>
           </div>
-          <form id="inspector-form" class="inspector-form hidden">
-            <div class="form-row">
-              <label>节点标题</label>
-              <input type="text" name="title" required />
-            </div>
-            <div class="form-grid">
+
+          <div class="drawer-pane hidden" id="pane-inspector">
+            <form id="inspector-form" class="inspector-form">
               <div class="form-row">
-                <label>CLI 执行器</label>
-                <select name="cli_type">
-                  <option value="shell">Shell / Test Runner</option>
-                  <option value="codex">Codex CLI</option>
-                  <option value="claude">Claude Code</option>
-                  <option value="gemini">Gemini CLI</option>
-                </select>
+                <label>任务标题</label>
+                <input type="text" name="title" required />
               </div>
-              <div class="form-row checkbox-row">
-                <label>
-                  <input type="checkbox" name="isolate_worktree" />
-                  Worktree 隔离
-                </label>
+              <div class="form-grid">
+                <div class="form-row">
+                  <label>执行引擎</label>
+                  <select name="cli_type">
+                    <option value="shell">Shell</option>
+                    <option value="codex">Codex</option>
+                    <option value="claude">Claude</option>
+                    <option value="gemini">Gemini</option>
+                  </select>
+                </div>
+                <div class="form-row checkbox-row">
+                  <label>
+                    <input type="checkbox" name="isolate_worktree" />
+                    独立隔离分支
+                  </label>
+                </div>
               </div>
-            </div>
-            <div class="form-row">
-              <label>工作目录 (cwd)</label>
-              <input type="text" name="cwd" />
-            </div>
-            <div class="form-row">
-              <label>任务指令 / Prompt（自动注入上游 Artifact + G-4 记忆）</label>
-              <textarea name="prompt" rows="3"></textarea>
-            </div>
-            <div class="form-row">
-              <label>自定义 Shell 命令（留空则走 CLI 默认参数）</label>
-              <textarea name="command" rows="2"></textarea>
-            </div>
-            <div class="form-row">
-              <label>验证门禁命令 (verify_cmd)</label>
-              <input type="text" name="verify_cmd" placeholder="例如: npm test" />
-            </div>
-            <div class="form-actions">
-              <button type="submit" class="btn primary">保存配置</button>
-              <button type="button" class="btn danger" id="btn-delete-node">删除节点</button>
-            </div>
-
-            <div class="artifact-box">
-              <h4>最新结构化 Artifact Envelope（无裸日志）</h4>
-              <pre id="inspector-artifact">暂无产物</pre>
-            </div>
-          </form>
-        </div>
-
-        <div class="tab-pane" id="pane-inbox">
-          <div class="section-desc">
-            M2 人在环路网关：集中审批 G-1 策略提案与运行边界裁决。驳回理由可一键 Pin 入 G-4。
-          </div>
-          <h4 class="sub-heading">G-1 旁路参谋提案 (M1)</h4>
-          <div id="proposals-list" class="stack-list"></div>
-          <h4 class="sub-heading">运行态裁决事件 (G-2)</h4>
-          <div id="decisions-list" class="stack-list"></div>
-        </div>
-
-        <div class="tab-pane active" id="pane-memory">
-          <div class="section-desc">
-            正交外循环控制面（M1 → M2 → M3 → M4 → G-4）：只消费成熟真值窗（Loss Mask = 0）。
-          </div>
-          <div id="telemetry-card" class="card-item telemetry-card"></div>
-          <div class="rsi-actions-bar">
-            <button type="button" class="btn sm accent" id="btn-run-m1">M1 旁路参谋</button>
-            <button type="button" class="btn sm" id="btn-run-m3">M3 去噪验真</button>
-            <button type="button" class="btn sm primary" id="btn-run-m4">M4 定长蒸馏</button>
+              <div class="form-row">
+                <label>项目目录</label>
+                <input type="text" name="cwd" />
+              </div>
+              <div class="form-row">
+                <label>任务要求</label>
+                <textarea name="prompt" rows="3"></textarea>
+              </div>
+              <div class="form-row">
+                <label>自定义命令（可选）</label>
+                <textarea name="command" rows="2"></textarea>
+              </div>
+              <div class="form-row">
+                <label>自动验收命令（可选）</label>
+                <input type="text" name="verify_cmd" placeholder="例如: npm test" />
+              </div>
+              <div class="form-actions">
+                <button type="submit" class="btn primary">保存</button>
+                <button type="button" class="btn danger" id="btn-delete-node">删除</button>
+              </div>
+              <div class="artifact-box">
+                <h4>产出摘要</h4>
+                <pre id="inspector-artifact">暂无产出</pre>
+              </div>
+            </form>
           </div>
 
-          <h4 class="sub-heading">G-3 去噪验真与护栏回滚 (M3)</h4>
-          <div id="verifications-list" class="stack-list"></div>
+          <div class="drawer-pane hidden" id="pane-inbox">
+            <div class="section-desc">
+              只有在出现冲突、风险或系统有高把握优化建议时才会出现在这里。
+            </div>
+            <div id="proposals-list" class="stack-list"></div>
+            <div id="decisions-list" class="stack-list" style="margin-top: 8px"></div>
+          </div>
 
-          <h4 class="sub-heading">G-4 分层定长记忆</h4>
-          <form id="memory-form" class="inline-form">
-            <select name="tier">
-              <option value="pinned">Pinned</option>
-              <option value="distilled">Distilled</option>
-            </select>
-            <input type="text" name="rule_text" placeholder="添加全局硬约束或经验…" required />
-            <button type="submit" class="btn sm primary">添加</button>
-          </form>
-          <div id="memory-list" class="stack-list"></div>
+          <div class="drawer-pane hidden" id="pane-rules">
+            <div id="telemetry-card" class="card-item telemetry-card"></div>
 
-          <h4 class="sub-heading">外循环多态开关 (Bus G)</h4>
-          <div id="switches-list" class="stack-list"></div>
-        </div>
-      </aside>
+            <h4 class="sub-heading">团队硬规矩与自动经验</h4>
+            <form id="memory-form" class="inline-form">
+              <input type="text" name="rule_text" placeholder="写下一条以后所有任务都必须遵守的规矩…" required />
+              <button type="submit" class="btn sm primary">记住</button>
+            </form>
+            <div id="memory-list" class="stack-list"></div>
+
+            <h4 class="sub-heading">后台自动调优记录</h4>
+            <div id="verifications-list" class="stack-list"></div>
+          </div>
+        </aside>
+      </section>
     </main>
 
     <script type="module" src="/app.js"></script>
