@@ -1,4 +1,5 @@
 {
+  "$schema": "./cli-providers.schema.json",
   "$schema_note": "Declare any CLI executor here (or override locally in data/cli-providers.json). Supported placeholders in args: {{prompt}}, {{context_file}}, {{cwd}}.",
   "providers": [
     {

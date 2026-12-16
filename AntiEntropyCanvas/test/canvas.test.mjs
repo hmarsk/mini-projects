@@ -13,7 +13,7 @@ import {
 import { RunExecutor } from '../src/executor.mjs';
 import { SerialMergeQueue } from '../src/merge-queue.mjs';
 import { createApp } from '../src/server.mjs';
-import { buildSpawnSpec, loadCliProviders } from '../src/adapters.mjs';
+import { buildSpawnSpec, loadCliProviders, validateProvidersFile } from '../src/adapters.mjs';
 
 const IS_WIN = process.platform === 'win32';
 
@@ -618,6 +618,18 @@ test('First-Principles Autopilot: One-line /api/launch auto-executes, auto-merge
     });
     assert.equal(customSpec.useShell, false);
     assert.deepEqual(customSpec.args, ['--non-interactive', 'fix bug', '--ctx', '/tmp/ctx.md']);
+
+    // Self-describing /api/schema & explicit invalid config reporting for AI Agents
+    const schemaRes = await fetch(`${baseUrl}/api/schema`);
+    assert.equal(schemaRes.status, 200);
+    const schemaJson = await schemaRes.json();
+    assert.ok(Array.isArray(schemaJson.endpoints) && schemaJson.endpoints.length >= 10);
+
+    const badFile = path.join(dataDir, 'bad-providers.json');
+    fs.writeFileSync(badFile, '{ invalid json', 'utf8');
+    const badCheck = validateProvidersFile(badFile);
+    assert.equal(badCheck.ok, false);
+    assert.ok(badCheck.errors[0].includes('JSON parse error'));
 
     // Wait briefly for debounced background RSI to silently distill .canvas-memory.md
     await new Promise((r) => setTimeout(r, 500));

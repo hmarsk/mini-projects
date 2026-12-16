@@ -146,6 +146,42 @@ export function createApp({ dataDir, defaultCwd } = {}) {
         });
       }
 
+      // Machine-readable self-describing API schema for external AI Agents
+      if (method === 'GET' && pathname === '/api/schema') {
+        return sendJson(res, 200, {
+          name: 'AntiEntropyCanvas',
+          schema_version: '1.0',
+          providers_config: 'cli-providers.json (override: data/cli-providers.json)',
+          providers_schema: 'cli-providers.schema.json',
+          available_clis: availableClis,
+          endpoints: [
+            { method: 'POST', path: '/api/launch', body: { goal: 'string (required)', cwd: 'string?', cli: 'auto|<provider_id>?', verify_cmd: 'string?' }, description: 'One-line Autopilot goal launcher' },
+            { method: 'GET', path: '/api/snapshot', description: 'Full Bus G state projection (nodes, edges, runs, artifacts, decisions, proposals, verifications, memory_rules, switches, telemetry)' },
+            { method: 'GET', path: '/api/events', description: 'SSE real-time stream (bus events, rsi.pulse, terminal chunks)' },
+            { method: 'POST', path: '/api/nodes', body: { title: 'string', cli_type: 'string', cwd: 'string?', prompt: 'string?', command: 'string?', verify_cmd: 'string?', isolate_worktree: 'boolean?' } },
+            { method: 'POST', path: '/api/nodes/:id/run', description: 'Start an isolated CLI run for a node' },
+            { method: 'POST', path: '/api/edges', body: { source_id: 'string', target_id: 'string' }, description: 'Connect structured Artifact Envelope flow between nodes' },
+            { method: 'POST', path: '/api/runs/:runId/merge', description: 'Enqueue ReadyToMerge branch into SerialMergeQueue' },
+            { method: 'POST', path: '/api/decisions/:id/resolve', body: { status: 'approved|rejected', reason: 'string?', pin_rule: 'boolean?' } },
+            { method: 'POST', path: '/api/proposals/:id/resolve', body: { status: 'approved|rejected', reason: 'string?', pin_rule: 'boolean?' } },
+            { method: 'POST', path: '/api/memory', body: { tier: 'pinned|distilled', rule_text: 'string' } },
+            { method: 'GET', path: '/api/telemetry', description: 'Mature-window ground truth metrics (Loss Mask = 0)' },
+            { method: 'POST', path: '/api/outer/m1/analyze', description: 'Run M1 sidecar strategy advisor' },
+            { method: 'POST', path: '/api/outer/m3/verify', body: { min_samples: 'integer 1..100?' }, description: 'Run M3 denoised verifier & guardrail rollback' },
+            { method: 'POST', path: '/api/outer/m4/distill', description: 'Run M4 fixed-length cognition distiller' },
+          ],
+          runtime_env_contract: [
+            'AEC_RUN_ID',
+            'AEC_NODE_ID',
+            'AEC_PORT_OFFSET',
+            'AEC_WORKTREE',
+            'AEC_CONTEXT_FILE',
+            'AEC_UPSTREAM_JSON',
+            'AEC_G4_RULES',
+          ],
+        });
+      }
+
       // First-Principles One-Line Goal Launcher
       if (method === 'POST' && pathname === '/api/launch') {
         const body = await readJsonBody(req);

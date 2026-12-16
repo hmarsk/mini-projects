@@ -43,15 +43,75 @@ function detectCommand(bin) {
   return all[0] || null;
 }
 
-function readProvidersFromFile(filePath) {
-  if (!filePath || !fs.existsSync(filePath)) return [];
-  try {
-    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    if (!Array.isArray(raw?.providers)) return [];
-    return raw.providers.filter((p) => p && typeof p.id === 'string' && p.id.trim());
-  } catch {
-    return [];
+export function validateProvidersFile(filePath) {
+  if (!filePath || !fs.existsSync(filePath)) {
+    return { ok: true, exists: false, file: filePath, errors: [], providers: [] };
   }
+  let raw;
+  try {
+    raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch (err) {
+    return {
+      ok: false,
+      exists: true,
+      file: filePath,
+      errors: [`JSON parse error in ${filePath}: ${err.message}`],
+      providers: [],
+    };
+  }
+  const errors = [];
+  const valid = [];
+  if (!Array.isArray(raw?.providers)) {
+    errors.push(`${filePath}: root "providers" must be an array`);
+  } else {
+    raw.providers.forEach((p, idx) => {
+      if (!p || typeof p !== 'object') {
+        errors.push(`${filePath}: providers[${idx}] must be an object`);
+        return;
+      }
+      if (typeof p.id !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,31}$/.test(p.id.trim())) {
+        errors.push(`${filePath}: providers[${idx}].id must match /^[a-z0-9][a-z0-9_-]{0,31}$/`);
+        return;
+      }
+      if (typeof p.binary !== 'string' || !p.binary.trim()) {
+        errors.push(`${filePath}: providers[${idx}].binary is required`);
+        return;
+      }
+      if (p.args !== undefined && !Array.isArray(p.args)) {
+        errors.push(`${filePath}: providers[${idx}].args must be an array of strings`);
+        return;
+      }
+      valid.push({ ...p, id: p.id.trim() });
+    });
+  }
+  return { ok: errors.length === 0, exists: true, file: filePath, errors, providers: valid };
+}
+
+function readProvidersFromFile(filePath) {
+  const res = validateProvidersFile(filePath);
+  if (!res.ok) {
+    console.warn(`[AntiEntropyCanvas] Invalid CLI provider config:\n  - ${res.errors.join('\n  - ')}`);
+  }
+  return res.providers;
+}
+
+export function checkProvidersConfig({ dataDir = path.resolve(__dirname, '../data') } = {}) {
+  const baseCheck = validateProvidersFile(DEFAULT_PROVIDERS_FILE);
+  const localCheck = validateProvidersFile(path.join(dataDir, 'cli-providers.json'));
+  const errors = [...baseCheck.errors, ...localCheck.errors];
+  const detected = detectAvailableClis({ dataDir });
+  return {
+    ok: errors.length === 0,
+    errors,
+    files_checked: [baseCheck.file, localCheck.exists ? localCheck.file : `${localCheck.file} (optional, not created)`],
+    detected_clis: Object.values(detected).map((c) => ({
+      id: c.id,
+      label: c.label,
+      available: c.available,
+      binary: c.binary,
+      priority: c.priority,
+    })),
+  };
 }
 
 /**

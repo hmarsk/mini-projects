@@ -6,6 +6,7 @@
   "description": "Anti-Entropy Multi-CLI Collaboration & Infinite Canvas Orchestrator (Dual-Loop + Star Bus G)",
   "scripts": {
     "start": "node src/server.mjs",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs",
+    "check:providers": "node -e \"import('./src/adapters.mjs').then(m => { const r = m.checkProvidersConfig(); console.log(JSON.stringify(r, null, 2)); if (!r.ok) process.exit(1); })\""
   }
 }
