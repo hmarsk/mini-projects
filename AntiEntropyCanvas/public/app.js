@@ -1113,6 +1113,8 @@ async function refreshSnapshot() {
 
   const cwdInput = $('#launch-cwd');
   if (cwdInput && !cwdInput.value) cwdInput.value = state.default_cwd;
+  const verEl = $('#app-version');
+  if (verEl && snap.version) verEl.textContent = `v${snap.version}`;
   renderAll();
 }
 

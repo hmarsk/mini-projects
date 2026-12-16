@@ -13,6 +13,13 @@ import { Autopilot } from './autopilot.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '../public');
+const PKG_VERSION = (() => {
+  try {
+    return JSON.parse(fs.readFileSync(path.resolve(__dirname, '../package.json'), 'utf8')).version || '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+})();
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -139,6 +146,7 @@ export function createApp({ dataDir, defaultCwd } = {}) {
 
       if (method === 'GET' && pathname === '/api/snapshot') {
         return sendJson(res, 200, {
+          version: PKG_VERSION,
           ...bus.getSnapshot(),
           available_clis: availableClis,
           default_cwd: resolvedDefaultCwd,
@@ -150,6 +158,7 @@ export function createApp({ dataDir, defaultCwd } = {}) {
       if (method === 'GET' && pathname === '/api/schema') {
         return sendJson(res, 200, {
           name: 'AntiEntropyCanvas',
+          version: PKG_VERSION,
           schema_version: '1.0',
           providers_config: 'cli-providers.json (override: data/cli-providers.json)',
           providers_schema: 'cli-providers.schema.json',

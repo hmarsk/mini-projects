@@ -1,0 +1,59 @@
+# Changelog
+
+本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [语义化版本](https://semver.org/lang/zh-CN/) 规范。
+
+## [0.5.0] - 2026-12-16
+
+### Added
+- **声明式多 CLI 注册表**：新增 `cli-providers.json` 与标准 JSON Schema `cli-providers.schema.json`，支持通过 `data/cli-providers.json` 零代码扩展任意 CLI（内置 `AGY CLI`、`Codex CLI`、`Claude Code`、`OpenCode`、`Aider`、`Shell`），前后端全动态渲染。
+- **AI-Native 基础设施**：新增 `AGENTS.md` 入口手册、`npm run check:providers` 显式配置校验与告警、以及 `GET /api/schema` 自描述接口。
+- **图文使用指南**：新增 `docs/USAGE.md` 及两张高清实拍截图（`docs/images/canvas-minimal.png`、`docs/images/rsi-kinetic.png`）。
+- **版本体系**：服务端与前端顶栏动态透出 `package.json` 版本号。
+
+### Changed
+- 将默认 Google 侧执行器从 `Gemini CLI` 升级为本机原生 `AGY CLI` (`agy -p`)，保留 `gemini` 别名向下兼容。
+
+## [0.4.0] - 2026-12-16
+
+### Added
+- **第一性原理 `Autopilot` 全自动编排**（`src/autopilot.mjs` + `POST /api/launch`）：一句话目标自动拆解拓扑、自动 Worktree 隔离执行、自动串行合入、DAG 自动接力、后台静默执行 `M3 -> M4 -> M1` 外循环。
+- **macOS HIG 极简视觉与 Kinetic RSI 动效**：
+  - 顶部 Spotlight 一句话任务栏 + 全屏毛玻璃画布 + 按需滑出抽屉，界面彻底隐藏内部架构代号；
+  - 新增顶部 **RSI 灵动岛（Dynamic Island）**、Apple Intelligence 旋转极光节点边框、SVG 流光粒子连线、以及可展开的**熵减脉搏浮层**（SVG 面积趋势曲线 + 进化心跳流 + 一键演示脉冲）。
+
+## [0.3.0] - 2026-12-16
+
+### Added
+- **Phase 3：`M3` 去噪验证器与护栏自动回滚**（`src/verifier-m3.mjs`）：新增开关版本审计表 `switch_history` 与 `G-3` 验真表 `verifications`，样本不足静默观测、命中硬护栏自动回滚至上一稳定版本并在 `M2` 告警、未触碰护栏坚决固化留存复利。
+- **`M4` 消费 `G-3` 闭环**：完整闭合 `G0 -> M1 -> G1 -> M2 -> G2 -> M3 -> G3 -> M4 -> G4 -> M1` 全外循环。
+
+### Fixed（Codex 双模型交叉审查加固）
+- 在 `BEGIN IMMEDIATE` 事务内执行 CAS 复查，防止旧观测覆盖新开关值；
+- 使用单调递增 SQLite `rowid` 划分开关生效边界，消除同毫秒归因错位；
+- 护栏比较改为整数千分位，消除 IEEE-754 浮点误差绕过护栏。
+
+## [0.2.0] - 2026-12-16
+
+### Added
+- **Phase 2：`M1` 旁路参谋引擎与 `M4` 自动定长蒸馏**（`src/advisor-m1.mjs`、`src/distiller-m4.mjs`）：新增 `G-1` 指纹限流提案队列、成熟窗真值遥测（严格 `Loss Mask = 0`）、分层定长记忆原子刷新与 `.canvas-memory.md` 快照导出。
+- 完整架构设计文档落盘至 `docs/ARCHITECTURE.md`。
+
+### Fixed（Codex 双模型交叉审查加固）
+- `resolveProposal` 与 `replaceDistilledRules` 纳入 SQLite 事务保证原子性；
+- 严格校验开关值与窗口参数范围；`M4` 蒸馏已采纳策略按 `switch_key` 去重并核对当前生效值。
+
+## [0.1.0] - 2026-12-16
+
+### Added
+- **Phase 1：可靠内循环 + 无限画布原型**：
+  - 星型唯一真相源总线 `G`（Single-Writer + 内置 `node:sqlite` WAL）；
+  - 标准化 `Artifact Envelope`（硬限 `<= 1k tokens`，严禁传递裸终端日志）；
+  - 可靠状态机、租约心跳、崩溃孤儿进程树回收、Git Worktree + `AEC_PORT_OFFSET` 隔离、无背压 Ring Buffer 终端流；
+  - 串行合入队列（`SerialMergeQueue`）+ 合入后组合复验与失败回滚；
+  - 原生无限画布（三层语义缩放、LRU 4 终端池、可逆胶囊坍缩）。
+
+### Fixed（Codex 双模型交叉审查加固）
+- Windows 下 AI CLI 禁用 `shell: true` 防命令注入；
+- 串行合入前校验主仓库工作区干净，保护用户未提交修改；
+- 启动恢复校验进程创建时间防误杀复用 PID；
+- 合入按 `run_id` 精确认证 Artifact；LRU 终端池增加请求序号防异步切页竞态。
