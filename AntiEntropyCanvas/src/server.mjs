@@ -132,7 +132,7 @@ export function createApp({
     });
   }
 
-  if (demoMode && bus.listNodes({ includeArchived: true }).length === 0) {
+  const seedDemoTopology = () => {
     const n1 = bus.createNode({
       title: '1. 架构拆解 · AGY',
       cli_type: 'agy',
@@ -196,6 +196,10 @@ export function createApp({
       tier: 'distilled',
       rule_text: '[优等生画像] AGY + Codex 协作在近期成熟任务中一次通过率 100%，适合核心架构与实现分工。',
     });
+  };
+
+  if (demoMode && bus.listNodes({ includeArchived: true }).length === 0) {
+    seedDemoTopology();
   }
 
   // SSE clients
@@ -288,6 +292,7 @@ export function createApp({
       if (method === 'GET' && pathname === '/api/snapshot') {
         return sendJson(res, 200, {
           version: PKG_VERSION,
+          demo_mode: Boolean(demoMode),
           ...bus.getSnapshot(),
           available_clis: availableClis,
           default_cwd: resolvedDefaultCwd,
@@ -516,6 +521,72 @@ export function createApp({
         }
         const out = verifier.verify({ minSamples });
         return sendJson(res, 200, out);
+      }
+
+      // Demo-mode interactive scenarios (only active when AEC_DEMO_MODE=true)
+      if (demoMode && method === 'POST' && pathname === '/api/demo/simulate-rsi') {
+        const nodes = bus.listNodes();
+        const targetNode = nodes[0] || bus.createNode({ title: '并发演示节点', cli_type: 'codex', cwd: resolvedDefaultCwd });
+
+        // 1. Simulate a risky concurrency bump (3 -> 6) that causes 2 merge conflicts + 1 failure
+        bus.setSwitch('max_concurrent_runs', 6, { source: 'manual' });
+        bus.createRun({ node_id: targetNode.id, cli_type: 'codex', status: 'Conflict' });
+        bus.createRun({ node_id: targetNode.id, cli_type: 'codex', status: 'Conflict' });
+        bus.createRun({ node_id: targetNode.id, cli_type: 'codex', status: 'Failed' });
+
+        // 2. M3 detects guardrail breach and auto-rolls back to 3
+        const m3 = verifier.verify({ minSamples: 3 });
+        // 3. M4 distills the rollback lesson into G-4 memory
+        const m4 = distiller.distill();
+        // 4. M1 proposes stepping down concurrency further if conflict rate remains high
+        const m1 = advisor.analyze();
+
+        const stages = [
+          {
+            delay: 0,
+            stage: 'verify',
+            tone: 'danger',
+            title: '🔴 命中并发冲突硬护栏 · 已自动回滚止损',
+            detail: `max_concurrent_runs: 6 → 3（自动回滚 ${m3.rolled_back} 项）`,
+          },
+          {
+            delay: 1800,
+            stage: 'distill',
+            tone: 'aurora',
+            title: '✨ 定长蒸馏完成 · 护栏教训写入长期记忆',
+            detail: `已刷新 ${m4.inserted.length} 条经验（${m4.used_chars}/${m4.budget_chars} chars）`,
+          },
+          {
+            delay: 3600,
+            stage: 'advise',
+            tone: 'warn',
+            title: '💡 旁路参谋已生成优化建议 · 请查看右上角待处理',
+            detail: m1.submitted[0]?.title || '已推送高杠杆策略建议与止损告警',
+          },
+        ];
+        for (const s of stages) {
+          setTimeout(() => bus._emitChange('rsi.pulse', s), s.delay);
+        }
+        return sendJson(res, 200, { ok: true, m3, m4, m1 });
+      }
+
+      if (demoMode && method === 'POST' && pathname === '/api/demo/reset') {
+        executor.shutdownAll();
+        bus.db.exec(`
+          DELETE FROM edges;
+          DELETE FROM artifacts;
+          DELETE FROM runs;
+          DELETE FROM nodes;
+          DELETE FROM decisions;
+          DELETE FROM proposals;
+          DELETE FROM switch_history;
+          DELETE FROM verifications;
+          DELETE FROM memory_rules WHERE tier = 'distilled';
+        `);
+        bus.setSwitch('max_concurrent_runs', 3, { source: 'manual', recordHistory: false });
+        seedDemoTopology();
+        bus._emitChange('demo.reset', { ok: true });
+        return sendJson(res, 200, { ok: true });
       }
 
       // Live visual demo pulse (non-destructive: broadcasts kinetic RSI stages over SSE)

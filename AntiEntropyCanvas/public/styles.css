@@ -269,6 +269,39 @@ body {
   border-color: rgba(10, 132, 255, 0.4);
   color: #64b5ff;
 }
+.badge.demo-badge {
+  background: rgba(191, 90, 242, 0.18);
+  border-color: rgba(191, 90, 242, 0.45);
+  color: #e4b5ff;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+/* Demo Mode Floating Scenario Bar */
+.demo-bar {
+  position: absolute;
+  left: 50%;
+  bottom: 62px;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px 6px 13px;
+  background: rgba(26, 27, 34, 0.88);
+  backdrop-filter: saturate(180%) blur(22px);
+  -webkit-backdrop-filter: saturate(180%) blur(22px);
+  border: 1px solid var(--hairline-strong);
+  box-shadow: var(--inner-highlight), var(--shadow-popover);
+  border-radius: 999px;
+  z-index: 22;
+}
+.demo-bar-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--label-secondary);
+  margin-right: 2px;
+}
 
 /* Dropdown Menu */
 .menu-wrap {

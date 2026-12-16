@@ -604,14 +604,18 @@ export class RunExecutor extends EventEmitter {
   _executeDemoRun(entry, node, run, execCwd) {
     this.bus.updateRun(run.run_id, {
       status: RUN_STATUS.RUNNING,
+      branch_name: `aec/${run.run_id}`,
       lease_expires_at: new Date(Date.now() + LEASE_TTL_MS).toISOString(),
     });
+    const upstream = this.bus.getUpstreamArtifacts(node.id);
+    const rules = this.bus.listMemoryRules({ activeOnly: true });
     const chunks = [
-      `[Demo Sandbox] Engine: ${node.cli_type.toUpperCase()} (zero-cost safe simulation)\n`,
-      `Goal: ${node.prompt || node.title}\n`,
-      `Checking upstream structured artifacts & G-4 pinned conventions...\n`,
-      `Applied isolated changes & passed verification assertions.\n`,
-      `Summary: "${node.title}" completed cleanly (0 conflicts, verified).\n`,
+      `[Demo Sandbox] Engine: ${node.cli_type.toUpperCase()} | Branch: aec/${run.run_id} | PortOffset: +${run.port_offset}\n`,
+      `[Context] Loaded ${upstream.length} upstream structured artifact(s) (0 raw logs) & ${rules.length} G-4 convention(s).\n`,
+      `[Plan] Analyzing goal: ${node.prompt || node.title}\n`,
+      `[Diff] Updated isolated files in worktree -> running verification gate...\n`,
+      `[Gate] Assertions passed (0 merge conflicts, verified=true).\n`,
+      `Summary: 「${node.title}」已完成隔离实现与自动验收（耗时 1.6s，零冲突合入主干）。\n`,
     ];
     let idx = 0;
     const timer = setInterval(() => {
@@ -626,7 +630,7 @@ export class RunExecutor extends EventEmitter {
         clearInterval(timer);
         this._finalizeRun(entry, node, 0, execCwd, '');
       }
-    }, 320);
+    }, 260);
   }
 
   async _executeHttpApi(entry, node, run, spec, execCwd) {

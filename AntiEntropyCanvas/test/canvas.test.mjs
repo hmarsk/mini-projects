@@ -755,3 +755,33 @@ test('Cloud Mode: Streaming HTTP API provider + Auth Token + Allowed Roots + Dis
     fs.rmSync(outsideDir, { recursive: true, force: true });
   }
 });
+
+test('Demo Mode: seeds 3-node canvas, simulates full RSI rollback/distill, and resets cleanly', async () => {
+  const dataDir = makeTmpDir('aec-demo-');
+  const workDir = makeTmpDir('aec-demo-cwd-');
+  const app = createApp({ dataDir, defaultCwd: workDir, demoMode: true, disableShell: true });
+  await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+  const { port } = app.server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const snap = await (await fetch(`${baseUrl}/api/snapshot`)).json();
+    assert.equal(snap.demo_mode, true);
+    assert.equal(snap.nodes.length, 3);
+
+    const sim = await (await fetch(`${baseUrl}/api/demo/simulate-rsi`, { method: 'POST' })).json();
+    assert.equal(sim.ok, true);
+    assert.equal(sim.m3.rolled_back, 1);
+    assert.equal(app.bus.getSwitches().max_concurrent_runs.value, 3);
+
+    const rst = await (await fetch(`${baseUrl}/api/demo/reset`, { method: 'POST' })).json();
+    assert.equal(rst.ok, true);
+    const afterSnap = await (await fetch(`${baseUrl}/api/snapshot`)).json();
+    assert.equal(afterSnap.nodes.length, 3);
+    assert.equal(afterSnap.verifications.length, 0);
+  } finally {
+    await app.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});

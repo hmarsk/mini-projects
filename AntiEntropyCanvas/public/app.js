@@ -984,6 +984,49 @@ function bindEvents() {
     { passive: false }
   );
 
+  // Demo Scenario Bar buttons (only visible in AEC_DEMO_MODE)
+  $('#btn-demo-launch')?.addEventListener('click', async () => {
+    const samples = [
+      '为支付回调接口增加幂等校验与单元测试',
+      '给搜索结果页增加骨架屏并优化首屏渲染',
+      '重构 Webhook 重试队列并补充超时熔断保护',
+    ];
+    const goal = samples[Math.floor(Math.random() * samples.length)];
+    try {
+      const res = await api('/api/launch', {
+        method: 'POST',
+        body: { goal, cwd: state.default_cwd, cli: 'auto' },
+      });
+      showToast(`已启动演示编排：「${goal}」`, 'ok');
+      if (res.initial_run?.run_id) {
+        openTerminalForRun(res.initial_run.run_id, res.nodes[0]?.title);
+      }
+    } catch (err) {
+      showToast(err.message, 'danger');
+    }
+  });
+
+  $('#btn-demo-rsi')?.addEventListener('click', async () => {
+    try {
+      await api('/api/demo/simulate-rsi', { method: 'POST', body: {} });
+      $('#pulse-overlay').classList.remove('hidden');
+      showToast('正在直播完整 RSI 自愈闭环（硬护栏回滚 → 蒸馏记忆 → 参谋提案）', 'warn');
+    } catch (err) {
+      showToast(err.message, 'danger');
+    }
+  });
+
+  $('#btn-demo-reset')?.addEventListener('click', async () => {
+    try {
+      await api('/api/demo/reset', { method: 'POST', body: {} });
+      state.selectedIds.clear();
+      closeDrawer();
+      showToast('已重置为清爽的 3 节点初始演示拓扑', 'ok');
+    } catch (err) {
+      showToast(err.message, 'danger');
+    }
+  });
+
   // Dynamic Island & Evolution Pulse Overlay
   $('#rsi-island').addEventListener('click', (e) => {
     e.stopPropagation();
@@ -1136,6 +1179,9 @@ async function refreshSnapshot() {
   if (cwdInput && !cwdInput.value) cwdInput.value = state.default_cwd;
   const verEl = $('#app-version');
   if (verEl && snap.version) verEl.textContent = `v${snap.version}`;
+  const isDemo = Boolean(snap.demo_mode);
+  $('#demo-badge')?.classList.toggle('hidden', !isDemo);
+  $('#demo-bar')?.classList.toggle('hidden', !isDemo);
   renderAll();
 }
 

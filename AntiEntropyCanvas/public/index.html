@@ -17,6 +17,7 @@
         <span class="dot live" id="bus-dot" title="实时连接"></span>
         <strong class="brand-title">Canvas</strong>
         <span class="badge muted mono" id="app-version"></span>
+        <span class="badge demo-badge hidden" id="demo-badge" title="零成本安全演示沙箱">DEMO</span>
       </div>
 
       <!-- First-Principles Spotlight Command Bar -->
@@ -137,6 +138,14 @@
         <div class="zoom-pill">
           <span id="zoom-tier-badge">细节视图</span>
           <span class="mono tabular" id="zoom-pct">100%</span>
+        </div>
+
+        <!-- Demo Scenario Bar (shown ONLY when AEC_DEMO_MODE=true) -->
+        <div class="demo-bar hidden" id="demo-bar">
+          <span class="demo-bar-label">一键体验</span>
+          <button type="button" class="btn sm primary" id="btn-demo-launch">▶ 并行开发演练</button>
+          <button type="button" class="btn sm accent" id="btn-demo-rsi">⚡ 触发 RSI 自愈回滚</button>
+          <button type="button" class="btn sm" id="btn-demo-reset">↺ 重置演示</button>
         </div>
 
         <!-- macOS Toast Stack -->
