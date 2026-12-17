@@ -27,11 +27,17 @@ const state = {
   activeTerminalRunId: null,
   terminalOpenSeq: 0,
 
+  // Fast O(1) lookup indexes rebuilt on snapshot refresh
+  nodeMap: new Map(),
+  artifactMap: new Map(),
+  runMap: new Map(),
+
   // Kinetic RSI Dynamic Island state
   pulseLog: [],
   islandTimer: null,
   auroraFlashUntil: 0,
   hasAutoFitted: false,
+  refreshTimer: null,
 };
 
 const STATUS_LABELS = {
@@ -81,11 +87,11 @@ async function api(path, opts = {}) {
 }
 
 function getArtifactById(id) {
-  return state.artifacts.find((a) => a.artifact_id === id) || null;
+  return state.artifactMap.get(id) || null;
 }
 
 function getRunById(id) {
-  return state.runs.find((r) => r.run_id === id) || null;
+  return state.runMap.get(id) || null;
 }
 
 function getZoomTier(z) {
@@ -259,10 +265,10 @@ function visibleNodes() {
 }
 
 function resolveAnchorNode(nodeId) {
-  const node = state.nodes.find((n) => n.id === nodeId);
+  const node = state.nodeMap.get(nodeId);
   if (!node) return null;
   if (node.collapsed_into) {
-    return state.nodes.find((n) => n.id === node.collapsed_into) || null;
+    return state.nodeMap.get(node.collapsed_into) || null;
   }
   return node;
 }
@@ -367,20 +373,23 @@ function renderEdges() {
     path.setAttribute('class', `edge-path ${isVerified ? 'verified' : ''}`);
     svg.appendChild(path);
 
-    // Kinetic flow stream + glowing orb along the curve
-    const isActiveFlow =
-      isVerified || ['Running', 'Provisioning', 'Verifying', 'Merging'].includes(src.status);
-    if (isActiveFlow) {
+    // Active-Frontier Flow: only animate kinetic stream & glowing orb on active wave edges
+    // (settled edges stay calm Apple-green lines so the live frontier stands out sharply)
+    const activeStatuses = ['Queued', 'Provisioning', 'Running', 'Verifying', 'Merging'];
+    const isFrontier =
+      activeStatuses.includes(src.status) ||
+      (src.status === 'Settled' && activeStatuses.includes(dst.status));
+    if (isFrontier) {
       const flow = document.createElementNS('http://www.w3.org/2000/svg', 'path');
       flow.setAttribute('d', d);
       flow.setAttribute('class', `edge-flow ${isVerified ? 'verified' : ''}`);
       svg.appendChild(flow);
 
       const orb = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-      orb.setAttribute('r', '3.2');
+      orb.setAttribute('r', '3.6');
       orb.setAttribute('class', `edge-orb ${isVerified ? 'verified' : ''}`);
       const anim = document.createElementNS('http://www.w3.org/2000/svg', 'animateMotion');
-      anim.setAttribute('dur', isVerified ? '2.8s' : '1.4s');
+      anim.setAttribute('dur', '1.35s');
       anim.setAttribute('repeatCount', 'indefinite');
       anim.setAttribute('path', d);
       orb.appendChild(anim);
@@ -750,6 +759,19 @@ function triggerIslandPulse({ title, detail = '', tone = 'aurora', stage = 'dist
 function renderIslandAmbient() {
   const island = $('#rsi-island');
   if (!island || island.classList.contains('pulsing')) return;
+  const nodes = visibleNodes();
+  const activeCount = nodes.filter((n) =>
+    ['Queued', 'Provisioning', 'Running', 'Verifying', 'Merging'].includes(n.status)
+  ).length;
+  const settledCount = nodes.filter((n) => n.status === 'Settled').length;
+  const maxConc = Number(state.switches.max_concurrent_runs?.value ?? 3);
+
+  if (activeCount > 0) {
+    $('#island-title').textContent = `⚡ ${activeCount}/${maxConc} 路并发推进中`;
+    $('#island-rate').textContent = `${settledCount}/${nodes.length}`;
+    return;
+  }
+
   const t = state.telemetry;
   const pct = t && t.total_mature > 0 ? `${Math.round(t.settled_rate * 100)}%` : '就绪';
   $('#island-title').textContent = '自愈运行中';
@@ -1183,6 +1205,9 @@ async function refreshSnapshot() {
   state.edges = snap.edges || [];
   state.runs = snap.runs || [];
   state.artifacts = snap.artifacts || [];
+  state.nodeMap = new Map(state.nodes.map((n) => [n.id, n]));
+  state.artifactMap = new Map(state.artifacts.map((a) => [a.artifact_id, a]));
+  state.runMap = new Map(state.runs.map((r) => [r.run_id, r]));
   state.decisions = snap.decisions || [];
   state.proposals = snap.proposals || [];
   state.switch_history = snap.switch_history || [];
@@ -1207,6 +1232,14 @@ async function refreshSnapshot() {
   }
 }
 
+function scheduleRefreshSnapshot() {
+  if (state.refreshTimer) return;
+  state.refreshTimer = setTimeout(() => {
+    state.refreshTimer = null;
+    refreshSnapshot().catch(console.error);
+  }, 60);
+}
+
 function connectSse() {
   const es = new EventSource('/api/events');
   es.addEventListener('hello', () => $('#bus-dot').classList.add('live'));
@@ -1218,7 +1251,7 @@ function connectSse() {
         return;
       }
     } catch {}
-    refreshSnapshot().catch(console.error);
+    scheduleRefreshSnapshot();
   });
   es.addEventListener('terminal', (ev) => {
     const data = JSON.parse(ev.data);

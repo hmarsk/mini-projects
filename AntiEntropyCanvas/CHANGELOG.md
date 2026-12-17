@@ -2,6 +2,17 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [语义化版本](https://semver.org/lang/zh-CN/) 规范。
 
+## [0.7.0] - 2026-12-17
+
+### Added
+- **18 节点 7 阶段企业级多并行/多串行演示拓扑**（拆离至独立模块 `src/demo-scenarios.mjs`）：支持 4 路并行扇出、跨支路交叉审查、双子系统汇流、全链路 E2E/红队扫描、一键模拟 RSI 护栏回滚与一键重置。
+- **Autopilot 并发槽位释放重调度**（`src/autopilot.mjs`）：`_drainReadyNodes()` 在任意任务释放并发槽位时自动扫描并补位调度所有就绪节点，彻底消除扇出大于并发上限时的下游饿死。
+- **灵动岛实时并发与波次进度**：多路并行推进时顶部灵动岛实时显示 `⚡ N/M 路并发推进中 · X/Y`，全部完成后自动回归安静态。
+- **GitHub Actions CI**：新增 `.github/workflows/anti-entropy-canvas-ci.yml`，每次提交自动在 Node 24 执行 `check:providers` 与全量集成测试。
+
+### Changed
+- **无限画布性能与视觉聚焦升级**（`public/app.js`）：SSE 刷新改为 `60ms` 合并防抖，建立 `Map` 索引将查找复杂度从 `O(V×E)` 降为 `O(1)`；流光粒子收敛至**活跃前沿连线（Active Frontier）**，已完成边保持安静苹果绿实线；新增自适应包围盒居中缩放 `fitToContent()`。
+
 ## [0.6.0] - 2026-12-16
 
 ### Added

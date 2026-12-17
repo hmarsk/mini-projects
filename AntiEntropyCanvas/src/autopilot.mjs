@@ -181,9 +181,16 @@ export class Autopilot {
       return;
     }
 
-    // 2. Auto-relay downstream DAG nodes when upstream becomes Settled
-    if (run.status === RUN_STATUS.SETTLED) {
-      this._relayDownstream(run.node_id);
+    // 2. Auto-relay & drain ready autopilot nodes whenever any run frees a concurrency slot
+    if (
+      [
+        RUN_STATUS.SETTLED,
+        RUN_STATUS.FAILED,
+        RUN_STATUS.CONFLICT,
+        RUN_STATUS.CANCELLED,
+      ].includes(run.status)
+    ) {
+      this._drainReadyNodes();
     }
 
     // 3. Silently schedule background outer-loop evolution on any mature terminal status
@@ -195,18 +202,34 @@ export class Autopilot {
     }
   }
 
-  _relayDownstream(settledNodeId) {
-    const edges = this.bus.listEdges().filter((e) => e.source_id === settledNodeId);
-    for (const edge of edges) {
-      const target = this.bus.getNode(edge.target_id);
-      if (!target || !target.meta?.autopilot || target.status !== 'Idle' || target.type === 'capsule') {
+  /**
+   * Scan all Idle autopilot nodes whose upstream dependencies are 100% Settled
+   * and dispatch them up to max_concurrent_runs (eliminates fan-out starvation).
+   */
+  _drainReadyNodes() {
+    const nodes = this.bus.listNodes();
+    const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+    const edges = this.bus.listEdges();
+
+    const incomingMap = new Map();
+    for (const e of edges) {
+      if (!incomingMap.has(e.target_id)) incomingMap.set(e.target_id, []);
+      incomingMap.get(e.target_id).push(e.source_id);
+    }
+
+    const switches = this.bus.getSwitches();
+    const maxConcurrent = Number(switches.max_concurrent_runs?.value ?? 3);
+
+    for (const target of nodes) {
+      if (this.executor.getActiveCount() >= maxConcurrent) break;
+      if (!target.meta?.autopilot || target.status !== 'Idle' || target.type === 'capsule') {
         continue;
       }
+      const upstreamIds = incomingMap.get(target.id) || [];
+      if (upstreamIds.length === 0) continue;
 
-      // Ensure ALL upstream dependencies of target are Settled before launching
-      const incoming = this.bus.listEdges().filter((e) => e.target_id === target.id);
-      const allUpstreamSettled = incoming.every((inEdge) => {
-        const up = this.bus.getNode(inEdge.source_id);
+      const allUpstreamSettled = upstreamIds.every((upId) => {
+        const up = nodeMap.get(upId);
         return up && up.status === RUN_STATUS.SETTLED;
       });
       if (!allUpstreamSettled) continue;
@@ -214,7 +237,7 @@ export class Autopilot {
       try {
         this.executor.startNodeRun(target.id);
       } catch {
-        // If concurrency limit is momentarily full, user or next completion can run it
+        break; // Concurrency cap hit; next completion will trigger _drainReadyNodes() again
       }
     }
   }

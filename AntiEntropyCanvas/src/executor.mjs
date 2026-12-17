@@ -99,8 +99,13 @@ export class RunExecutor extends EventEmitter {
     fs.mkdirSync(this.logsDir, { recursive: true });
 
     this.active = new Map(); // runId -> { proc, abortController, logStream, ring, cancelling, leaseTimer, ... }
+    this.pendingSlots = new Set(); // runIds reserved synchronously before setImmediate provision
     this.ringArchive = new Map(); // runId -> last ring string (LRU bounded)
     this.nextPortOffset = 100;
+  }
+
+  getActiveCount() {
+    return this.active.size + this.pendingSlots.size;
   }
 
   /**
@@ -232,8 +237,8 @@ export class RunExecutor extends EventEmitter {
 
     const switches = this.bus.getSwitches();
     const maxConcurrent = Number(switches.max_concurrent_runs?.value ?? 3);
-    if (this.active.size >= maxConcurrent) {
-      throw new Error(`Concurrency limit reached (${this.active.size}/${maxConcurrent})`);
+    if (this.getActiveCount() >= maxConcurrent) {
+      throw new Error(`Concurrency limit reached (${this.getActiveCount()}/${maxConcurrent})`);
     }
 
     const runId = genId('run');
@@ -244,15 +249,22 @@ export class RunExecutor extends EventEmitter {
       this.allowedRoots
     );
 
-    const run = this.bus.createRun({
-      run_id: runId,
-      node_id: node.id,
-      cli_type: node.cli_type,
-      status: RUN_STATUS.PROVISIONING,
-      port_offset: portOffset,
-      raw_log_ref: logPath,
-      lease_expires_at: new Date(Date.now() + LEASE_TTL_MS).toISOString(),
-    });
+    this.pendingSlots.add(runId);
+    let run;
+    try {
+      run = this.bus.createRun({
+        run_id: runId,
+        node_id: node.id,
+        cli_type: node.cli_type,
+        status: RUN_STATUS.PROVISIONING,
+        port_offset: portOffset,
+        raw_log_ref: logPath,
+        lease_expires_at: new Date(Date.now() + LEASE_TTL_MS).toISOString(),
+      });
+    } catch (err) {
+      this.pendingSlots.delete(runId);
+      throw err;
+    }
 
     // Provision asynchronously so HTTP caller gets runId immediately
     setImmediate(() => this._provisionAndExecute(node, run, targetCwd, logPath));
@@ -293,6 +305,7 @@ export class RunExecutor extends EventEmitter {
       baseSha: '',
       waitingDecisionCreated: false,
     };
+    this.pendingSlots.delete(run.run_id);
     this.active.set(run.run_id, entry);
 
     if (this.demoMode) {
@@ -768,5 +781,6 @@ export class RunExecutor extends EventEmitter {
       });
     }
     this.active.clear();
+    this.pendingSlots.clear();
   }
 }

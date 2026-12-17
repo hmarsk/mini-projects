@@ -770,17 +770,38 @@ test('Demo Mode: seeds 18-node 7-stage pipeline, runs full multi-parallel wave, 
     assert.equal(snap.nodes.length, 18);
     assert.equal(snap.edges.length, 23);
 
-    // Launch live 18-node 7-stage multi-parallel + multi-serial wave and verify all 18 settle automatically
+    // Launch live 18-node 7-stage multi-parallel + multi-serial wave and measure real peak concurrency
+    let peakActive = 0;
     const launchRes = await fetch(`${baseUrl}/api/demo/launch-pipeline`, { method: 'POST' });
     assert.equal(launchRes.status, 201);
     const start = Date.now();
     while (Date.now() - start < 25_000) {
+      peakActive = Math.max(peakActive, app.executor.active.size);
       const curNodes = app.bus.listNodes();
       if (curNodes.length === 18 && curNodes.every((n) => n.status === RUN_STATUS.SETTLED)) break;
-      await new Promise((r) => setTimeout(r, 150));
+      await new Promise((r) => setTimeout(r, 80));
     }
     const finalNodes = app.bus.listNodes();
     assert.equal(finalNodes.filter((n) => n.status === RUN_STATUS.SETTLED).length, 18);
+    assert.ok(peakActive >= 3, `Expected true multi-parallel wave (peakActive=${peakActive} >= 3)`);
+
+    // Verify slot-release rescheduling prevents fan-out starvation when max_concurrent_runs < fan-out width (2 < 4)
+    await fetch(`${baseUrl}/api/demo/reset`, { method: 'POST' });
+    app.bus.setSwitch('max_concurrent_runs', 2, { source: 'manual', recordHistory: false });
+    const launchTight = await fetch(`${baseUrl}/api/demo/launch-pipeline`, { method: 'POST' });
+    assert.equal(launchTight.status, 201);
+    // Reset sets switch to 6 inside launch-pipeline; lower immediately to 2 before Stage 2 fan-out starts
+    app.bus.setSwitch('max_concurrent_runs', 2, { source: 'manual', recordHistory: false });
+    let tightPeak = 0;
+    const tightStart = Date.now();
+    while (Date.now() - tightStart < 30_000) {
+      tightPeak = Math.max(tightPeak, app.executor.active.size);
+      const curNodes = app.bus.listNodes();
+      if (curNodes.length === 18 && curNodes.every((n) => n.status === RUN_STATUS.SETTLED)) break;
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    assert.equal(app.bus.listNodes().filter((n) => n.status === RUN_STATUS.SETTLED).length, 18);
+    assert.ok(tightPeak <= 2, `Must respect max_concurrent_runs=2 without starving fan-out (peak=${tightPeak})`);
 
     // Ensure simulate-rsi rolls back properly when switch bumped from 6 -> 10
     const sim = await (await fetch(`${baseUrl}/api/demo/simulate-rsi`, { method: 'POST' })).json();
