@@ -618,6 +618,7 @@ export class RunExecutor extends EventEmitter {
       `Summary: 「${node.title}」已完成隔离实现与自动验收（耗时 1.6s，零冲突合入主干）。\n`,
     ];
     let idx = 0;
+    const stepMs = 160 + Math.floor(Math.random() * 140); // slight jitter makes parallel waves look organic
     const timer = setInterval(() => {
       if (entry.cancelling) {
         clearInterval(timer);
@@ -630,7 +631,7 @@ export class RunExecutor extends EventEmitter {
         clearInterval(timer);
         this._finalizeRun(entry, node, 0, execCwd, '');
       }
-    }, 260);
+    }, stepMs);
   }
 
   async _executeHttpApi(entry, node, run, spec, execCwd) {

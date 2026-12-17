@@ -31,6 +31,7 @@ const state = {
   pulseLog: [],
   islandTimer: null,
   auroraFlashUntil: 0,
+  hasAutoFitted: false,
 };
 
 const STATUS_LABELS = {
@@ -117,6 +118,34 @@ function openDrawer(pane) {
 function closeDrawer() {
   state.activeDrawer = null;
   $('#drawer').classList.add('hidden');
+}
+
+function fitToContent() {
+  const nodes = visibleNodes();
+  const vp = $('#viewport')?.getBoundingClientRect();
+  if (!vp || nodes.length === 0) {
+    state.panX = 40;
+    state.panY = 40;
+    state.zoom = 1;
+    applyTransform();
+    return;
+  }
+  const minX = Math.min(...nodes.map((n) => n.x));
+  const minY = Math.min(...nodes.map((n) => n.y));
+  const maxX = Math.max(...nodes.map((n) => n.x + 316));
+  const maxY = Math.max(...nodes.map((n) => n.y + 185));
+  const contentW = Math.max(320, maxX - minX);
+  const contentH = Math.max(200, maxY - minY);
+  const padX = 72;
+  const padTop = 86;
+  const padBottom = 110;
+  const availW = Math.max(240, vp.width - padX * 2);
+  const availH = Math.max(200, vp.height - padTop - padBottom);
+  const zoom = Math.max(0.28, Math.min(1.0, Math.min(availW / contentW, availH / contentH)));
+  state.zoom = Number(zoom.toFixed(3));
+  state.panX = Math.round((vp.width - contentW * state.zoom) / 2 - minX * state.zoom);
+  state.panY = Math.round(padTop + (availH - contentH * state.zoom) / 2 - minY * state.zoom);
+  applyTransform();
 }
 
 function focusOnNode(nodeId) {
@@ -986,21 +1015,11 @@ function bindEvents() {
 
   // Demo Scenario Bar buttons (only visible in AEC_DEMO_MODE)
   $('#btn-demo-launch')?.addEventListener('click', async () => {
-    const samples = [
-      '为支付回调接口增加幂等校验与单元测试',
-      '给搜索结果页增加骨架屏并优化首屏渲染',
-      '重构 Webhook 重试队列并补充超时熔断保护',
-    ];
-    const goal = samples[Math.floor(Math.random() * samples.length)];
     try {
-      const res = await api('/api/launch', {
-        method: 'POST',
-        body: { goal, cwd: state.default_cwd, cli: 'auto' },
-      });
-      showToast(`已启动演示编排：「${goal}」`, 'ok');
-      if (res.initial_run?.run_id) {
-        openTerminalForRun(res.initial_run.run_id, res.nodes[0]?.title);
-      }
+      await api('/api/demo/launch-pipeline', { method: 'POST', body: {} });
+      await refreshSnapshot();
+      fitToContent();
+      showToast('已启动 8 节点长链路：1 拆解 → 3 路并行 → 串行接力 → 汇流合入 → 发布', 'ok');
     } catch (err) {
       showToast(err.message, 'danger');
     }
@@ -1021,7 +1040,9 @@ function bindEvents() {
       await api('/api/demo/reset', { method: 'POST', body: {} });
       state.selectedIds.clear();
       closeDrawer();
-      showToast('已重置为清爽的 3 节点初始演示拓扑', 'ok');
+      await refreshSnapshot();
+      fitToContent();
+      showToast('已重置为 8 节点多并行长路径演示拓扑', 'ok');
     } catch (err) {
       showToast(err.message, 'danger');
     }
@@ -1088,10 +1109,7 @@ function bindEvents() {
 
   $('#btn-fit').addEventListener('click', () => {
     $('#more-menu').classList.add('hidden');
-    state.panX = 40;
-    state.panY = 40;
-    state.zoom = 1;
-    applyTransform();
+    fitToContent();
   });
 
   // Inspector form
@@ -1183,6 +1201,10 @@ async function refreshSnapshot() {
   $('#demo-badge')?.classList.toggle('hidden', !isDemo);
   $('#demo-bar')?.classList.toggle('hidden', !isDemo);
   renderAll();
+  if (!state.hasAutoFitted && state.nodes.length > 0) {
+    state.hasAutoFitted = true;
+    fitToContent();
+  }
 }
 
 function connectSse() {

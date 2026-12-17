@@ -756,7 +756,7 @@ test('Cloud Mode: Streaming HTTP API provider + Auth Token + Allowed Roots + Dis
   }
 });
 
-test('Demo Mode: seeds 3-node canvas, simulates full RSI rollback/distill, and resets cleanly', async () => {
+test('Demo Mode: seeds 8-node fan-out/fan-in pipeline, runs full multi-parallel wave, simulates RSI, and resets', async () => {
   const dataDir = makeTmpDir('aec-demo-');
   const workDir = makeTmpDir('aec-demo-cwd-');
   const app = createApp({ dataDir, defaultCwd: workDir, demoMode: true, disableShell: true });
@@ -767,17 +767,30 @@ test('Demo Mode: seeds 3-node canvas, simulates full RSI rollback/distill, and r
   try {
     const snap = await (await fetch(`${baseUrl}/api/snapshot`)).json();
     assert.equal(snap.demo_mode, true);
-    assert.equal(snap.nodes.length, 3);
+    assert.equal(snap.nodes.length, 8);
+    assert.equal(snap.edges.length, 9);
+
+    // Launch live 8-node multi-parallel + multi-serial wave and verify all 8 settle automatically
+    const launchRes = await fetch(`${baseUrl}/api/demo/launch-pipeline`, { method: 'POST' });
+    assert.equal(launchRes.status, 201);
+    const start = Date.now();
+    while (Date.now() - start < 20_000) {
+      const curNodes = app.bus.listNodes();
+      if (curNodes.length === 8 && curNodes.every((n) => n.status === RUN_STATUS.SETTLED)) break;
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    const finalNodes = app.bus.listNodes();
+    assert.equal(finalNodes.filter((n) => n.status === RUN_STATUS.SETTLED).length, 8);
 
     const sim = await (await fetch(`${baseUrl}/api/demo/simulate-rsi`, { method: 'POST' })).json();
     assert.equal(sim.ok, true);
     assert.equal(sim.m3.rolled_back, 1);
-    assert.equal(app.bus.getSwitches().max_concurrent_runs.value, 3);
+    assert.equal(app.bus.getSwitches().max_concurrent_runs.value, 4);
 
     const rst = await (await fetch(`${baseUrl}/api/demo/reset`, { method: 'POST' })).json();
     assert.equal(rst.ok, true);
     const afterSnap = await (await fetch(`${baseUrl}/api/snapshot`)).json();
-    assert.equal(afterSnap.nodes.length, 3);
+    assert.equal(afterSnap.nodes.length, 8);
     assert.equal(afterSnap.verifications.length, 0);
   } finally {
     await app.close();

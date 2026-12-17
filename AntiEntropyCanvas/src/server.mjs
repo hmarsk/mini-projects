@@ -132,74 +132,163 @@ export function createApp({
     });
   }
 
-  const seedDemoTopology = () => {
-    const n1 = bus.createNode({
-      title: '1. 架构拆解 · AGY',
-      cli_type: 'agy',
-      prompt: '拆分登录限流方案与接口边界',
-      cwd: resolvedDefaultCwd,
-      isolate_worktree: true,
-      x: 90,
-      y: 150,
-      status: 'Settled',
-      meta: { autopilot: true },
-    });
-    const n2 = bus.createNode({
-      title: '2. 并行实现 · Codex',
-      cli_type: 'codex',
-      prompt: '在独立分支实现令牌桶限流中间件与单测',
-      cwd: resolvedDefaultCwd,
-      isolate_worktree: true,
-      x: 470,
-      y: 150,
-      status: 'Settled',
-      meta: { autopilot: true },
-    });
-    const n3 = bus.createNode({
-      title: '3. 自动验收 · 串行合入',
-      cli_type: 'shell',
-      prompt: '执行组合复验并合入主干',
-      cwd: resolvedDefaultCwd,
-      isolate_worktree: false,
-      x: 850,
-      y: 150,
-      status: 'Settled',
-      meta: { autopilot: true },
-    });
-    const r1 = bus.createRun({ node_id: n1.id, cli_type: 'agy', status: 'Settled' });
-    const r2 = bus.createRun({ node_id: n2.id, cli_type: 'codex', status: 'Settled' });
-    const r3 = bus.createRun({ node_id: n3.id, cli_type: 'shell', status: 'Settled' });
-    bus.saveArtifact({
-      run_id: r1.run_id,
-      node_id: n1.id,
-      summary: '已完成接口边界划分：src/rate-limit.mjs 与 test/rate-limit.test.mjs 写域互不重叠。',
-      changed_files: ['docs/plan.md'],
-      verified: true,
-    });
-    bus.saveArtifact({
-      run_id: r2.run_id,
-      node_id: n2.id,
-      summary: '实现滑动窗口限流器，补充 6 组边界单测，独立 Worktree 零冲突。',
-      changed_files: ['src/rate-limit.mjs', 'test/rate-limit.test.mjs'],
-      verified: true,
-    });
-    bus.saveArtifact({
-      run_id: r3.run_id,
-      node_id: n3.id,
-      summary: '串行合入主干成功，组合复验 6/6 全绿，已计入成熟真值窗。',
-      changed_files: ['src/rate-limit.mjs', 'test/rate-limit.test.mjs'],
-      verified: true,
-    });
-    bus.createEdge(n1.id, n2.id, 'artifact');
-    bus.createEdge(n2.id, n3.id, 'artifact');
-    bus.addMemoryRule({
-      tier: 'distilled',
-      rule_text: '[优等生画像] AGY + Codex 协作在近期成熟任务中一次通过率 100%，适合核心架构与实现分工。',
-    });
+  const buildDemoPipeline = ({ liveRun = false } = {}) => {
+    const status = liveRun ? 'Idle' : 'Settled';
+    const specs = [
+      {
+        key: 'plan',
+        title: '1. 需求拆解与写域划分 · AGY',
+        cli_type: 'agy',
+        prompt: '拆分限流网关、前端状态机与 OpenAPI 契约 3 条互不重叠的并发写域',
+        x: 60,
+        y: 250,
+        summary: '已划定 3 条独立写域：后端中间件 / 前端画布 / 协议 Schema，无共享文件冲突。',
+        files: ['docs/spec.md'],
+      },
+      {
+        key: 'be',
+        title: '2A. 后端限流中间件 · Codex',
+        cli_type: 'codex',
+        prompt: '在独立 Worktree 实现滑动窗口限流与熔断策略',
+        x: 440,
+        y: 40,
+        summary: '完成令牌桶 + 滑动窗口限流核心逻辑，端口隔离 +101，零侵入主干。',
+        files: ['src/rate-limit.mjs'],
+      },
+      {
+        key: 'fe',
+        title: '2B. 前端状态与动效 · Claude',
+        cli_type: 'claude',
+        prompt: '实现 macOS 极光状态反馈与错误边界提示',
+        x: 440,
+        y: 250,
+        summary: '完成限流提示 Toast 与降级骨架屏组件，帧率稳定 60fps。',
+        files: ['public/app.js', 'public/styles.css'],
+      },
+      {
+        key: 'contract',
+        title: '2C. OpenAPI 契约同步 · OpenCode',
+        cli_type: 'opencode',
+        prompt: '更新接口 Schema 与限流错误码文档',
+        x: 440,
+        y: 460,
+        summary: '同步 429 限流响应头规范与 JSON Schema 校验规则。',
+        files: ['cli-providers.schema.json', 'docs/API.md'],
+      },
+      {
+        key: 'bench',
+        title: '3A. 并发压测与单测 · Shell',
+        cli_type: 'shell',
+        prompt: '执行 500 QPS 边界压测与单元测试',
+        x: 820,
+        y: 40,
+        summary: '压测通过：P99 延迟 11ms，14/14 单测全绿，无内存泄漏。',
+        files: ['test/rate-limit.test.mjs'],
+      },
+      {
+        key: 'review',
+        title: '3B. 交叉安全与视觉审查 · AGY',
+        cli_type: 'agy',
+        prompt: '对前端改动与鉴权边界执行双模型交叉审查',
+        x: 820,
+        y: 250,
+        summary: '交叉审查通过：无 XSS 风险，符合 macOS HIG 对比度与排版规范。',
+        files: [],
+      },
+      {
+        key: 'merge',
+        title: '4. 多路汇流 · 串行合入复验',
+        cli_type: 'shell',
+        prompt: '等待 3 条支路全部达标后串行 Rebase 合入并执行组合复验',
+        x: 1200,
+        y: 250,
+        summary: '3 路分支按序串行合入主干，组合复验全绿，已计入成熟真值窗。',
+        files: ['src/rate-limit.mjs', 'public/app.js', 'test/rate-limit.test.mjs'],
+      },
+      {
+        key: 'release',
+        title: '5. 更新日志与版本发布 · Codex',
+        cli_type: 'codex',
+        prompt: '自动汇总 8 节点结构化 Artifact 生成 CHANGELOG 并归档',
+        x: 1580,
+        y: 250,
+        summary: '已汇总全部支路结构化摘要写入 CHANGELOG，触发后台 RSI 经验蒸馏。',
+        files: ['CHANGELOG.md'],
+      },
+    ];
+
+    const created = {};
+    for (const s of specs) {
+      const node = bus.createNode({
+        title: s.title,
+        cli_type: s.cli_type,
+        prompt: s.prompt,
+        cwd: resolvedDefaultCwd,
+        isolate_worktree: s.cli_type !== 'shell',
+        x: s.x,
+        y: s.y,
+        status,
+        meta: { autopilot: true, demo_stage: s.key },
+      });
+      created[s.key] = node;
+      if (!liveRun) {
+        const run = bus.createRun({ node_id: node.id, cli_type: s.cli_type, status: 'Settled' });
+        bus.saveArtifact({
+          run_id: run.run_id,
+          node_id: node.id,
+          summary: s.summary,
+          changed_files: s.files,
+          verified: true,
+        });
+      }
+    }
+
+    // Fan-out (1 -> 3) -> Serial relay (2A->3A, 2B->3B) -> Fan-in (3A,3B,2C -> 4) -> Serial finish (4 -> 5)
+    const links = [
+      ['plan', 'be'],
+      ['plan', 'fe'],
+      ['plan', 'contract'],
+      ['be', 'bench'],
+      ['fe', 'review'],
+      ['bench', 'merge'],
+      ['review', 'merge'],
+      ['contract', 'merge'],
+      ['merge', 'release'],
+    ];
+    for (const [src, dst] of links) {
+      bus.createEdge(created[src].id, created[dst].id, 'artifact');
+    }
+
+    if (!liveRun) {
+      bus.addMemoryRule({
+        tier: 'distilled',
+        rule_text: '[优等生画像] 3 路并行 + 串行汇流拓扑在近期成熟任务中一次通过率 100%，零合入冲突。',
+      });
+    }
+
+    return created;
+  };
+
+  const resetDemoWorkspace = ({ liveRun = false } = {}) => {
+    executor.shutdownAll();
+    bus.db.exec(`
+      DELETE FROM edges;
+      DELETE FROM artifacts;
+      DELETE FROM runs;
+      DELETE FROM nodes;
+      DELETE FROM decisions;
+      DELETE FROM proposals;
+      DELETE FROM switch_history;
+      DELETE FROM verifications;
+      DELETE FROM memory_rules WHERE tier = 'distilled';
+    `);
+    bus.setSwitch('max_concurrent_runs', 4, { source: 'manual', recordHistory: false });
+    return buildDemoPipeline({ liveRun });
   };
 
   if (demoMode && bus.listNodes({ includeArchived: true }).length === 0) {
-    seedDemoTopology();
+    bus.setSwitch('max_concurrent_runs', 4, { source: 'manual', recordHistory: false });
+    buildDemoPipeline({ liveRun: false });
   }
 
   // SSE clients
@@ -570,21 +659,20 @@ export function createApp({
         return sendJson(res, 200, { ok: true, m3, m4, m1 });
       }
 
+      if (demoMode && method === 'POST' && pathname === '/api/demo/launch-pipeline') {
+        const created = resetDemoWorkspace({ liveRun: true });
+        const rootRun = executor.startNodeRun(created.plan.id);
+        bus._emitChange('demo.pipeline', { root_node_id: created.plan.id, total_nodes: 8 });
+        return sendJson(res, 201, {
+          ok: true,
+          total_nodes: 8,
+          root_node: created.plan,
+          initial_run: rootRun,
+        });
+      }
+
       if (demoMode && method === 'POST' && pathname === '/api/demo/reset') {
-        executor.shutdownAll();
-        bus.db.exec(`
-          DELETE FROM edges;
-          DELETE FROM artifacts;
-          DELETE FROM runs;
-          DELETE FROM nodes;
-          DELETE FROM decisions;
-          DELETE FROM proposals;
-          DELETE FROM switch_history;
-          DELETE FROM verifications;
-          DELETE FROM memory_rules WHERE tier = 'distilled';
-        `);
-        bus.setSwitch('max_concurrent_runs', 3, { source: 'manual', recordHistory: false });
-        seedDemoTopology();
+        resetDemoWorkspace({ liveRun: false });
         bus._emitChange('demo.reset', { ok: true });
         return sendJson(res, 200, { ok: true });
       }
