@@ -141,7 +141,7 @@ function fitToContent() {
   const padBottom = 110;
   const availW = Math.max(240, vp.width - padX * 2);
   const availH = Math.max(200, vp.height - padTop - padBottom);
-  const zoom = Math.max(0.28, Math.min(1.0, Math.min(availW / contentW, availH / contentH)));
+  const zoom = Math.max(0.22, Math.min(1.0, Math.min(availW / contentW, availH / contentH)));
   state.zoom = Number(zoom.toFixed(3));
   state.panX = Math.round((vp.width - contentW * state.zoom) / 2 - minX * state.zoom);
   state.panY = Math.round(padTop + (availH - contentH * state.zoom) / 2 - minY * state.zoom);
@@ -1019,7 +1019,7 @@ function bindEvents() {
       await api('/api/demo/launch-pipeline', { method: 'POST', body: {} });
       await refreshSnapshot();
       fitToContent();
-      showToast('已启动 8 节点长链路：1 拆解 → 3 路并行 → 串行接力 → 汇流合入 → 发布', 'ok');
+      showToast('已启动 18 节点 7 阶段长链路：4 路并行扇出 → 串行接力 → 多级汇流 → 发布', 'ok');
     } catch (err) {
       showToast(err.message, 'danger');
     }
@@ -1042,7 +1042,7 @@ function bindEvents() {
       closeDrawer();
       await refreshSnapshot();
       fitToContent();
-      showToast('已重置为 8 节点多并行长路径演示拓扑', 'ok');
+      showToast('已重置为 18 节点 7 阶段多并行演示拓扑', 'ok');
     } catch (err) {
       showToast(err.message, 'danger');
     }
