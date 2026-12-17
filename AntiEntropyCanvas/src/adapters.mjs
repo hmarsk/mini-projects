@@ -251,6 +251,11 @@ export function buildCompactContext({ node, upstreamArtifacts, memoryRules }) {
     sections.push(`## Current Node Task (${node.title})\n${taskPrompt}`);
   }
 
+  const feedback = String(node.meta?.rework_feedback || '').trim();
+  if (feedback) {
+    sections.push(`## Previous Failure / Cross-Review Feedback (MUST FIX)\n${feedback}`);
+  }
+
   return sections.join('\n\n').trim();
 }
 

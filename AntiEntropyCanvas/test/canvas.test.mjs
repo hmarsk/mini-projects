@@ -818,3 +818,121 @@ test('Demo Mode: seeds 18-node 7-stage pipeline, runs full multi-parallel wave, 
     fs.rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test('v0.8.0 Features: AI Auto-Planner DAG + Inline Git Diff + Cross-Review Auto-Rework + Checkpoint Retry/Fork', async () => {
+  const repoDir = initTempGitRepo();
+  const dataDir = makeTmpDir('aec-v08-');
+  const app = createApp({ dataDir, defaultCwd: repoDir });
+  await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+  const { port } = app.server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. AI Auto-Planner decomposes multi-domain goal into parallel DAG + Cross-Review Gate
+    const planRes = await fetch(`${baseUrl}/api/plan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        goal: '实现后端限流接口、前端画布弹窗并补充单元测试',
+        cwd: repoDir,
+        cross_review: true,
+      }),
+    });
+    assert.equal(planRes.status, 200);
+    const plan = await planRes.json();
+    assert.equal(plan.mode, 'parallel_dag');
+    assert.ok(plan.nodes.length >= 5, `Expected multi-domain parallel plan, got ${plan.nodes.length}`);
+    assert.ok(plan.nodes.some((n) => n.meta?.role === 'review'), 'Plan should include Cross-Review Gate');
+
+    // 2. Inline Git Diff extraction for a real worktree run
+    const diffWorker = app.bus.createNode({
+      title: 'Diff Worker',
+      cli_type: 'shell',
+      command: IS_WIN
+        ? 'Set-Content -Path "diff-sample.txt" -Value "line one`nline two"; Write-Output "diff done"'
+        : 'printf "line one\\nline two\\n" > diff-sample.txt && echo "diff done"',
+      cwd: repoDir,
+      isolate_worktree: true,
+    });
+    const diffRun = app.executor.startNodeRun(diffWorker.id);
+    const diffDone = await waitForRunTerminalStatus(app.bus, diffRun.run_id);
+    const diffRes = await fetch(`${baseUrl}/api/runs/${diffDone.run_id}/diff`);
+    assert.equal(diffRes.status, 200);
+    const diffData = await diffRes.json();
+    assert.match(diffData.diff, /\+line one/);
+    assert.equal(diffData.synthetic, false);
+
+    // 3. Checkpoint Retry (inplace & fork) injects previous error context without re-running upstream
+    const failNode = app.bus.createNode({
+      title: 'Flaky Node',
+      cli_type: 'shell',
+      command: IS_WIN ? 'Write-Error "INITIAL_BOOM"; exit 1' : 'echo "INITIAL_BOOM" >&2; exit 1',
+      cwd: repoDir,
+      isolate_worktree: false,
+    });
+    const failRun = app.executor.startNodeRun(failNode.id);
+    const failed = await waitForRunTerminalStatus(app.bus, failRun.run_id);
+    assert.equal(failed.status, RUN_STATUS.FAILED);
+
+    // Fix command and trigger checkpoint inplace retry -> verifies error feedback injected into context
+    app.bus.updateNode(failNode.id, {
+      command: IS_WIN ? 'Get-Content $env:AEC_CONTEXT_FILE' : 'cat "$AEC_CONTEXT_FILE"',
+    });
+    const retryRes = await fetch(`${baseUrl}/api/nodes/${failNode.id}/retry`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'inplace', feedback: 'USE_SAFE_GUARD' }),
+    });
+    assert.equal(retryRes.status, 202);
+    const retryData = await retryRes.json();
+    const retryDone = await waitForRunTerminalStatus(app.bus, retryData.run.run_id);
+    assert.equal(retryDone.status, RUN_STATUS.SETTLED);
+    const retryLog = app.executor.getRingBuffer(retryData.run.run_id);
+    assert.match(retryLog, /USE_SAFE_GUARD/);
+
+    // 4. Cross-Model Review Gate auto-rework bounce-back (P0 triggers worker re-run, 2nd pass clears)
+    const flagFile = path.join(repoDir, 'reworked.flag');
+    const wNode = app.bus.createNode({
+      title: 'Reviewed Worker',
+      cli_type: 'shell',
+      command: IS_WIN
+        ? `if ($env:AEC_CONTEXT_FILE -and (Select-String -Path $env:AEC_CONTEXT_FILE -Pattern "P0" -Quiet)) { Set-Content -Path "${flagFile}" -Value "fixed" }; Write-Output "worker ok"`
+        : `if grep -q "P0" "$AEC_CONTEXT_FILE"; then echo fixed > "${flagFile}"; fi; echo "worker ok"`,
+      cwd: repoDir,
+      isolate_worktree: false,
+      meta: { autopilot: true, role: 'worker' },
+    });
+    const rNode = app.bus.createNode({
+      title: 'Cross Review Gate',
+      cli_type: 'shell',
+      command: IS_WIN
+        ? `if (Test-Path "${flagFile}") { Write-Output "PASS: all issues fixed" } else { Write-Output "P0: missing input guard" }`
+        : `if [ -f "${flagFile}" ]; then echo "PASS: all issues fixed"; else echo "P0: missing input guard"; fi`,
+      cwd: repoDir,
+      isolate_worktree: false,
+      meta: {
+        autopilot: true,
+        role: 'review',
+        target_worker_ids: [wNode.id],
+        max_rework_rounds: 2,
+        rework_round: 0,
+      },
+    });
+    app.bus.createEdge(wNode.id, rNode.id, 'artifact');
+    app.executor.startNodeRun(wNode.id);
+
+    const revStart = Date.now();
+    while (Date.now() - revStart < 20_000) {
+      const curRev = app.bus.getNode(rNode.id);
+      if (curRev?.status === RUN_STATUS.SETTLED && Number(curRev.meta?.rework_round || 0) >= 1) break;
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    assert.ok(fs.existsSync(flagFile), 'Worker must have received P0 review feedback and reworked');
+    assert.equal(app.bus.getNode(rNode.id).status, RUN_STATUS.SETTLED);
+    assert.equal(app.bus.getNode(rNode.id).meta.rework_round, 1);
+  } finally {
+    await app.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});

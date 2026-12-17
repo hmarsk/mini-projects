@@ -1,29 +1,22 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import { RUN_STATUS } from './bus.mjs';
+import { planGoalTopology } from './planner.mjs';
 
 const IS_WIN = process.platform === 'win32';
+const REVIEW_BLOCK_LINE_REGEX = /(^|[\s\[【])(P0|P1|BLOCK|REJECT)([\s\]】]|[:：]|$)|需要修复|阻塞问题/i;
+const REVIEW_NEGATION_REGEX = /(无|没有|未发现|不存在|零|0\s*个|no\s+|zero\s+).{0,8}(P0|P1|BLOCK|REJECT|阻塞问题|需要修复)/i;
 
-function detectVerifyCommand(cwd) {
-  try {
-    const pkgPath = path.join(cwd, 'package.json');
-    if (fs.existsSync(pkgPath)) {
-      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
-      if (pkg?.scripts?.test && !String(pkg.scripts.test).includes('no test specified')) {
-        return 'npm test';
-      }
-    }
-  } catch {}
-  return '';
-}
-
-function choosePrimaryCli(availableClis, preferredCli) {
-  if (preferredCli && preferredCli !== 'auto') return preferredCli;
-  const sorted = Object.values(availableClis || {})
-    .filter((c) => c.available && !c.builtin_shell && c.id !== 'shell')
-    .sort((a, b) => Number(b.priority || 0) - Number(a.priority || 0));
-  if (sorted.length > 0) return sorted[0].id;
-  return 'shell';
+function isReviewBlocking(summary) {
+  const lines = String(summary || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  for (const line of lines) {
+    if (REVIEW_NEGATION_REGEX.test(line)) continue;
+    if (/^\s*(PASS|LGTM|APPROVED)\b/i.test(line)) continue;
+    if (REVIEW_BLOCK_LINE_REGEX.test(line)) return true;
+  }
+  return false;
 }
 
 /**
@@ -71,89 +64,231 @@ export class Autopilot {
   }
 
   /**
-   * One-line goal launcher: auto-plans a clean 2-step topology (Implement -> Verify)
-   * and kicks off execution immediately with zero manual wiring.
+   * One-line goal launcher powered by AI Auto-Planner (planGoalTopology).
+   * Supports both lean 2-node chains and multi-parallel fan-out DAGs + optional Cross-Model Review Gate.
    */
-  launchGoal({ goal, cwd, cli = 'auto', verifyCmd = '', command = '' }) {
-    const cleanGoal = String(goal || '').trim();
-    if (!cleanGoal) throw new Error('请输入任务目标');
+  launchGoal({ goal, cwd, cli = 'auto', verifyCmd = '', command = '', crossReview = false }) {
     const resolvedCwd = path.resolve(String(cwd || process.cwd()));
-    const primaryCli = choosePrimaryCli(this.availableClis, cli);
-    const isHttpApi = this.availableClis?.[primaryCli]?.type === 'http_api';
-    const detectedVerify = this.disableShell || isHttpApi
-      ? ''
-      : String(verifyCmd || '').trim() || detectVerifyCommand(resolvedCwd);
-
-    // Compute clean non-overlapping canvas coordinates
     const visible = this.bus.listNodes().filter((n) => !n.collapsed_into);
-    const baseY = visible.length > 0 ? Math.max(...visible.map((n) => n.y)) + 230 : 120;
-    const baseX = 110;
+    const baseY = visible.length > 0 ? Math.max(...visible.map((n) => n.y)) + 240 : 120;
 
-    const shortTitle = cleanGoal.length > 26 ? `${cleanGoal.slice(0, 26)}…` : cleanGoal;
-
-    const workerNode = this.bus.createNode({
-      type: 'cli',
-      title: `${isHttpApi ? 'API' : '实现'} · ${shortTitle}`,
-      cli_type: primaryCli,
-      prompt: cleanGoal,
-      command:
-        primaryCli === 'shell'
-          ? command ||
-            (IS_WIN
-              ? `Write-Output "Task completed: ${cleanGoal.replace(/"/g, "'")}"`
-              : `echo "Task completed: ${cleanGoal.replace(/"/g, "'")}"`)
-          : command,
+    const plan = planGoalTopology({
+      goal,
       cwd: resolvedCwd,
-      verify_cmd: detectedVerify,
-      isolate_worktree: !isHttpApi,
-      x: baseX,
-      y: baseY,
-      meta: { autopilot: true, goal: cleanGoal },
+      availableClis: this.availableClis,
+      preferredCli: cli,
+      verifyCmd,
+      crossReview: Boolean(crossReview),
+      disableShell: this.disableShell,
+      baseY,
     });
 
-    // When custom shell is disabled (cloud API-only mode), run primary node directly without shell verifier
-    if (this.disableShell) {
-      const run = this.executor.startNodeRun(workerNode.id);
-      return {
-        goal: cleanGoal,
-        primary_cli: primaryCli,
-        verify_cmd: '',
-        nodes: [workerNode],
-        edge: null,
-        initial_run: run,
-      };
+    const createdByKey = new Map();
+    const createdNodes = [];
+    for (const spec of plan.nodes) {
+      let cmd = spec.command || '';
+      if (spec.meta?.role === 'worker' && command) {
+        cmd = command;
+      } else if (spec.cli_type === 'shell' && !cmd) {
+        if (spec.meta?.role === 'verify') {
+          cmd = IS_WIN
+            ? 'Write-Output "Auto-verification passed. Consumed upstream summary:"; Write-Output $env:AEC_UPSTREAM_JSON'
+            : 'echo "Auto-verification passed. Consumed upstream summary:"; echo "$AEC_UPSTREAM_JSON"';
+        } else {
+          const safeText = plan.goal.replace(/"/g, "'");
+          cmd = IS_WIN
+            ? `Write-Output "Task completed: ${safeText}"`
+            : `echo "Task completed: ${safeText}"`;
+        }
+      }
+
+      const node = this.bus.createNode({
+        type: 'cli',
+        title: spec.title,
+        cli_type: spec.cli_type,
+        prompt: spec.prompt,
+        command: cmd,
+        cwd: resolvedCwd,
+        verify_cmd: spec.verify_cmd || '',
+        isolate_worktree: spec.isolate_worktree !== false,
+        x: spec.x,
+        y: spec.y,
+        meta: spec.meta,
+      });
+      createdByKey.set(spec.key, node);
+      createdNodes.push(node);
     }
 
-    const verifyCommand =
-      detectedVerify ||
-      (IS_WIN
-        ? 'Write-Output "Auto-verification passed. Consumed upstream summary:"; Write-Output $env:AEC_UPSTREAM_JSON'
-        : 'echo "Auto-verification passed. Consumed upstream summary:"; echo "$AEC_UPSTREAM_JSON"');
+    // Wire target_worker_ids on review gate nodes for automated rework bounce-back
+    for (const spec of plan.nodes) {
+      if (spec.meta?.role === 'review' && Array.isArray(spec.meta.target_worker_keys)) {
+        const revNode = createdByKey.get(spec.key);
+        const targetIds = spec.meta.target_worker_keys
+          .map((k) => createdByKey.get(k)?.id)
+          .filter(Boolean);
+        this.bus.updateNode(revNode.id, {
+          meta: { target_worker_ids: targetIds, rework_round: 0 },
+        });
+      }
+    }
 
-    const verifyNode = this.bus.createNode({
-      type: 'cli',
-      title: detectedVerify ? `自动验收 · ${detectedVerify}` : '自动验收 · 产物核验',
-      cli_type: 'shell',
-      prompt: `Verify changes for goal: ${cleanGoal}`,
-      command: verifyCommand,
-      cwd: resolvedCwd,
-      isolate_worktree: false,
-      x: baseX + 410,
-      y: baseY,
-      meta: { autopilot: true, goal: cleanGoal },
-    });
+    const createdEdges = [];
+    for (const [srcKey, dstKey] of plan.edges) {
+      const src = createdByKey.get(srcKey);
+      const dst = createdByKey.get(dstKey);
+      if (src && dst) {
+        createdEdges.push(this.bus.createEdge(src.id, dst.id, 'artifact'));
+      }
+    }
 
-    const edge = this.bus.createEdge(workerNode.id, verifyNode.id, 'artifact');
-    const run = this.executor.startNodeRun(workerNode.id);
+    const rootNode = createdNodes[0];
+    const run = this.executor.startNodeRun(rootNode.id);
 
     return {
-      goal: cleanGoal,
-      primary_cli: primaryCli,
-      verify_cmd: detectedVerify,
-      nodes: [workerNode, verifyNode],
-      edge,
+      mode: plan.mode,
+      goal: plan.goal,
+      primary_cli: plan.primary_cli,
+      verify_cmd: plan.verify_cmd,
+      nodes: createdNodes,
+      edge: createdEdges[0] || null,
+      edges: createdEdges,
       initial_run: run,
     };
+  }
+
+  /**
+   * Checkpoint Retry / Fork from a failed or conflicted node without re-running settled upstream nodes.
+   */
+  retryNode(nodeId, { mode = 'inplace', extraFeedback = '' } = {}) {
+    const node = this.bus.getNode(nodeId);
+    if (!node) throw new Error(`Node not found: ${nodeId}`);
+
+    const lastRun = node.latest_run_id ? this.bus.getRun(node.latest_run_id) : null;
+    const lastArt = node.latest_artifact_id ? this.bus.getArtifact(node.latest_artifact_id) : null;
+
+    const feedbackParts = [];
+    if (lastRun?.error_message) feedbackParts.push(`Error: ${lastRun.error_message}`);
+    if (lastArt?.open_risks?.length) feedbackParts.push(`Risks: ${lastArt.open_risks.join('; ')}`);
+    if (lastArt?.summary && lastRun?.status !== RUN_STATUS.SETTLED) {
+      feedbackParts.push(`Last output tail:\n${lastArt.summary.slice(0, 600)}`);
+    }
+    if (String(extraFeedback || '').trim()) {
+      feedbackParts.push(`User guidance: ${String(extraFeedback).trim()}`);
+    }
+    const feedback =
+      feedbackParts.join('\n') || 'Previous attempt failed; inspect context and fix cleanly.';
+
+    if (mode === 'fork') {
+      const forked = this.bus.createNode({
+        type: 'cli',
+        title: `${node.title} (重试分支)`,
+        cli_type: node.cli_type,
+        prompt: node.prompt,
+        command: node.command,
+        cwd: node.cwd,
+        verify_cmd: node.verify_cmd,
+        isolate_worktree: node.isolate_worktree,
+        x: node.x,
+        y: node.y + 210,
+        meta: {
+          ...node.meta,
+          autopilot: true,
+          forked_from: node.id,
+          rework_feedback: feedback,
+        },
+      });
+      // Inherit upstream edges & transfer downstream edges so downstream unblocks once fork settles
+      const edges = this.bus.listEdges();
+      for (const e of edges) {
+        if (e.target_id === node.id) {
+          try {
+            this.bus.createEdge(e.source_id, forked.id, e.label);
+          } catch {}
+        }
+        if (e.source_id === node.id) {
+          this.bus.deleteEdge(e.id);
+          try {
+            this.bus.createEdge(forked.id, e.target_id, e.label);
+          } catch {}
+          // Update downstream cross-review gate target_worker_ids to point to forked node
+          const dst = this.bus.getNode(e.target_id);
+          if (dst?.meta?.role === 'review' && Array.isArray(dst.meta.target_worker_ids)) {
+            const nextTargets = dst.meta.target_worker_ids.map((id) =>
+              id === node.id ? forked.id : id
+            );
+            this.bus.updateNode(dst.id, { meta: { target_worker_ids: nextTargets } });
+          }
+        }
+      }
+      const run = this.executor.startNodeRun(forked.id);
+      return { mode: 'fork', node: forked, run };
+    }
+
+    // In-place checkpoint resume: preserve all upstream settled artifacts and re-run only this node
+    const updated = this.bus.updateNode(node.id, {
+      meta: {
+        rework_feedback: feedback,
+        retry_count: Number(node.meta?.retry_count || 0) + 1,
+      },
+    });
+    const run = this.executor.startNodeRun(updated.id);
+    return { mode: 'inplace', node: updated, run };
+  }
+
+  _handleCrossReviewOutcome(reviewNode, run) {
+    if (reviewNode?.meta?.role !== 'review' || run.status !== RUN_STATUS.SETTLED) return false;
+    const art = this.bus.getArtifactByRunId(run.run_id);
+    const summary = String(art?.summary || '');
+    if (!isReviewBlocking(summary)) return false;
+
+    const round = Number(reviewNode.meta?.rework_round || 0);
+    const maxRounds = Number(reviewNode.meta?.max_rework_rounds ?? 2);
+    const targetIds = Array.isArray(reviewNode.meta?.target_worker_ids)
+      ? reviewNode.meta.target_worker_ids
+      : [];
+
+    if (round >= maxRounds || targetIds.length === 0) {
+      this.bus.createDecision({
+        kind: 'interrupt',
+        node_id: reviewNode.id,
+        run_id: run.run_id,
+        title: `[交叉审查达到重修上限] ${reviewNode.title}`,
+        detail: `已自动打回重修 ${round} 轮仍存在阻塞意见，请人工拍板：\n${summary.slice(0, 400)}`,
+      });
+      this.bus.updateNode(reviewNode.id, { status: RUN_STATUS.WAITING_INPUT });
+      return true;
+    }
+
+    const nextRound = round + 1;
+    // Reset review gate to Idle so it automatically re-runs once workers finish rework
+    this.bus.updateNode(reviewNode.id, {
+      status: 'Idle',
+      meta: { rework_round: nextRound },
+    });
+
+    for (const workerId of targetIds) {
+      const worker = this.bus.getNode(workerId);
+      if (!worker) continue;
+      this.bus.updateNode(worker.id, {
+        meta: {
+          rework_feedback: `[双模型交叉审查第 ${nextRound} 轮打回]\n${summary.slice(0, 1200)}`,
+          rework_round: nextRound,
+        },
+      });
+      try {
+        this.executor.startNodeRun(worker.id);
+      } catch {
+        this.bus.updateNode(worker.id, { status: 'Idle' });
+      }
+    }
+
+    this.bus._emitChange('rsi.pulse', {
+      stage: 'verify',
+      tone: 'warn',
+      title: `🔁 双模型审查发现阻塞项 · 自动打回第 ${nextRound} 轮重修`,
+      detail: summary.split(/\r?\n/)[0]?.slice(0, 80) || '已附带审查意见重跑原节点',
+    });
+    return true;
   }
 
   _handleBusEvent(evt) {
@@ -179,6 +314,12 @@ export class Autopilot {
         }
       });
       return;
+    }
+
+    // 1.5 Cross-Model Review Gate: bounce back to worker(s) if P0/P1 blocking issues found
+    if (run.status === RUN_STATUS.SETTLED && node?.meta?.role === 'review') {
+      const bounced = this._handleCrossReviewOutcome(node, run);
+      if (bounced) return;
     }
 
     // 2. Auto-relay & drain ready autopilot nodes whenever any run frees a concurrency slot

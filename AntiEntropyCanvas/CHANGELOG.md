@@ -2,6 +2,15 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [语义化版本](https://semver.org/lang/zh-CN/) 规范。
 
+## [0.8.0] - 2026-12-17
+
+### Added
+- **智能需求拆图引擎（AI Auto-Planner）**（`src/planner.mjs` + `POST /api/plan`）：自动识别单域/多域目标（后端/前端/测试契约），动态拆解为极简 2 节点链或多路并行扇出 DAG，支持自动轮询分配不同可用 CLI。
+- **节点内嵌红绿 Git Diff 审查抽屉**（`GET /api/runs/:runId/diff`）：直接在右侧节点详情中语法高亮渲染 Unified Diff（64KB 安全截断；演示模式自动合成拟真 Diff），不切 IDE 即可拍板合入或驳回。
+- **原生「双模型交叉审查 + 自动打回重修」门禁**（顶部「双审」开关 + `Autopilot`）：审查节点发现 `P0/P1/BLOCK` 阻塞意见时自动附带上下文打回原节点重修并二次复查，超最大轮次（默认 2 轮）自动转交 `M2` 人工裁决。
+- **失败节点 Checkpoint 断点续跑 & 分叉重试**（`POST /api/nodes/:id/retry`）：支持原地续跑或克隆重试分支，自动注入上次报错摘要并 100% 复用上游已验真产物。
+- **画布 `⌘K` / `Ctrl+K` 快捷检索浮层 + 极简 macOS 小地图（Minimap）**：秒搜节点标题/引擎/变更文件名/状态并一键飞跃定位；右下角小地图实时微缩全图与视口框，支持点击与拖拽跳转。
+
 ## [0.7.0] - 2026-12-17
 
 ### Added

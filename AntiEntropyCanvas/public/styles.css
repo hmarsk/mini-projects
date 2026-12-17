@@ -173,6 +173,25 @@ body {
   height: 16px;
   background: var(--hairline);
 }
+.cmd-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--label-secondary);
+  padding: 2px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+  user-select: none;
+}
+.cmd-toggle:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--label-primary);
+}
+.cmd-toggle input {
+  accent-color: var(--sys-purple);
+  margin: 0;
+}
 .cmd-submit {
   padding: 5px 14px;
   border-radius: 7px;
@@ -1044,6 +1063,141 @@ body {
 .card-item-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 5px; }
 .card-item-body { color: var(--label-secondary); font-size: 11.5px; line-height: 1.48; margin-bottom: 7px; white-space: pre-wrap; }
 .card-item-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+
+/* Inline Unified Git Diff Viewer */
+.diff-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.diff-viewer {
+  background: var(--bg-input);
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  padding: 6px 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.48;
+  max-height: 260px;
+  overflow: auto;
+  color: var(--label-secondary);
+}
+.diff-line {
+  padding: 0 9px;
+  white-space: pre;
+}
+.diff-line.add {
+  background: rgba(48, 209, 88, 0.16);
+  color: #86f3a2;
+}
+.diff-line.del {
+  background: rgba(255, 69, 58, 0.16);
+  color: #ff9c96;
+}
+.diff-line.hunk {
+  background: rgba(10, 132, 255, 0.14);
+  color: #7cc0ff;
+}
+.diff-line.file {
+  color: var(--label-primary);
+  font-weight: 600;
+  padding-top: 4px;
+  border-top: 1px solid var(--hairline);
+}
+
+/* Minimal macOS Minimap */
+.minimap-box {
+  position: absolute;
+  right: 16px;
+  bottom: 62px;
+  width: 184px;
+  height: 112px;
+  background: rgba(24, 25, 31, 0.82);
+  backdrop-filter: saturate(180%) blur(18px);
+  -webkit-backdrop-filter: saturate(180%) blur(18px);
+  border: 1px solid var(--hairline-strong);
+  border-radius: 11px;
+  box-shadow: var(--inner-highlight), var(--shadow-card);
+  padding: 4px;
+  z-index: 19;
+  cursor: crosshair;
+}
+.minimap-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+/* ⌘K Spotlight Node Finder */
+.cmdk-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(10, 11, 15, 0.56);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding-top: 11vh;
+  z-index: 55;
+}
+.cmdk-modal {
+  width: min(540px, calc(100% - 32px));
+  background: rgba(30, 32, 39, 0.94);
+  backdrop-filter: saturate(180%) blur(28px);
+  -webkit-backdrop-filter: saturate(180%) blur(28px);
+  border: 1px solid var(--hairline-strong);
+  border-radius: 14px;
+  box-shadow: var(--inner-highlight), var(--shadow-popover);
+  overflow: hidden;
+}
+.cmdk-input-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--hairline);
+}
+.cmdk-icon {
+  font-size: 16px;
+  color: var(--label-secondary);
+}
+.cmdk-input-wrap input {
+  flex: 1;
+  background: transparent;
+  border: none;
+  color: var(--label-primary);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  outline: none;
+}
+.cmdk-list {
+  max-height: 320px;
+  overflow-y: auto;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.cmdk-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+  font-size: 12.5px;
+  color: var(--label-primary);
+}
+.cmdk-item:hover,
+.cmdk-item.active {
+  background: rgba(10, 132, 255, 0.24);
+}
+.cmdk-sub {
+  font-size: 11px;
+  color: var(--label-secondary);
+}
 
 /* Cloud Auth Lock Overlay */
 .auth-overlay {

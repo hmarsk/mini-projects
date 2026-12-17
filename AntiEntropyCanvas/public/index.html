@@ -46,10 +46,15 @@
           autocomplete="off"
           required
         />
+        <label class="cmd-toggle" title="自动挂接第二模型独立交叉审查，发现 P0/P1 自动打回重修">
+          <input type="checkbox" id="launch-cross-review" />
+          <span>双审</span>
+        </label>
         <button type="submit" class="btn primary cmd-submit">开始</button>
       </form>
 
       <div class="top-right">
+        <button class="btn" id="btn-cmdk" title="快捷检索节点 (Ctrl/⌘ + K)">⌘K</button>
         <button class="btn" id="btn-open-inbox">
           待处理 <span class="pill-count tabular hidden" id="inbox-count">0</span>
         </button>
@@ -138,6 +143,28 @@
         <div class="zoom-pill">
           <span id="zoom-tier-badge">细节视图</span>
           <span class="mono tabular" id="zoom-pct">100%</span>
+        </div>
+
+        <!-- macOS Minimal Minimap (bottom-right) -->
+        <div class="minimap-box" id="minimap-box" title="点击或拖拽小地图快速定位画布">
+          <svg class="minimap-svg" id="minimap-svg" viewBox="0 0 180 108"></svg>
+        </div>
+
+        <!-- ⌘K Quick Command & Node Finder Palette -->
+        <div class="cmdk-overlay hidden" id="cmdk-overlay">
+          <div class="cmdk-modal">
+            <div class="cmdk-input-wrap">
+              <span class="cmdk-icon">⌕</span>
+              <input
+                type="text"
+                id="cmdk-input"
+                placeholder="搜索节点标题、引擎、文件名，或输入 状态（如 失败 / 进行中 / 已完成）…"
+                autocomplete="off"
+              />
+              <span class="badge mono muted">ESC</span>
+            </div>
+            <div class="cmdk-list" id="cmdk-list"></div>
+          </div>
         </div>
 
         <!-- Demo Scenario Bar (shown ONLY when AEC_DEMO_MODE=true) -->
@@ -242,6 +269,13 @@
               <div class="artifact-box">
                 <h4>产出摘要</h4>
                 <pre id="inspector-artifact">暂无产出</pre>
+              </div>
+              <div class="artifact-box">
+                <div class="diff-head-row">
+                  <h4>代码变更 Diff</h4>
+                  <span class="badge mono muted" id="diff-meta-badge"></span>
+                </div>
+                <div class="diff-viewer" id="inspector-diff">暂无代码变更</div>
               </div>
             </form>
           </div>

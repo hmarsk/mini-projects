@@ -38,6 +38,12 @@ const state = {
   auroraFlashUntil: 0,
   hasAutoFitted: false,
   refreshTimer: null,
+
+  // Minimap & ⌘K state
+  minimapBounds: null,
+  cmdkIndex: 0,
+  cmdkMatches: [],
+  loadedDiffRunId: null,
 };
 
 const STATUS_LABELS = {
@@ -109,6 +115,7 @@ function applyTransform() {
   $('#zoom-pct').textContent = `${Math.round(state.zoom * 100)}%`;
   const labels = { macro: '全局健康灯', mid: '任务概览', micro: '细节视图' };
   $('#zoom-tier-badge').textContent = labels[tier];
+  renderMinimap();
 }
 
 function openDrawer(pane) {
@@ -528,6 +535,29 @@ function renderNodes() {
         );
       }
 
+      if (['Failed', 'Conflict', 'Interrupted'].includes(node.status)) {
+        actions.appendChild(
+          makeBtn('断点续跑', 'btn sm accent', () => {
+            api(`/api/nodes/${node.id}/retry`, { method: 'POST', body: { mode: 'inplace' } })
+              .then((r) => {
+                showToast(`已携带报错上下文断点续跑「${node.title}」`, 'ok');
+                if (r.run?.run_id) openTerminalForRun(r.run.run_id, node.title);
+              })
+              .catch((e) => showToast(e.message, 'danger'));
+          })
+        );
+        actions.appendChild(
+          makeBtn('分叉重试', 'btn sm', () => {
+            api(`/api/nodes/${node.id}/retry`, { method: 'POST', body: { mode: 'fork' } })
+              .then((r) => {
+                showToast(`已创建带报错上下文的重试分支`, 'ok');
+                if (r.run?.run_id) openTerminalForRun(r.run.run_id, r.node?.title);
+              })
+              .catch((e) => showToast(e.message, 'danger'));
+          })
+        );
+      }
+
       if (run) {
         actions.appendChild(makeBtn('终端', 'btn sm', () => openTerminalForRun(run.run_id, node.title)));
       }
@@ -560,6 +590,158 @@ function renderInspector() {
   $('#inspector-artifact').textContent = art
     ? `${art.summary}\n\n变更文件: ${art.changed_files.length ? art.changed_files.join(', ') : '(无)'}`
     : '暂无产出';
+
+  const run = node.latest_run_id ? getRunById(node.latest_run_id) : null;
+  loadInspectorDiff(node.latest_run_id, run);
+}
+
+async function loadInspectorDiff(runId, runObj = null) {
+  const diffEl = $('#inspector-diff');
+  const badgeEl = $('#diff-meta-badge');
+  if (!diffEl) return;
+  if (!runId) {
+    state.loadedDiffRunId = null;
+    diffEl.textContent = '暂无代码变更';
+    if (badgeEl) badgeEl.textContent = '';
+    return;
+  }
+  const cacheKey = `${runId}:${runObj?.status || ''}:${runObj?.head_sha || ''}`;
+  if (state.loadedDiffRunId === cacheKey) return;
+  state.loadedDiffRunId = cacheKey;
+  diffEl.innerHTML = '<div class="diff-line">加载 Diff 中…</div>';
+  try {
+    const data = await api(`/api/runs/${runId}/diff`);
+    if (state.loadedDiffRunId !== cacheKey) return;
+    if (badgeEl) {
+      badgeEl.textContent = data.changed_files?.length
+        ? `${data.changed_files.length} 文件${data.synthetic ? ' · Demo' : ''}`
+        : '';
+    }
+    if (!data.diff) {
+      diffEl.innerHTML = '<div class="diff-line">该次执行无 Git 文件变更</div>';
+      return;
+    }
+    diffEl.innerHTML = data.diff
+      .split(/\r?\n/)
+      .map((line) => {
+        let cls = 'diff-line';
+        if (line.startsWith('diff --git')) cls += ' file';
+        else if (line.startsWith('@@')) cls += ' hunk';
+        else if (line.startsWith('+') && !line.startsWith('+++')) cls += ' add';
+        else if (line.startsWith('-') && !line.startsWith('---')) cls += ' del';
+        return `<div class="${cls}">${escapeHtml(line || ' ')}</div>`;
+      })
+      .join('');
+  } catch (err) {
+    diffEl.innerHTML = `<div class="diff-line">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function renderMinimap() {
+  const svg = $('#minimap-svg');
+  const vp = $('#viewport')?.getBoundingClientRect();
+  if (!svg || !vp) return;
+  const nodes = visibleNodes();
+  if (nodes.length === 0) {
+    svg.innerHTML = '';
+    state.minimapBounds = null;
+    return;
+  }
+
+  const W = 180;
+  const H = 108;
+  const pad = 10;
+  const minX = Math.min(...nodes.map((n) => n.x)) - 80;
+  const minY = Math.min(...nodes.map((n) => n.y)) - 80;
+  const maxX = Math.max(...nodes.map((n) => n.x + 316)) + 80;
+  const maxY = Math.max(...nodes.map((n) => n.y + 180)) + 80;
+  const worldW = Math.max(400, maxX - minX);
+  const worldH = Math.max(260, maxY - minY);
+  const scale = Math.min((W - pad * 2) / worldW, (H - pad * 2) / worldH);
+  const offX = (W - worldW * scale) / 2;
+  const offY = (H - worldH * scale) / 2;
+  state.minimapBounds = { minX, minY, scale, offX, offY };
+
+  const rects = nodes
+    .map((n) => {
+      const rx = offX + (n.x - minX) * scale;
+      const ry = offY + (n.y - minY) * scale;
+      const rw = Math.max(4, 316 * scale);
+      const rh = Math.max(3, 170 * scale);
+      let fill = '#6e6e73';
+      if (n.status === 'Settled') fill = '#30d158';
+      else if (['Running', 'Provisioning', 'Verifying', 'Merging'].includes(n.status)) fill = '#0a84ff';
+      else if (['Failed', 'Conflict'].includes(n.status)) fill = '#ff453a';
+      else if (['ReadyToMerge', 'WaitingInput'].includes(n.status)) fill = '#ff9f0a';
+      return `<rect x="${rx.toFixed(1)}" y="${ry.toFixed(1)}" width="${rw.toFixed(1)}" height="${rh.toFixed(1)}" rx="2" fill="${fill}" opacity="0.88" />`;
+    })
+    .join('');
+
+  // Current viewport box in world coordinates
+  const vx = (-state.panX / state.zoom - minX) * scale + offX;
+  const vy = (-state.panY / state.zoom - minY) * scale + offY;
+  const vw = (vp.width / state.zoom) * scale;
+  const vh = (vp.height / state.zoom) * scale;
+
+  svg.innerHTML = `${rects}<rect x="${vx.toFixed(1)}" y="${vy.toFixed(1)}" width="${Math.max(8, vw).toFixed(1)}" height="${Math.max(6, vh).toFixed(1)}" rx="2" fill="rgba(255,255,255,0.08)" stroke="rgba(255,255,255,0.55)" stroke-width="1" />`;
+}
+
+function openCmdk() {
+  const overlay = $('#cmdk-overlay');
+  const input = $('#cmdk-input');
+  if (!overlay || !input) return;
+  overlay.classList.remove('hidden');
+  input.value = '';
+  state.cmdkIndex = 0;
+  renderCmdkList('');
+  input.focus();
+}
+
+function closeCmdk() {
+  $('#cmdk-overlay')?.classList.add('hidden');
+}
+
+function renderCmdkList(query) {
+  const list = $('#cmdk-list');
+  if (!list) return;
+  const q = String(query || '').trim().toLowerCase();
+  const matches = visibleNodes().filter((n) => {
+    if (!q) return true;
+    const label = (STATUS_LABELS[n.status] || n.status).toLowerCase();
+    const art = n.latest_artifact_id ? getArtifactById(n.latest_artifact_id) : null;
+    const files = (art?.changed_files || []).join(' ').toLowerCase();
+    return (
+      n.title.toLowerCase().includes(q) ||
+      n.cli_type.toLowerCase().includes(q) ||
+      label.includes(q) ||
+      files.includes(q)
+    );
+  });
+  state.cmdkMatches = matches;
+  if (state.cmdkIndex >= matches.length) state.cmdkIndex = 0;
+
+  list.innerHTML = '';
+  if (matches.length === 0) {
+    list.innerHTML = '<div class="cmdk-item"><span class="cmdk-sub">未找到匹配节点</span></div>';
+    return;
+  }
+  matches.slice(0, 14).forEach((n, idx) => {
+    const row = document.createElement('div');
+    row.className = `cmdk-item ${idx === state.cmdkIndex ? 'active' : ''}`;
+    row.innerHTML = `
+      <div>
+        <div>${escapeHtml(n.title)}</div>
+        <div class="cmdk-sub">${escapeHtml(n.cli_type.toUpperCase())}</div>
+      </div>
+      <span class="badge ${statusBadgeClass(n.status)}">${escapeHtml(STATUS_LABELS[n.status] || n.status)}</span>
+    `;
+    row.onclick = () => {
+      closeCmdk();
+      focusOnNode(n.id);
+      if (n.type !== 'capsule') openDrawer('inspector');
+    };
+    list.appendChild(row);
+  });
 }
 
 function renderInbox() {
@@ -881,6 +1063,7 @@ function renderAll() {
   renderTerminalTabs();
   renderIslandAmbient();
   renderPulseOverlay();
+  renderMinimap();
 }
 
 // ---------- Helpers ----------
@@ -969,6 +1152,7 @@ function bindEvents() {
     const goalInput = $('#launch-goal');
     const cwdInput = $('#launch-cwd');
     const cliSelect = $('#launch-cli');
+    const crossReview = Boolean($('#launch-cross-review')?.checked);
     const goal = goalInput.value.trim();
     if (!goal) return;
 
@@ -979,10 +1163,14 @@ function bindEvents() {
           goal,
           cwd: cwdInput.value.trim() || state.default_cwd,
           cli: cliSelect.value,
+          cross_review: crossReview,
         },
       });
       goalInput.value = '';
-      showToast(`已启动自动编排（${res.primary_cli.toUpperCase()} → 自动验收）`, 'ok');
+      showToast(
+        `已智能拆解 ${res.nodes.length} 节点并启动${crossReview ? '（含双模型交叉审查）' : ''}`,
+        'ok'
+      );
       if (res.initial_run?.run_id) {
         openTerminalForRun(res.initial_run.run_id, res.nodes[0]?.title);
       }
@@ -1082,6 +1270,76 @@ function bindEvents() {
     await api('/api/outer/demo-pulse', { method: 'POST', body: {} }).catch((e) =>
       showToast(e.message, 'danger')
     );
+  });
+
+  // ⌘K / Ctrl+K Spotlight Finder & Minimap click-to-pan
+  $('#btn-cmdk')?.addEventListener('click', openCmdk);
+  $('#cmdk-overlay')?.addEventListener('click', (e) => {
+    if (e.target.id === 'cmdk-overlay') closeCmdk();
+  });
+  $('#cmdk-input')?.addEventListener('input', (e) => {
+    state.cmdkIndex = 0;
+    renderCmdkList(e.target.value);
+  });
+  $('#cmdk-input')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      closeCmdk();
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (state.cmdkMatches.length > 0) {
+        state.cmdkIndex = (state.cmdkIndex + 1) % Math.min(14, state.cmdkMatches.length);
+        renderCmdkList(e.target.value);
+      }
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      const len = Math.min(14, state.cmdkMatches.length);
+      if (len > 0) {
+        state.cmdkIndex = (state.cmdkIndex - 1 + len) % len;
+        renderCmdkList(e.target.value);
+      }
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      const pick = state.cmdkMatches[state.cmdkIndex];
+      if (pick) {
+        closeCmdk();
+        focusOnNode(pick.id);
+        if (pick.type !== 'capsule') openDrawer('inspector');
+      }
+    }
+  });
+  window.addEventListener('keydown', (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      const isHidden = $('#cmdk-overlay')?.classList.contains('hidden');
+      if (isHidden) openCmdk();
+      else closeCmdk();
+    }
+  });
+
+  const panFromMinimapEvent = (ev) => {
+    const b = state.minimapBounds;
+    const svg = $('#minimap-svg');
+    const vp = $('#viewport')?.getBoundingClientRect();
+    if (!b || !svg || !vp) return;
+    const rect = svg.getBoundingClientRect();
+    const sx = ((ev.clientX - rect.left) / rect.width) * 180;
+    const sy = ((ev.clientY - rect.top) / rect.height) * 108;
+    const worldX = (sx - b.offX) / b.scale + b.minX;
+    const worldY = (sy - b.offY) / b.scale + b.minY;
+    state.panX = Math.round(vp.width / 2 - worldX * state.zoom);
+    state.panY = Math.round(vp.height / 2 - worldY * state.zoom);
+    applyTransform();
+  };
+  $('#minimap-box')?.addEventListener('mousedown', (ev) => {
+    ev.stopPropagation();
+    panFromMinimapEvent(ev);
+    const onMove = (mEv) => panFromMinimapEvent(mEv);
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
   });
 
   // Top-right drawers & menu

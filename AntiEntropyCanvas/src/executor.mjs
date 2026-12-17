@@ -186,6 +186,88 @@ export class RunExecutor extends EventEmitter {
     return '';
   }
 
+  /**
+   * Extract Unified Git Diff for a run (capped at 64KB to keep UI responsive).
+   * In demoMode, synthesizes a realistic diff preview from the run's structured artifact.
+   */
+  getRunDiff(runId) {
+    const run = this.bus.getRun(runId);
+    if (!run) throw new Error(`Run not found: ${runId}`);
+    const node = this.bus.getNode(run.node_id);
+    const art = this.bus.getArtifactByRunId(runId);
+    const MAX_DIFF_CHARS = 64 * 1024;
+
+    if (run.base_sha && run.head_sha && run.base_sha !== run.head_sha) {
+      const candidateCwd =
+        (run.worktree_path && fs.existsSync(run.worktree_path) && run.worktree_path) ||
+        (node?.cwd && fs.existsSync(node.cwd) && node.cwd) ||
+        this.defaultCwd;
+      const repoRoot = getGitRoot(candidateCwd);
+      if (repoRoot) {
+        try {
+          const raw = runGit(repoRoot, [
+            'diff',
+            '--no-color',
+            '--unified=3',
+            `${run.base_sha}..${run.head_sha}`,
+          ]);
+          const truncated = raw.length > MAX_DIFF_CHARS;
+          return {
+            run_id: runId,
+            base_sha: run.base_sha,
+            head_sha: run.head_sha,
+            changed_files: art?.changed_files || [],
+            diff: truncated ? `${raw.slice(0, MAX_DIFF_CHARS)}\n... [diff truncated at 64KB]` : raw,
+            truncated,
+            synthetic: false,
+          };
+        } catch {
+          // Fall through to synthetic or empty diff
+        }
+      }
+    }
+
+    if (this.demoMode && art) {
+      const files = art.changed_files?.length ? art.changed_files : ['src/demo-change.mjs'];
+      const synthetic = files
+        .map(
+          (file) =>
+            [
+              `diff --git a/${file} b/${file}`,
+              `--- a/${file}`,
+              `+++ b/${file}`,
+              `@@ -12,6 +12,11 @@ export function executeTask(ctx) {`,
+              `   const budget = ctx.switches.max_concurrent_runs;`,
+              `-  // TODO: guard concurrent fan-out and emit structured summary`,
+              `+  if (ctx.activeCount >= budget) return { queued: true };`,
+              `+  // ${art.summary.slice(0, 96)}`,
+              `+  return { ok: true, verified: true, node: ${JSON.stringify(node?.title || runId)} };`,
+              ` }`,
+            ].join('\n')
+        )
+        .join('\n\n');
+      return {
+        run_id: runId,
+        base_sha: run.base_sha || 'demo000',
+        head_sha: run.head_sha || 'demo111',
+        changed_files: files,
+        diff: synthetic,
+        truncated: false,
+        synthetic: true,
+      };
+    }
+
+    return {
+      run_id: runId,
+      base_sha: run.base_sha || '',
+      head_sha: run.head_sha || '',
+      changed_files: art?.changed_files || [],
+      diff: '',
+      truncated: false,
+      synthetic: false,
+    };
+  }
+
   sendInput(runId, text) {
     const entry = this.active.get(runId);
     if (!entry || !entry.proc || !entry.proc.stdin || entry.proc.stdin.destroyed) {

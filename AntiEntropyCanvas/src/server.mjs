@@ -10,6 +10,7 @@ import { SidecarAdvisorM1 } from './advisor-m1.mjs';
 import { DenoisedVerifierM3 } from './verifier-m3.mjs';
 import { CognitionDistillerM4 } from './distiller-m4.mjs';
 import { Autopilot } from './autopilot.mjs';
+import { planGoalTopology } from './planner.mjs';
 import { buildDemoPipeline, resetDemoWorkspace, simulateDemoRsi } from './demo-scenarios.mjs';
 import {
   timingSafeTokenEqual,
@@ -273,6 +274,22 @@ export function createApp({
         });
       }
 
+      // Preview AI Auto-Planner DAG without executing
+      if (method === 'POST' && pathname === '/api/plan') {
+        const body = await readJsonBody(req);
+        const safeCwd = assertAllowedPath(body.cwd || resolvedDefaultCwd, resolvedRoots);
+        const plan = planGoalTopology({
+          goal: body.goal,
+          cwd: safeCwd,
+          availableClis,
+          preferredCli: body.cli || 'auto',
+          verifyCmd: body.verify_cmd || '',
+          crossReview: Boolean(body.cross_review),
+          disableShell: demoMode ? false : disableShell,
+        });
+        return sendJson(res, 200, plan);
+      }
+
       // First-Principles One-Line Goal Launcher
       if (method === 'POST' && pathname === '/api/launch') {
         const body = await readJsonBody(req);
@@ -283,6 +300,7 @@ export function createApp({
           cli: body.cli || 'auto',
           verifyCmd: body.verify_cmd || '',
           command: body.command || '',
+          crossReview: Boolean(body.cross_review),
         });
         return sendJson(res, 201, launched);
       }
@@ -309,11 +327,21 @@ export function createApp({
         return ok ? sendJson(res, 200, { ok: true }) : sendJson(res, 404, { error: 'Node not found' });
       }
 
-      // Run a node
+      // Run or Checkpoint Retry/Fork a node
       const nodeRunMatch = pathname.match(/^\/api\/nodes\/([^/]+)\/run$/);
       if (nodeRunMatch && method === 'POST') {
         const run = executor.startNodeRun(nodeRunMatch[1]);
         return sendJson(res, 202, run);
+      }
+      const nodeRetryMatch = pathname.match(/^\/api\/nodes\/([^/]+)\/retry$/);
+      if (nodeRetryMatch && method === 'POST') {
+        const body = await readJsonBody(req);
+        const mode = body.mode === 'fork' ? 'fork' : 'inplace';
+        const out = autopilot.retryNode(nodeRetryMatch[1], {
+          mode,
+          extraFeedback: body.feedback || '',
+        });
+        return sendJson(res, 202, out);
       }
 
       // Edges
@@ -340,13 +368,17 @@ export function createApp({
         return sendJson(res, 200, out);
       }
 
-      // Runs: log, input, cancel, merge
+      // Runs: log, diff, input, cancel, merge
       const runLogMatch = pathname.match(/^\/api\/runs\/([^/]+)\/log$/);
       if (runLogMatch && method === 'GET') {
         return sendJson(res, 200, {
           run_id: runLogMatch[1],
           content: executor.getRingBuffer(runLogMatch[1]),
         });
+      }
+      const runDiffMatch = pathname.match(/^\/api\/runs\/([^/]+)\/diff$/);
+      if (runDiffMatch && method === 'GET') {
+        return sendJson(res, 200, executor.getRunDiff(runDiffMatch[1]));
       }
       const runInputMatch = pathname.match(/^\/api\/runs\/([^/]+)\/input$/);
       if (runInputMatch && method === 'POST') {
