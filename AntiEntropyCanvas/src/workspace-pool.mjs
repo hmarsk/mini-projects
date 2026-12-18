@@ -1,0 +1,205 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { StrategyBusG } from './bus.mjs';
+import { RunExecutor } from './executor.mjs';
+import { SerialMergeQueue } from './merge-queue.mjs';
+import { SidecarAdvisorM1 } from './advisor-m1.mjs';
+import { DenoisedVerifierM3 } from './verifier-m3.mjs';
+import { CognitionDistillerM4 } from './distiller-m4.mjs';
+import { Autopilot } from './autopilot.mjs';
+import { buildDemoPipeline } from './demo-scenarios.mjs';
+
+const SAFE_WS_ID = /^[a-z0-9_-]{1,36}$/i;
+
+export function createWorkspaceContext({
+  wsId = 'default',
+  dataDir,
+  defaultCwd,
+  allowedRoots,
+  disableShell,
+  demoMode,
+  availableClis,
+}) {
+  fs.mkdirSync(dataDir, { recursive: true });
+  const dbPath = path.join(dataDir, 'bus.sqlite');
+  const bus = new StrategyBusG(dbPath);
+  const executor = new RunExecutor({
+    bus,
+    dataDir,
+    defaultCwd,
+    allowedRoots,
+    disableShell,
+    demoMode,
+  });
+  const mergeQueue = new SerialMergeQueue({ bus, defaultCwd, disableShell });
+  const advisor = new SidecarAdvisorM1({ bus });
+  const verifier = new DenoisedVerifierM3({ bus });
+  const distiller = new CognitionDistillerM4({ bus, dataDir });
+  const recoveredOrphans = executor.recoverOrphans();
+  const autopilot = new Autopilot({
+    bus,
+    executor,
+    mergeQueue,
+    advisor,
+    verifier,
+    distiller,
+    availableClis,
+    disableShell: demoMode ? false : disableShell,
+  });
+
+  if (bus.listMemoryRules({ activeOnly: false }).length === 0) {
+    bus.addMemoryRule({
+      tier: 'pinned',
+      rule_text: '所有跨任务协作仅传递结构化变更摘要与验证结果，不传递冗长原始日志。',
+    });
+  }
+
+  if (demoMode && bus.listNodes({ includeArchived: true }).length === 0) {
+    bus.setSwitch('max_concurrent_runs', 6, { source: 'manual', recordHistory: false });
+    buildDemoPipeline({ bus, cwd: defaultCwd, liveRun: false });
+  }
+
+  const sseClients = new Set();
+  const broadcastSse = (eventName, data) => {
+    const payload = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
+    for (const res of sseClients) {
+      try {
+        res.write(payload);
+      } catch {
+        sseClients.delete(res);
+      }
+    }
+  };
+
+  bus.on('bus:event', (evt) => broadcastSse('bus', evt));
+  executor.on('terminal:chunk', (chunk) => broadcastSse('terminal', chunk));
+
+  const close = () => {
+    autopilot.close();
+    for (const client of sseClients) {
+      try {
+        client.end();
+      } catch {}
+    }
+    sseClients.clear();
+    executor.shutdownAll({ permanent: true });
+    bus.close();
+  };
+
+  return {
+    wsId,
+    dataDir,
+    bus,
+    executor,
+    mergeQueue,
+    advisor,
+    verifier,
+    distiller,
+    autopilot,
+    recoveredOrphans,
+    sseClients,
+    lastAccess: Date.now(),
+    close,
+  };
+}
+
+/**
+ * Bounded LRU Multi-Tenant / Multi-Visitor Workspace Pool.
+ * Isolates SQLite bus, executor, autopilot, and SSE streams per visitor session
+ * while capping memory footprint and reclaiming idle sessions automatically.
+ */
+export class WorkspacePool {
+  constructor({
+    defaultCtx,
+    sessionsDir,
+    defaultCwd,
+    allowedRoots,
+    disableShell,
+    demoMode,
+    availableClis,
+    maxSessions = 6,
+    idleTtlMs = 15 * 60 * 1000,
+  }) {
+    this.defaultCtx = defaultCtx;
+    this.sessionsDir = sessionsDir;
+    this.defaultCwd = defaultCwd;
+    this.allowedRoots = allowedRoots;
+    this.disableShell = disableShell;
+    this.demoMode = demoMode;
+    this.availableClis = availableClis;
+    this.maxSessions = maxSessions;
+    this.idleTtlMs = idleTtlMs;
+    this.sessions = new Map(); // wsId -> ctx
+
+    this._sweepTimer = setInterval(() => this._evictIdle(), 60_000);
+    if (this._sweepTimer.unref) this._sweepTimer.unref();
+  }
+
+  get(wsId) {
+    const clean = String(wsId || '').trim();
+    if (!clean || clean === 'default' || !SAFE_WS_ID.test(clean)) {
+      this.defaultCtx.lastAccess = Date.now();
+      return this.defaultCtx;
+    }
+
+    if (this.sessions.has(clean)) {
+      const ctx = this.sessions.get(clean);
+      ctx.lastAccess = Date.now();
+      // Refresh LRU position
+      this.sessions.delete(clean);
+      this.sessions.set(clean, ctx);
+      return ctx;
+    }
+
+    while (this.sessions.size >= this.maxSessions) {
+      const oldestKey = this.sessions.keys().next().value;
+      this._destroySession(oldestKey);
+    }
+
+    const dir = path.join(this.sessionsDir, clean);
+    const ctx = createWorkspaceContext({
+      wsId: clean,
+      dataDir: dir,
+      defaultCwd: this.defaultCwd,
+      allowedRoots: this.allowedRoots,
+      disableShell: this.disableShell,
+      demoMode: this.demoMode,
+      availableClis: this.availableClis,
+    });
+    this.sessions.set(clean, ctx);
+    return ctx;
+  }
+
+  _destroySession(wsId) {
+    const ctx = this.sessions.get(wsId);
+    if (!ctx) return;
+    this.sessions.delete(wsId);
+    try {
+      ctx.close();
+    } catch {}
+    try {
+      fs.rmSync(ctx.dataDir, { recursive: true, force: true });
+    } catch {}
+  }
+
+  _evictIdle() {
+    const now = Date.now();
+    for (const [id, ctx] of this.sessions.entries()) {
+      if (
+        ctx.sseClients.size === 0 &&
+        ctx.executor.getActiveCount() === 0 &&
+        now - ctx.lastAccess > this.idleTtlMs
+      ) {
+        this._destroySession(id);
+      }
+    }
+  }
+
+  closeAll() {
+    clearInterval(this._sweepTimer);
+    for (const id of [...this.sessions.keys()]) {
+      this._destroySession(id);
+    }
+    this.defaultCtx.close();
+  }
+}

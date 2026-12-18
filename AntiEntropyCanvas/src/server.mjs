@@ -1,17 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { StrategyBusG } from './bus.mjs';
 import { detectAvailableClis } from './adapters.mjs';
-import { RunExecutor } from './executor.mjs';
-import { SerialMergeQueue } from './merge-queue.mjs';
-import { SidecarAdvisorM1 } from './advisor-m1.mjs';
-import { DenoisedVerifierM3 } from './verifier-m3.mjs';
-import { CognitionDistillerM4 } from './distiller-m4.mjs';
-import { Autopilot } from './autopilot.mjs';
 import { planGoalTopology } from './planner.mjs';
-import { buildDemoPipeline, resetDemoWorkspace, simulateDemoRsi } from './demo-scenarios.mjs';
+import { resetDemoWorkspace, simulateDemoRsi } from './demo-scenarios.mjs';
+import { createWorkspaceContext, WorkspacePool } from './workspace-pool.mjs';
 import {
   timingSafeTokenEqual,
   deriveSessionCookie,
@@ -70,7 +65,7 @@ function sendJson(res, status, data) {
   res.end(body);
 }
 
-function serveStatic(res, reqPath) {
+function serveStatic(res, reqPath, extraHeaders = {}) {
   const rel = reqPath === '/' ? 'index.html' : reqPath.replace(/^\/+/, '');
   const full = path.resolve(PUBLIC_DIR, rel);
   if (!full.startsWith(PUBLIC_DIR) || !fs.existsSync(full) || fs.statSync(full).isDirectory()) {
@@ -81,6 +76,7 @@ function serveStatic(res, reqPath) {
   res.writeHead(200, {
     'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
     'Cache-Control': 'no-store',
+    ...extraHeaders,
   });
   res.end(content);
   return true;
@@ -93,70 +89,47 @@ export function createApp({
   allowedRoots = parseAllowedRoots(process.env.AEC_ALLOWED_ROOTS || ''),
   disableShell = process.env.AEC_DISABLE_SHELL === 'true' || process.env.AEC_DISABLE_SHELL === '1',
   demoMode = process.env.AEC_DEMO_MODE === 'true' || process.env.AEC_DEMO_MODE === '1',
+  multiTenant = process.env.AEC_MULTI_TENANT === 'true' || process.env.AEC_MULTI_TENANT === '1',
 } = {}) {
   const resolvedDataDir = dataDir || path.resolve(__dirname, '../data');
   const resolvedDefaultCwd = defaultCwd || process.cwd();
-  const dbPath = path.join(resolvedDataDir, 'bus.sqlite');
   const resolvedRoots = Array.isArray(allowedRoots) ? allowedRoots : parseAllowedRoots(allowedRoots);
   const resolvedAuthToken = String(authToken || '').trim();
+  const enablePool = Boolean(multiTenant || demoMode);
+  const availableClis = detectAvailableClis({ dataDir: resolvedDataDir, disableShell });
 
-  const bus = new StrategyBusG(dbPath);
-  const executor = new RunExecutor({
-    bus,
+  const defaultCtx = createWorkspaceContext({
+    wsId: 'default',
     dataDir: resolvedDataDir,
     defaultCwd: resolvedDefaultCwd,
     allowedRoots: resolvedRoots,
     disableShell,
     demoMode,
-  });
-  const mergeQueue = new SerialMergeQueue({ bus, defaultCwd: resolvedDefaultCwd, disableShell });
-  const advisor = new SidecarAdvisorM1({ bus });
-  const verifier = new DenoisedVerifierM3({ bus });
-  const distiller = new CognitionDistillerM4({ bus, dataDir: resolvedDataDir });
-  const recoveredOrphans = executor.recoverOrphans();
-  const availableClis = detectAvailableClis({ dataDir: resolvedDataDir, disableShell });
-  const autopilot = new Autopilot({
-    bus,
-    executor,
-    mergeQueue,
-    advisor,
-    verifier,
-    distiller,
     availableClis,
-    disableShell: demoMode ? false : disableShell,
   });
 
-  // Keep fresh canvas clean; only seed baseline convention (or rich sample topology in AEC_DEMO_MODE)
-  if (bus.listMemoryRules({ activeOnly: false }).length === 0) {
-    bus.addMemoryRule({
-      tier: 'pinned',
-      rule_text: '所有跨任务协作仅传递结构化变更摘要与验证结果，不传递冗长原始日志。',
-    });
-  }
-
-  if (demoMode && bus.listNodes({ includeArchived: true }).length === 0) {
-    bus.setSwitch('max_concurrent_runs', 6, { source: 'manual', recordHistory: false });
-    buildDemoPipeline({ bus, cwd: resolvedDefaultCwd, liveRun: false });
-  }
-
-  // SSE clients
-  const sseClients = new Set();
-
-  const broadcastSse = (eventName, data) => {
-    const payload = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
-    for (const res of sseClients) {
-      try {
-        res.write(payload);
-      } catch {
-        sseClients.delete(res);
-      }
-    }
-  };
-
-  bus.on('bus:event', (evt) => broadcastSse('bus', evt));
-  executor.on('terminal:chunk', (chunk) => broadcastSse('terminal', chunk));
+  const pool = new WorkspacePool({
+    defaultCtx,
+    sessionsDir: path.join(resolvedDataDir, 'sessions'),
+    defaultCwd: resolvedDefaultCwd,
+    allowedRoots: resolvedRoots,
+    disableShell,
+    demoMode,
+    availableClis,
+  });
 
   const expectedSession = resolvedAuthToken ? deriveSessionCookie(resolvedAuthToken) : '';
+  const wsSigningKey = resolvedAuthToken || crypto.randomBytes(24).toString('hex');
+  const signWsId = (id) =>
+    `${id}.${crypto.createHmac('sha256', wsSigningKey).update(id).digest('hex').slice(0, 16)}`;
+  const verifySignedWsCookie = (rawCookie) => {
+    if (!rawCookie || typeof rawCookie !== 'string') return '';
+    const dot = rawCookie.lastIndexOf('.');
+    if (dot <= 0) return '';
+    const id = rawCookie.slice(0, dot);
+    const expected = signWsId(id);
+    return timingSafeTokenEqual(rawCookie, expected) ? id : '';
+  };
 
   const isAuthorized = (req) => {
     if (!resolvedAuthToken) return true;
@@ -212,6 +185,24 @@ export function createApp({
       if (pathname.startsWith('/api/') && !isAuthorized(req)) {
         return sendJson(res, 401, { error: 'Unauthorized: provide Bearer token or sign in' });
       }
+
+      // Resolve isolated workspace context (signed aec_ws cookie prevents cross-visitor spoofing)
+      const cookies = parseCookies(req.headers.cookie);
+      const signedWsId = verifySignedWsCookie(cookies.aec_ws);
+      const headerWsId = !resolvedAuthToken || isAuthorized(req) ? String(req.headers['x-workspace-id'] || '').trim() : '';
+      const reqWsId = enablePool ? signedWsId || headerWsId || 'default' : 'default';
+      const ctx = pool.get(reqWsId);
+      const {
+        bus,
+        executor,
+        mergeQueue,
+        advisor,
+        verifier,
+        distiller,
+        autopilot,
+        recoveredOrphans,
+        sseClients,
+      } = ctx;
 
       // SSE stream
       if (method === 'GET' && pathname === '/api/events') {
@@ -306,6 +297,10 @@ export function createApp({
       }
 
       // Nodes
+      if (method === 'POST' && pathname === '/api/nodes/rerun-stale') {
+        const out = autopilot.rerunStaleNodes();
+        return sendJson(res, 202, out);
+      }
       if (method === 'POST' && pathname === '/api/nodes') {
         const body = await readJsonBody(req);
         const safeCwd = assertAllowedPath(body.cwd || resolvedDefaultCwd, resolvedRoots);
@@ -564,8 +559,13 @@ export function createApp({
         return out ? sendJson(res, 200, out) : sendJson(res, 404, { error: 'Proposal not found' });
       }
 
-      // Static frontend
-      if (method === 'GET' && serveStatic(res, pathname)) {
+      // Static frontend (auto-assign signed isolated visitor workspace cookie in demo/multi-tenant mode)
+      const extraHeaders = {};
+      if (method === 'GET' && pathname === '/' && enablePool && !signedWsId) {
+        const newWs = `ws_${crypto.randomBytes(5).toString('hex')}`;
+        extraHeaders['Set-Cookie'] = `aec_ws=${signWsId(newWs)}; Path=/; HttpOnly; SameSite=Lax`;
+      }
+      if (method === 'GET' && serveStatic(res, pathname, extraHeaders)) {
         return;
       }
 
@@ -578,21 +578,24 @@ export function createApp({
 
   const close = () =>
     new Promise((resolve) => {
-      autopilot.close();
-      for (const client of sseClients) {
-        try {
-          client.end();
-        } catch {}
-      }
-      sseClients.clear();
-      executor.shutdownAll();
       server.close(() => {
-        bus.close();
+        pool.closeAll();
         resolve();
       });
     });
 
-  return { server, bus, executor, mergeQueue, advisor, verifier, distiller, autopilot, close };
+  return {
+    server,
+    pool,
+    bus: defaultCtx.bus,
+    executor: defaultCtx.executor,
+    mergeQueue: defaultCtx.mergeQueue,
+    advisor: defaultCtx.advisor,
+    verifier: defaultCtx.verifier,
+    distiller: defaultCtx.distiller,
+    autopilot: defaultCtx.autopilot,
+    close,
+  };
 }
 
 // Direct CLI entrypoint

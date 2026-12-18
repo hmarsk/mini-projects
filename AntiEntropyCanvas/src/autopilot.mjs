@@ -19,6 +19,59 @@ function isReviewBlocking(summary) {
   return false;
 }
 
+function parseStructuredReview(summary) {
+  const text = String(summary || '');
+  // Look for optional structured JSON review block: {"verdict":"BLOCK","targets":[...],"files":[...]}
+  const match = text.match(/\{[\s\S]*"verdict"\s*:\s*"(BLOCK|REJECT|PASS)"[\s\S]*\}/i);
+  if (match) {
+    try {
+      const parsed = JSON.parse(match[0]);
+      return {
+        blocking: ['BLOCK', 'REJECT'].includes(String(parsed.verdict || '').toUpperCase()),
+        targets: Array.isArray(parsed.targets) ? parsed.targets.map(String) : [],
+        files: Array.isArray(parsed.files) ? parsed.files.map(String) : [],
+      };
+    } catch {}
+  }
+  return {
+    blocking: isReviewBlocking(text),
+    targets: [],
+    files: [],
+  };
+}
+
+function selectAffectedWorkers(bus, targetIds, summary, structured) {
+  if (targetIds.length <= 1) return targetIds;
+
+  // 1. Explicit target node IDs from structured JSON block
+  if (structured.targets.length > 0) {
+    const matched = targetIds.filter((id) => structured.targets.includes(id));
+    if (matched.length > 0) return matched;
+  }
+
+  // 2. Match changed_files or worker title mentions in review feedback (targeted rework!)
+  const textLower = String(summary || '').toLowerCase();
+  const explicitFiles = structured.files.map((f) => f.toLowerCase());
+  const matchedByOwnership = targetIds.filter((id) => {
+    const w = bus.getNode(id);
+    if (!w) return false;
+    const art = w.latest_artifact_id ? bus.getArtifact(w.latest_artifact_id) : null;
+    const wFiles = (art?.changed_files || []).map((f) => f.toLowerCase());
+    if (explicitFiles.length > 0 && wFiles.some((f) => explicitFiles.some((ef) => f.includes(ef) || ef.includes(f)))) {
+      return true;
+    }
+    if (wFiles.some((f) => f.length >= 4 && textLower.includes(f))) {
+      return true;
+    }
+    if (w.meta?.track && textLower.includes(String(w.meta.track).toLowerCase())) {
+      return true;
+    }
+    return false;
+  });
+
+  return matchedByOwnership.length > 0 ? matchedByOwnership : targetIds;
+}
+
 /**
  * First-Principles Autopilot:
  * - Turns a single user goal into a ready-to-run DAG topology and launches it immediately
@@ -235,11 +288,27 @@ export class Autopilot {
     return { mode: 'inplace', node: updated, run };
   }
 
+  /**
+   * Re-run only Stale downstream branches affected by an upstream rerun.
+   */
+  rerunStaleNodes() {
+    const staleNodes = this.bus.listNodes().filter((n) => n.status === RUN_STATUS.STALE);
+    for (const n of staleNodes) {
+      this.bus.updateNode(n.id, {
+        status: 'Idle',
+        meta: { autopilot: true, stale_reason: '' },
+      });
+    }
+    this._drainReadyNodes();
+    return { queued_count: staleNodes.length, node_ids: staleNodes.map((n) => n.id) };
+  }
+
   _handleCrossReviewOutcome(reviewNode, run) {
     if (reviewNode?.meta?.role !== 'review' || run.status !== RUN_STATUS.SETTLED) return false;
     const art = this.bus.getArtifactByRunId(run.run_id);
     const summary = String(art?.summary || '');
-    if (!isReviewBlocking(summary)) return false;
+    const structured = parseStructuredReview(summary);
+    if (!structured.blocking) return false;
 
     const round = Number(reviewNode.meta?.rework_round || 0);
     const maxRounds = Number(reviewNode.meta?.max_rework_rounds ?? 2);
@@ -259,19 +328,20 @@ export class Autopilot {
       return true;
     }
 
+    const affectedIds = selectAffectedWorkers(this.bus, targetIds, summary, structured);
     const nextRound = round + 1;
-    // Reset review gate to Idle so it automatically re-runs once workers finish rework
+    // Reset review gate to Idle so it automatically re-runs once affected workers finish rework
     this.bus.updateNode(reviewNode.id, {
       status: 'Idle',
       meta: { rework_round: nextRound },
     });
 
-    for (const workerId of targetIds) {
+    for (const workerId of affectedIds) {
       const worker = this.bus.getNode(workerId);
       if (!worker) continue;
       this.bus.updateNode(worker.id, {
         meta: {
-          rework_feedback: `[双模型交叉审查第 ${nextRound} 轮打回]\n${summary.slice(0, 1200)}`,
+          rework_feedback: `[双模型交叉审查第 ${nextRound} 轮定向打回]\n${summary.slice(0, 1200)}`,
           rework_round: nextRound,
         },
       });
@@ -285,8 +355,8 @@ export class Autopilot {
     this.bus._emitChange('rsi.pulse', {
       stage: 'verify',
       tone: 'warn',
-      title: `🔁 双模型审查发现阻塞项 · 自动打回第 ${nextRound} 轮重修`,
-      detail: summary.split(/\r?\n/)[0]?.slice(0, 80) || '已附带审查意见重跑原节点',
+      title: `🔁 双模型审查定向打回 ${affectedIds.length}/${targetIds.length} 条支路（第 ${nextRound} 轮）`,
+      detail: summary.split(/\r?\n/)[0]?.slice(0, 80) || '已附带审查意见重跑受影响节点',
     });
     return true;
   }
@@ -316,10 +386,15 @@ export class Autopilot {
       return;
     }
 
-    // 1.5 Cross-Model Review Gate: bounce back to worker(s) if P0/P1 blocking issues found
+    // 1.5 Cross-Model Review Gate: bounce back targeted worker(s) if P0/P1 blocking issues found
     if (run.status === RUN_STATUS.SETTLED && node?.meta?.role === 'review') {
       const bounced = this._handleCrossReviewOutcome(node, run);
       if (bounced) return;
+    }
+
+    // 1.8 Incremental Stale Propagation: if an upstream node re-settled, mark already-settled downstream nodes Stale
+    if (run.status === RUN_STATUS.SETTLED) {
+      this.bus.markDownstreamStale(run.node_id);
     }
 
     // 2. Auto-relay & drain ready autopilot nodes whenever any run frees a concurrency slot

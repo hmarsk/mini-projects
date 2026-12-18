@@ -19,6 +19,7 @@ export const RUN_STATUS = Object.freeze({
   READY_TO_MERGE: 'ReadyToMerge',
   MERGING: 'Merging',
   SETTLED: 'Settled',
+  STALE: 'Stale',
   CONFLICT: 'Conflict',
   FAILED: 'Failed',
   INTERRUPTED: 'Interrupted',
@@ -501,9 +502,37 @@ export class StrategyBusG extends EventEmitter {
   }
 
   // ---------- Edges ----------
+  _wouldCreateCycle(sourceId, targetId) {
+    if (sourceId === targetId) return true;
+    const edges = this.listEdges();
+    const adj = new Map();
+    for (const e of edges) {
+      if (!adj.has(e.source_id)) adj.set(e.source_id, []);
+      adj.get(e.source_id).push(e.target_id);
+    }
+    const visited = new Set([targetId]);
+    const queue = [targetId];
+    while (queue.length > 0) {
+      const cur = queue.shift();
+      if (cur === sourceId) return true;
+      for (const next of adj.get(cur) || []) {
+        if (!visited.has(next)) {
+          visited.add(next);
+          queue.push(next);
+        }
+      }
+    }
+    return false;
+  }
+
   createEdge(sourceId, targetId, label = 'artifact') {
     if (sourceId === targetId) {
       throw new Error('Self-loop edges are forbidden in DAG bus G');
+    }
+    if (this._wouldCreateCycle(sourceId, targetId)) {
+      const srcTitle = this.getNode(sourceId)?.title || sourceId;
+      const dstTitle = this.getNode(targetId)?.title || targetId;
+      throw new Error(`Cycle detected in DAG: adding edge "${srcTitle}" -> "${dstTitle}" creates a loop`);
     }
     const id = genId('edge');
     const ts = nowIso();
@@ -518,6 +547,46 @@ export class StrategyBusG extends EventEmitter {
     const edge = this.db.prepare('SELECT * FROM edges WHERE id = ?').get(id);
     this._emitChange('edge.created', edge);
     return edge;
+  }
+
+  /**
+   * Incremental Stale Propagation: when an upstream node settles with a newer artifact,
+   * mark already-settled downstream nodes as Stale so users know which branches need recomputation.
+   */
+  markDownstreamStale(sourceNodeId) {
+    const srcNode = this.getNode(sourceNodeId);
+    const edges = this.listEdges();
+    const adj = new Map();
+    for (const e of edges) {
+      if (!adj.has(e.source_id)) adj.set(e.source_id, []);
+      adj.get(e.source_id).push(e.target_id);
+    }
+
+    const marked = [];
+    const visited = new Set([sourceNodeId]);
+    const queue = [...(adj.get(sourceNodeId) || [])];
+
+    while (queue.length > 0) {
+      const id = queue.shift();
+      if (visited.has(id)) continue;
+      visited.add(id);
+      const n = this.getNode(id);
+      if (!n || n.type === 'capsule') continue;
+      if ([RUN_STATUS.SETTLED, RUN_STATUS.READY_TO_MERGE].includes(n.status)) {
+        this.updateNode(id, {
+          status: RUN_STATUS.STALE,
+          meta: { stale_reason: `上游「${srcNode?.title || sourceNodeId}」已更新产出` },
+        });
+        this.db
+          .prepare('UPDATE runs SET status = ? WHERE node_id = ? AND status = ?')
+          .run(RUN_STATUS.STALE, id, RUN_STATUS.READY_TO_MERGE);
+        marked.push(id);
+      }
+      for (const next of adj.get(id) || []) {
+        if (!visited.has(next)) queue.push(next);
+      }
+    }
+    return marked;
   }
 
   listEdges() {

@@ -39,11 +39,12 @@ const state = {
   hasAutoFitted: false,
   refreshTimer: null,
 
-  // Minimap & ⌘K state
+  // Minimap & ⌘K & Incremental DOM Reconciliation state
   minimapBounds: null,
   cmdkIndex: 0,
   cmdkMatches: [],
   loadedDiffRunId: null,
+  nodeDomMap: new Map(), // nodeId -> { el, sig }
 };
 
 const STATUS_LABELS = {
@@ -56,6 +57,7 @@ const STATUS_LABELS = {
   ReadyToMerge: '待合入',
   Merging: '合入中',
   Settled: '已完成',
+  Stale: '已过期',
   Conflict: '有冲突',
   Failed: '未通过',
   Cancelled: '已停止',
@@ -177,9 +179,108 @@ function focusOnNode(nodeId) {
 function statusBadgeClass(status) {
   if (status === 'Settled') return 'ok';
   if (['Running', 'Provisioning', 'Verifying', 'Merging'].includes(status)) return 'running';
-  if (['ReadyToMerge', 'WaitingInput'].includes(status)) return 'warn';
+  if (['ReadyToMerge', 'WaitingInput', 'Stale'].includes(status)) return 'warn';
   if (['Failed', 'Conflict', 'Interrupted'].includes(status)) return 'danger';
   return 'muted';
+}
+
+/**
+ * Compute full upstream + downstream lineage set for the currently focused node.
+ */
+function computeLineageSet(focusId) {
+  if (!focusId || !state.nodeMap.has(focusId)) return null;
+  const upAdj = new Map();
+  const downAdj = new Map();
+  for (const e of state.edges) {
+    const src = resolveAnchorNode(e.source_id);
+    const dst = resolveAnchorNode(e.target_id);
+    if (!src || !dst || src.id === dst.id) continue;
+    if (!downAdj.has(src.id)) downAdj.set(src.id, []);
+    downAdj.get(src.id).push(dst.id);
+    if (!upAdj.has(dst.id)) upAdj.set(dst.id, []);
+    upAdj.get(dst.id).push(src.id);
+  }
+  const result = new Set([focusId]);
+  const bfs = (adj) => {
+    const q = [focusId];
+    while (q.length > 0) {
+      const cur = q.shift();
+      for (const next of adj.get(cur) || []) {
+        if (!result.has(next)) {
+          result.add(next);
+          q.push(next);
+        }
+      }
+    }
+  };
+  bfs(upAdj);
+  bfs(downAdj);
+  return result;
+}
+
+async function autoLayoutDag() {
+  const nodes = visibleNodes();
+  if (nodes.length === 0) return;
+  const ids = new Set(nodes.map((n) => n.id));
+  const indeg = new Map();
+  const adj = new Map();
+  for (const n of nodes) {
+    indeg.set(n.id, 0);
+    adj.set(n.id, []);
+  }
+  for (const e of state.edges) {
+    const src = resolveAnchorNode(e.source_id);
+    const dst = resolveAnchorNode(e.target_id);
+    if (!src || !dst || src.id === dst.id || !ids.has(src.id) || !ids.has(dst.id)) continue;
+    adj.get(src.id).push(dst.id);
+    indeg.set(dst.id, (indeg.get(dst.id) || 0) + 1);
+  }
+
+  const layerOf = new Map();
+  const q = [];
+  for (const [id, deg] of indeg.entries()) {
+    if (deg === 0) {
+      layerOf.set(id, 0);
+      q.push(id);
+    }
+  }
+  while (q.length > 0) {
+    const cur = q.shift();
+    const curL = layerOf.get(cur) || 0;
+    for (const next of adj.get(cur) || []) {
+      layerOf.set(next, Math.max(layerOf.get(next) || 0, curL + 1));
+      indeg.set(next, indeg.get(next) - 1);
+      if (indeg.get(next) === 0) q.push(next);
+    }
+  }
+  for (const n of nodes) {
+    if (!layerOf.has(n.id)) layerOf.set(n.id, 0);
+  }
+
+  const groups = new Map();
+  for (const n of nodes) {
+    const l = layerOf.get(n.id) || 0;
+    if (!groups.has(l)) groups.set(l, []);
+    groups.get(l).push(n);
+  }
+  const maxGroupSize = Math.max(...[...groups.values()].map((g) => g.length));
+  const totalHeight = Math.max(1, maxGroupSize - 1) * 240;
+
+  const updates = [];
+  for (const [l, list] of groups.entries()) {
+    const gHeight = Math.max(0, list.length - 1) * 240;
+    const startY = Math.round(60 + (totalHeight - gHeight) / 2);
+    list.forEach((n, idx) => {
+      n.x = 60 + l * 380;
+      n.y = startY + idx * 240;
+      updates.push(api(`/api/nodes/${n.id}`, { method: 'PATCH', body: { x: n.x, y: n.y } }));
+    });
+  }
+  renderNodes();
+  renderEdges();
+  fitToContent();
+  await Promise.allSettled(updates);
+  showToast(`已按 DAG 拓扑层级整齐排版 ${nodes.length} 个节点`, 'ok');
 }
 
 // ---------- LRU Terminal Pool ----------
@@ -357,6 +458,7 @@ function renderEdges() {
   svg.innerHTML = '';
   if (defs) svg.appendChild(defs);
   const drawnPairs = new Set();
+  const lineage = computeLineageSet(state.focusedNodeId);
 
   for (const edge of state.edges) {
     const src = resolveAnchorNode(edge.source_id);
@@ -365,6 +467,9 @@ function renderEdges() {
     const key = `${src.id}->${dst.id}`;
     if (drawnPairs.has(key)) continue;
     drawnPairs.add(key);
+
+    const dimmed = lineage && (!lineage.has(src.id) || !lineage.has(dst.id));
+    const dimCls = dimmed ? ' dimmed' : '';
 
     const x1 = src.x + 316;
     const y1 = src.y + 76;
@@ -377,11 +482,10 @@ function renderEdges() {
     path.setAttribute('d', d);
     const art = edge.artifact_id ? getArtifactById(edge.artifact_id) : null;
     const isVerified = Boolean(art?.verified);
-    path.setAttribute('class', `edge-path ${isVerified ? 'verified' : ''}`);
+    path.setAttribute('class', `edge-path ${isVerified ? 'verified' : ''}${dimCls}`);
     svg.appendChild(path);
 
     // Active-Frontier Flow: only animate kinetic stream & glowing orb on active wave edges
-    // (settled edges stay calm Apple-green lines so the live frontier stands out sharply)
     const activeStatuses = ['Queued', 'Provisioning', 'Running', 'Verifying', 'Merging'];
     const isFrontier =
       activeStatuses.includes(src.status) ||
@@ -389,12 +493,12 @@ function renderEdges() {
     if (isFrontier) {
       const flow = document.createElementNS('http://www.w3.org/2000/svg', 'path');
       flow.setAttribute('d', d);
-      flow.setAttribute('class', `edge-flow ${isVerified ? 'verified' : ''}`);
+      flow.setAttribute('class', `edge-flow ${isVerified ? 'verified' : ''}${dimCls}`);
       svg.appendChild(flow);
 
       const orb = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
       orb.setAttribute('r', '3.6');
-      orb.setAttribute('class', `edge-orb ${isVerified ? 'verified' : ''}`);
+      orb.setAttribute('class', `edge-orb ${isVerified ? 'verified' : ''}${dimCls}`);
       const anim = document.createElementNS('http://www.w3.org/2000/svg', 'animateMotion');
       anim.setAttribute('dur', '1.35s');
       anim.setAttribute('repeatCount', 'indefinite');
@@ -407,24 +511,46 @@ function renderEdges() {
 
 function renderNodes() {
   const layer = $('#nodes-layer');
-  layer.innerHTML = '';
-
   const nodes = visibleNodes();
+  const visibleIds = new Set(nodes.map((n) => n.id));
+  const lineage = computeLineageSet(state.focusedNodeId);
   $('#empty-canvas').classList.toggle('hidden', nodes.length > 0);
 
+  // Remove DOM elements for nodes no longer visible
+  for (const [id, rec] of state.nodeDomMap.entries()) {
+    if (!visibleIds.has(id)) {
+      rec.el.remove();
+      state.nodeDomMap.delete(id);
+    }
+  }
+
   for (const node of nodes) {
-    const card = document.createElement('div');
     const isSelected = state.selectedIds.has(node.id);
+    const isDimmed = Boolean(lineage && !lineage.has(node.id));
     const isAurora =
       ['Running', 'Provisioning', 'Verifying', 'Merging'].includes(node.status) ||
       Date.now() < state.auroraFlashUntil;
-    card.className = `node-card ${node.type === 'capsule' ? 'capsule' : ''} status-${node.status} ${isSelected ? 'selected' : ''} ${isAurora ? 'aurora-active' : ''}`;
+    const art = node.latest_artifact_id ? getArtifactById(node.latest_artifact_id) : null;
+    const run = node.latest_run_id ? getRunById(node.latest_run_id) : null;
+
+    const cls = `node-card ${node.type === 'capsule' ? 'capsule' : ''} status-${node.status} ${isSelected ? 'selected' : ''} ${isAurora ? 'aurora-active' : ''} ${isDimmed ? 'dimmed' : ''}`;
+    const sig = `${node.title}|${node.status}|${node.cli_type}|${node.isolate_worktree}|${art?.artifact_id || ''}|${art?.summary?.length || 0}|${art?.changed_files?.length || 0}|${run?.run_id || ''}|${node.meta?.member_ids?.length || 0}`;
+
+    let rec = state.nodeDomMap.get(node.id);
+    if (rec && rec.sig === sig) {
+      // Fast path: incremental patch of classes & coordinates without rebuilding inner DOM
+      if (rec.el.className !== cls) rec.el.className = cls;
+      rec.el.style.left = `${node.x}px`;
+      rec.el.style.top = `${node.y}px`;
+      continue;
+    }
+
+    const card = rec ? rec.el : document.createElement('div');
+    card.className = cls;
     card.style.left = `${node.x}px`;
     card.style.top = `${node.y}px`;
     card.dataset.id = node.id;
-
-    const art = node.latest_artifact_id ? getArtifactById(node.latest_artifact_id) : null;
-    const run = node.latest_run_id ? getRunById(node.latest_run_id) : null;
+    card.innerHTML = '';
 
     const header = document.createElement('div');
     header.className = 'node-header';
@@ -464,21 +590,24 @@ function renderNodes() {
       window.addEventListener('mouseup', onUp);
     });
 
-    card.addEventListener('click', (ev) => {
+    card.onclick = (ev) => {
       ev.stopPropagation();
       if (state.connectMode) {
         handleConnectClick(node.id);
         return;
       }
       selectNode(node.id, ev.ctrlKey || ev.metaKey || ev.shiftKey, !(ev.ctrlKey || ev.metaKey || ev.shiftKey));
-    });
+    };
 
-    if (node.type === 'capsule') {
-      card.addEventListener('dblclick', (ev) => {
-        ev.stopPropagation();
-        api(`/api/capsules/${node.id}/expand`, { method: 'POST' }).catch((e) => showToast(e.message, 'danger'));
-      });
-    }
+    card.ondblclick =
+      node.type === 'capsule'
+        ? (ev) => {
+            ev.stopPropagation();
+            api(`/api/capsules/${node.id}/expand`, { method: 'POST' }).catch((e) =>
+              showToast(e.message, 'danger')
+            );
+          }
+        : null;
 
     const body = document.createElement('div');
     body.className = 'node-body';
@@ -565,12 +694,22 @@ function renderNodes() {
 
     footer.appendChild(actions);
     card.append(header, body, footer);
-    layer.appendChild(card);
+    if (!rec) {
+      layer.appendChild(card);
+    }
+    state.nodeDomMap.set(node.id, { el: card, sig });
   }
 
   const collapseBtn = $('#btn-collapse');
   collapseBtn.textContent = `收纳选中节点为胶囊 (${state.selectedIds.size})`;
   collapseBtn.disabled = state.selectedIds.size < 2;
+
+  const staleCount = nodes.filter((n) => n.status === 'Stale').length;
+  const staleBtn = $('#btn-rerun-stale');
+  if (staleBtn) {
+    staleBtn.textContent = `重算已过期分支 (${staleCount})`;
+    staleBtn.disabled = staleCount === 0;
+  }
 }
 
 function renderInspector() {
@@ -1198,7 +1337,15 @@ function bindEvents() {
     const onUp = () => {
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
-      if (!dragged && state.activeDrawer === 'inspector') closeDrawer();
+      if (!dragged) {
+        if (state.activeDrawer === 'inspector') closeDrawer();
+        if (state.focusedNodeId) {
+          state.focusedNodeId = null;
+          state.selectedIds.clear();
+          renderNodes();
+          renderEdges();
+        }
+      }
     };
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
@@ -1385,6 +1532,21 @@ function bindEvents() {
     state.connectSourceId = null;
     $('#btn-connect-mode').textContent = state.connectMode ? '连线模式：开' : '连线模式：关';
     if (state.connectMode) showToast('请依次点击上游节点和下游节点', 'ok');
+  });
+
+  $('#btn-auto-layout')?.addEventListener('click', () => {
+    $('#more-menu').classList.add('hidden');
+    autoLayoutDag().catch((e) => showToast(e.message, 'danger'));
+  });
+
+  $('#btn-rerun-stale')?.addEventListener('click', async () => {
+    $('#more-menu').classList.add('hidden');
+    try {
+      const res = await api('/api/nodes/rerun-stale', { method: 'POST', body: {} });
+      showToast(`已触发重算 ${res.queued_count} 个已过期下游节点`, 'ok');
+    } catch (err) {
+      showToast(err.message, 'danger');
+    }
   });
 
   $('#btn-fit').addEventListener('click', () => {

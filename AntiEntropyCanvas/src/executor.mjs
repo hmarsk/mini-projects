@@ -1,12 +1,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, execFile, execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import { EventEmitter } from 'node:events';
 import { RUN_STATUS, genId, nowIso } from './bus.mjs';
-import { buildCompactContext, buildSpawnSpec } from './adapters.mjs';
+import { buildCompactContext, buildSpawnSpec, loadCliProviders } from './adapters.mjs';
 import { assertAllowedPath } from './security.mjs';
 
+const execFileAsync = promisify(execFile);
 const IS_WIN = process.platform === 'win32';
+const SENSITIVE_ENV_REGEX = /(AEC_AUTH_TOKEN|_API_KEY$|_SECRET$|_TOKEN$|PASSWORD|PRIVATE_KEY)/i;
 const RING_BUFFER_LIMIT = 128 * 1024; // 128KB per run in memory
 const LEASE_TTL_MS = 15_000;
 const HEARTBEAT_MS = 5_000;
@@ -46,6 +49,56 @@ export function runGit(cwd, args) {
     stdio: ['ignore', 'pipe', 'pipe'],
     timeout: 20_000,
   }).trim();
+}
+
+export async function runGitAsync(cwd, args) {
+  const { stdout } = await execFileAsync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    timeout: 30_000,
+    maxBuffer: 8 * 1024 * 1024,
+  });
+  return String(stdout || '').trim();
+}
+
+export async function runShellCommandAsync(cwd, cmd, timeoutMs = 60_000) {
+  const file = IS_WIN ? 'powershell.exe' : '/bin/sh';
+  const args = IS_WIN ? ['-NoLogo', '-NoProfile', '-Command', cmd] : ['-lc', cmd];
+  const { stdout, stderr } = await execFileAsync(file, args, {
+    cwd,
+    encoding: 'utf8',
+    timeout: timeoutMs,
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  return `${stdout || ''}${stderr || ''}`.trim();
+}
+
+/**
+ * Strip unrelated secrets from child CLI subprocesses (least-privilege credential isolation).
+ * Retains standard OS/runtime variables plus only the active provider's own credential env if any.
+ */
+export function buildSanitizedChildEnv({ cliType, dataDir, extra = {} }) {
+  const allowedProviderKeys = new Set();
+  try {
+    const providers = loadCliProviders({ dataDir });
+    const active = providers.find((p) => p.id === cliType);
+    if (active?.api_key_env) allowedProviderKeys.add(active.api_key_env);
+  } catch {}
+  // Allow native CLI auth env vars for the active CLI only
+  if (cliType === 'codex') allowedProviderKeys.add('OPENAI_API_KEY');
+  if (cliType === 'claude') allowedProviderKeys.add('ANTHROPIC_API_KEY');
+  if (cliType === 'agy') {
+    allowedProviderKeys.add('GEMINI_API_KEY');
+    allowedProviderKeys.add('GOOGLE_API_KEY');
+  }
+
+  const sanitized = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v === undefined) continue;
+    if (SENSITIVE_ENV_REGEX.test(k) && !allowedProviderKeys.has(k)) continue;
+    sanitized[k] = v;
+  }
+  return { ...sanitized, ...extra };
 }
 
 export function getGitRoot(cwd) {
@@ -102,6 +155,7 @@ export class RunExecutor extends EventEmitter {
     this.pendingSlots = new Set(); // runIds reserved synchronously before setImmediate provision
     this.ringArchive = new Map(); // runId -> last ring string (LRU bounded)
     this.nextPortOffset = 100;
+    this.closed = false;
   }
 
   getActiveCount() {
@@ -404,14 +458,14 @@ export class RunExecutor extends EventEmitter {
       const repoRoot = getGitRoot(targetCwd);
 
       if (repoRoot && wantsWorktree && hasGitHead(repoRoot)) {
-        const baseSha = runGit(repoRoot, ['rev-parse', 'HEAD']);
+        const baseSha = await runGitAsync(repoRoot, ['rev-parse', 'HEAD']);
         const branchName = `aec/${run.run_id}`;
         const wtBase = path.join(repoRoot, '.aec-worktrees');
         fs.mkdirSync(wtBase, { recursive: true });
         const wtPath = path.join(wtBase, run.run_id);
 
         this._appendLog(entry, `[bus-G] Provisioning isolated Git worktree at ${wtPath} (base=${baseSha.slice(0, 7)})\n`);
-        runGit(repoRoot, ['worktree', 'add', '-b', branchName, wtPath, baseSha]);
+        await runGitAsync(repoRoot, ['worktree', 'add', '-b', branchName, wtPath, baseSha]);
 
         entry.repoRoot = repoRoot;
         entry.worktreePath = wtPath;
@@ -459,24 +513,27 @@ export class RunExecutor extends EventEmitter {
         `[bus-G] Spawning [${node.cli_type}] port_offset=${run.port_offset} upstream_artifacts=${upstreamArtifacts.length} g4_rules=${memoryRules.length}\n`
       );
 
-      const env = {
-        ...process.env,
-        AEC_RUN_ID: run.run_id,
-        AEC_NODE_ID: node.id,
-        AEC_PORT_OFFSET: String(run.port_offset),
-        AEC_WORKTREE: execCwd,
-        AEC_CONTEXT_FILE: contextFile,
-        AEC_UPSTREAM_JSON: JSON.stringify(
-          upstreamArtifacts.map((u) => ({
-            source: u.source_title,
-            artifact_id: u.artifact.artifact_id,
-            summary: u.artifact.summary,
-            changed_files: u.artifact.changed_files,
-            verified: u.artifact.verified,
-          }))
-        ),
-        AEC_G4_RULES: memoryRules.map((r) => `[${r.tier}] ${r.rule_text}`).join('\n'),
-      };
+      const env = buildSanitizedChildEnv({
+        cliType: node.cli_type,
+        dataDir: this.dataDir,
+        extra: {
+          AEC_RUN_ID: run.run_id,
+          AEC_NODE_ID: node.id,
+          AEC_PORT_OFFSET: String(run.port_offset),
+          AEC_WORKTREE: execCwd,
+          AEC_CONTEXT_FILE: contextFile,
+          AEC_UPSTREAM_JSON: JSON.stringify(
+            upstreamArtifacts.map((u) => ({
+              source: u.source_title,
+              artifact_id: u.artifact.artifact_id,
+              summary: u.artifact.summary,
+              changed_files: u.artifact.changed_files,
+              verified: u.artifact.verified,
+            }))
+          ),
+          AEC_G4_RULES: memoryRules.map((r) => `[${r.tier}] ${r.rule_text}`).join('\n'),
+        },
+      });
 
       const proc = spawn(spec.file, spec.args, {
         cwd: execCwd,
@@ -538,13 +595,20 @@ export class RunExecutor extends EventEmitter {
     }
   }
 
-  _finalizeRun(entry, node, exitCode, execCwd, errMsg) {
-    if (entry.finalized) return;
+  async _finalizeRun(entry, node, exitCode, execCwd, errMsg) {
+    if (entry.finalized || this.closed) return;
     entry.finalized = true;
 
-    if (entry.leaseTimer) clearInterval(entry.leaseTimer);
-    this.active.delete(entry.runId);
-    this._storeRingArchive(entry.runId, entry.ring);
+    try {
+      if (entry.leaseTimer) clearInterval(entry.leaseTimer);
+      this.active.delete(entry.runId);
+      this._storeRingArchive(entry.runId, entry.ring);
+      if (this.closed) {
+        try {
+          entry.logStream.end();
+        } catch {}
+        return;
+      }
 
     if (entry.cancelling) {
       this._appendLog(entry, '\n[bus-G] Run cancelled.\n');
@@ -561,7 +625,6 @@ export class RunExecutor extends EventEmitter {
     if (exitCode !== 0 || errMsg) {
       entry.logStream.end();
       const summary = summarizeOutput(entry.ring, exitCode);
-      // Truth Hygiene: Failed run is explicitly unverified (Loss Mask = 0)
       this.bus.saveArtifact({
         run_id: entry.runId,
         node_id: node.id,
@@ -582,7 +645,7 @@ export class RunExecutor extends EventEmitter {
       return;
     }
 
-    // Node-level Verification Gate (strictly honors disableShell)
+    // Node-level Verification Gate (async, non-blocking, strictly honors disableShell)
     let verifyPassed = true;
     let verifyNote = 'skipped';
     if (node.verify_cmd && node.verify_cmd.trim()) {
@@ -594,17 +657,7 @@ export class RunExecutor extends EventEmitter {
         this.bus.updateRun(entry.runId, { status: RUN_STATUS.VERIFYING });
         this._appendLog(entry, `\n[bus-G] Running node verify gate: ${node.verify_cmd}\n`);
         try {
-          const vOut = IS_WIN
-            ? execFileSync('powershell.exe', ['-NoLogo', '-NoProfile', '-Command', node.verify_cmd], {
-                cwd: execCwd,
-                encoding: 'utf8',
-                timeout: 60_000,
-              })
-            : execFileSync('/bin/sh', ['-lc', node.verify_cmd], {
-                cwd: execCwd,
-                encoding: 'utf8',
-                timeout: 60_000,
-              });
+          const vOut = await runShellCommandAsync(execCwd, node.verify_cmd, 60_000);
           this._appendLog(entry, `${vOut}\n[bus-G] Verify gate PASSED.\n`);
           verifyNote = 'pass';
         } catch (vErr) {
@@ -615,21 +668,19 @@ export class RunExecutor extends EventEmitter {
       }
     }
 
-    // Snapshot Git worktree changes into commit if isolated worktree has diffs
+    // Snapshot Git worktree changes (detects BOTH uncommitted diffs AND self-committed CLI commits!)
     let headSha = entry.baseSha;
     let changedFiles = [];
     let hasGitChanges = false;
+    let snapshotFailed = false;
+    let snapshotError = '';
 
     if (entry.worktreePath && fs.existsSync(entry.worktreePath)) {
       try {
-        const porcelain = runGit(entry.worktreePath, ['status', '--porcelain']);
+        const porcelain = await runGitAsync(entry.worktreePath, ['status', '--porcelain']);
         if (porcelain) {
-          changedFiles = porcelain
-            .split(/\r?\n/)
-            .map((l) => l.slice(3).trim())
-            .filter(Boolean);
-          runGit(entry.worktreePath, ['add', '-A']);
-          runGit(entry.worktreePath, [
+          await runGitAsync(entry.worktreePath, ['add', '-A']);
+          await runGitAsync(entry.worktreePath, [
             '-c',
             'user.name=AntiEntropyCanvas',
             '-c',
@@ -638,26 +689,42 @@ export class RunExecutor extends EventEmitter {
             '-m',
             `aec(${node.title}): ${entry.runId}`,
           ]);
-          headSha = runGit(entry.worktreePath, ['rev-parse', 'HEAD']);
-          hasGitChanges = headSha !== entry.baseSha;
+        }
+        // Always compare HEAD vs baseSha so self-committed CLI changes are NEVER missed
+        headSha = await runGitAsync(entry.worktreePath, ['rev-parse', 'HEAD']);
+        if (entry.baseSha && headSha && headSha !== entry.baseSha) {
+          hasGitChanges = true;
+          const diffNames = await runGitAsync(entry.worktreePath, [
+            'diff',
+            '--name-only',
+            `${entry.baseSha}..${headSha}`,
+          ]);
+          changedFiles = diffNames
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter(Boolean);
           this._appendLog(
             entry,
-            `[bus-G] Snapshot commit ${headSha.slice(0, 7)} (${changedFiles.length} files)\n`
+            `[bus-G] Snapshot ${headSha.slice(0, 7)} (${changedFiles.length} changed file(s) vs base ${entry.baseSha.slice(0, 7)})\n`
           );
         }
       } catch (gErr) {
-        this._appendLog(entry, `[bus-G] Git snapshot warning: ${gErr.message}\n`);
+        snapshotFailed = true;
+        snapshotError = `Git snapshot error: ${gErr.message}`;
+        this._appendLog(entry, `[bus-G] ${snapshotError}\n`);
       }
     }
 
     entry.logStream.end();
+    if (this.closed) return;
 
     const summary = summarizeOutput(entry.ring, exitCode);
-    const nextStatus = !verifyPassed
-      ? RUN_STATUS.FAILED
-      : hasGitChanges
-        ? RUN_STATUS.READY_TO_MERGE
-        : RUN_STATUS.SETTLED;
+    const nextStatus =
+      !verifyPassed || snapshotFailed
+        ? RUN_STATUS.FAILED
+        : hasGitChanges
+          ? RUN_STATUS.READY_TO_MERGE
+          : RUN_STATUS.SETTLED;
 
     this.bus.saveArtifact({
       run_id: entry.runId,
@@ -670,8 +737,12 @@ export class RunExecutor extends EventEmitter {
         exit_code: exitCode,
         verify_gate: verifyNote,
         has_git_changes: hasGitChanges,
+        snapshot_ok: !snapshotFailed,
       },
-      open_risks: verifyPassed ? [] : [`Verify gate failed: ${verifyNote}`],
+      open_risks: [
+        ...(verifyPassed ? [] : [`Verify gate failed: ${verifyNote}`]),
+        ...(snapshotFailed ? [snapshotError] : []),
+      ],
       raw_log_ref: path.join(this.logsDir, `${entry.runId}.log`),
       verified: nextStatus === RUN_STATUS.SETTLED,
     });
@@ -680,7 +751,7 @@ export class RunExecutor extends EventEmitter {
       status: nextStatus,
       head_sha: headSha,
       exit_code: exitCode,
-      error_message: verifyPassed ? '' : verifyNote,
+      error_message: snapshotFailed ? snapshotError : verifyPassed ? '' : verifyNote,
       finished_at: nowIso(),
       lease_expires_at: null,
     });
@@ -693,6 +764,12 @@ export class RunExecutor extends EventEmitter {
         title: `[待合入] ${node.title} (${changedFiles.length} 个文件变更)`,
         detail: `Branch ${entry.branchName} (${headSha.slice(0, 7)}) 已通过节点校验，可进入串行合入队列。`,
       });
+    }
+    } catch {
+      // Suppress post-shutdown async finalize errors when workspace session is evicted
+      try {
+        entry.logStream.end();
+      } catch {}
     }
   }
 
@@ -843,7 +920,8 @@ export class RunExecutor extends EventEmitter {
     }
   }
 
-  shutdownAll() {
+  shutdownAll({ permanent = false } = {}) {
+    if (permanent) this.closed = true;
     for (const [runId, entry] of this.active.entries()) {
       entry.cancelling = true;
       if (entry.leaseTimer) clearInterval(entry.leaseTimer);

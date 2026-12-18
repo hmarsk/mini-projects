@@ -2,6 +2,20 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [语义化版本](https://semver.org/lang/zh-CN/) 规范。
 
+## [1.0.0] - 2026-12-18
+
+### Added
+- **临时 Staging Worktree 零污染合入复验**（`src/merge-queue.mjs`）：合入与组合复验全部在独立 Staging Worktree 内异步执行，绿灯并二次核验主干洁净后再原子 `--ff-only` 更新主干，按仓库路径维护独立串行队列。
+- **DAG 成环检测与增量失效传播（`Stale`）**（`src/bus.mjs`、`src/autopilot.mjs`）：建边前 BFS 拦截多节点环；上游重跑产出新产物时自动将受影响已完成下游标为 `已过期 (Stale)`，支持 `POST /api/nodes/rerun-stale` 一键只重算过期分支。
+- **双模型交叉审查按支路定向打回**：支持结构化 JSON 审查块与变更文件归属匹配，多路并行汇流时仅打回有问题的支路。
+- **画布血缘链路聚焦 + Kahn 一键拓扑排版 + 增量 DOM 差量更新**（`public/app.js`）：点选节点自动高亮完整上下游血缘链路并弱化无关节点；「更多 ▾」新增一键拓扑排版；`nodeDomMap` 差量更新避免全量重建 DOM。
+- **云端多访客 LRU Session 隔离池**（`src/workspace-pool.mjs`）：演示与多租户模式下按 Cookie / `X-Workspace-Id` 隔离独立 SQLite、执行器与 SSE 流，支持 LRU 上限与空闲自动回收。
+
+### Fixed
+- **修复 CLI 自提交产物漏检**（`src/executor.mjs`）：始终比对 `HEAD` 与 `baseSha` 并用 `git diff --name-only` 提取变更文件；
+- **子进程最小凭据隔离**：默认剥离 `AEC_AUTH_TOKEN` 及非当前 Provider 的敏感密钥环境变量；
+- **消除同步阻塞**：`executor.mjs` 与 `merge-queue.mjs` 的 Git / 复验命令全面异步化。
+
 ## [0.8.0] - 2026-12-17
 
 ### Added

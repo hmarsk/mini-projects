@@ -936,3 +936,86 @@ test('v0.8.0 Features: AI Auto-Planner DAG + Inline Git Diff + Cross-Review Auto
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
 });
+
+test('v1.0.0 Production Hardening: self-committed CLI diff, credential isolation, cycle detection, stale propagation & multi-visitor isolation', async () => {
+  const repoDir = initTempGitRepo();
+  const dataDir = makeTmpDir('aec-v10-');
+  process.env.AEC_AUTH_TOKEN = 'super-secret-host-token';
+  process.env.UNRELATED_SECRET_API_KEY = 'should-not-leak-to-shell';
+
+  const app = createApp({
+    dataDir,
+    defaultCwd: repoDir,
+    authToken: '',
+    demoMode: false,
+    multiTenant: true,
+  });
+  await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+  const { port } = app.server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. CLI self-commit detection + credential isolation
+    const selfCommitCmd = IS_WIN
+      ? 'Set-Content -Path "self-commit.txt" -Value "committed by cli"; git add -A; git -c user.name=CLI -c user.email=cli@local commit -m "cli self commit"; Write-Output ("LEAK_CHECK:" + $env:AEC_AUTH_TOKEN + ":" + $env:UNRELATED_SECRET_API_KEY)'
+      : 'echo "committed by cli" > self-commit.txt && git add -A && git -c user.name=CLI -c user.email=cli@local commit -m "cli self commit" && echo "LEAK_CHECK:$AEC_AUTH_TOKEN:$UNRELATED_SECRET_API_KEY"';
+
+    const scNode = app.bus.createNode({
+      title: 'Self-Commit Worker',
+      cli_type: 'shell',
+      command: selfCommitCmd,
+      cwd: repoDir,
+      isolate_worktree: true,
+    });
+    const scRun = app.executor.startNodeRun(scNode.id);
+    const scDone = await waitForRunTerminalStatus(app.bus, scRun.run_id);
+    assert.equal(scDone.status, RUN_STATUS.READY_TO_MERGE, 'Self-committed CLI work must NOT be missed');
+    const scLog = app.executor.getRingBuffer(scRun.run_id);
+    assert.equal(scLog.includes('super-secret-host-token'), false, 'AEC_AUTH_TOKEN must be stripped');
+    assert.equal(scLog.includes('should-not-leak-to-shell'), false, 'Unrelated API keys must be stripped');
+
+    // Staging worktree merge succeeds cleanly into main
+    const merged = await app.mergeQueue.enqueue(scDone.run_id, {});
+    assert.equal(merged.ok, true);
+    assert.ok(fs.existsSync(path.join(repoDir, 'self-commit.txt')));
+
+    // 2. DAG cycle detection blocks multi-node loops (A -> B -> C -> A)
+    const a = app.bus.createNode({ title: 'Node A', cwd: repoDir, isolate_worktree: false });
+    const b = app.bus.createNode({ title: 'Node B', cwd: repoDir, isolate_worktree: false });
+    const c = app.bus.createNode({ title: 'Node C', cwd: repoDir, isolate_worktree: false });
+    app.bus.createEdge(a.id, b.id);
+    app.bus.createEdge(b.id, c.id);
+    assert.throws(() => app.bus.createEdge(c.id, a.id), /Cycle detected/);
+
+    // 3. Incremental Stale Propagation: when A settles again, already-settled B & C become Stale
+    app.bus.updateNode(b.id, { status: RUN_STATUS.SETTLED });
+    app.bus.updateNode(c.id, { status: RUN_STATUS.SETTLED });
+    const marked = app.bus.markDownstreamStale(a.id);
+    assert.deepEqual(marked.sort(), [b.id, c.id].sort());
+    assert.equal(app.bus.getNode(b.id).status, RUN_STATUS.STALE);
+    assert.equal(app.bus.getNode(c.id).status, RUN_STATUS.STALE);
+
+    // 4. Multi-visitor workspace isolation (Alice vs Bob never overwrite each other)
+    const aliceRes = await fetch(`${baseUrl}/api/nodes`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Workspace-Id': 'alice_ws' },
+      body: JSON.stringify({ title: 'Alice Private Node', cwd: repoDir }),
+    });
+    assert.equal(aliceRes.status, 201);
+
+    const bobSnap = await (
+      await fetch(`${baseUrl}/api/snapshot`, { headers: { 'X-Workspace-Id': 'bob_ws' } })
+    ).json();
+    assert.equal(
+      bobSnap.nodes.some((n) => n.title === 'Alice Private Node'),
+      false,
+      'Bob workspace must be isolated from Alice workspace'
+    );
+  } finally {
+    delete process.env.AEC_AUTH_TOKEN;
+    delete process.env.UNRELATED_SECRET_API_KEY;
+    await app.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});

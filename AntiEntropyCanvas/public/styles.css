@@ -551,6 +551,20 @@ body {
 .node-card.status-WaitingInput {
   border-color: rgba(255, 159, 10, 0.72);
 }
+.node-card.status-Stale {
+  border-style: dashed;
+  border-color: rgba(255, 159, 10, 0.78);
+}
+.node-card.dimmed {
+  opacity: 0.24;
+  filter: saturate(0.5);
+  transition: opacity 0.18s ease, filter 0.18s ease;
+}
+.edge-path.dimmed,
+.edge-flow.dimmed,
+.edge-orb.dimmed {
+  opacity: 0.12;
+}
 .node-card.status-Failed,
 .node-card.status-Conflict {
   border-color: rgba(255, 69, 58, 0.75);
