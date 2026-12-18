@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { DatabaseSync } from 'node:sqlite';
+import { detectOwnershipConflicts } from './planner.mjs';
 
 export const SCHEMA_VERSION = '1.0';
 export const MAX_ARTIFACT_SUMMARY_CHARS = 3200; // ~1k tokens hard cap
@@ -66,6 +67,13 @@ export function sanitizeArtifactEnvelope(input) {
     verified: Boolean(input.verified),
     created_at: input.created_at || nowIso(),
   };
+}
+
+function validateOwnership(paths) {
+  if (paths !== undefined && (!Array.isArray(paths) ||
+      paths.some((p) => typeof p !== 'string' || !p.trim()))) {
+    throw new Error('owned_paths must be an array of non-empty strings');
+  }
 }
 
 /**
@@ -188,6 +196,11 @@ export class StrategyBusG extends EventEmitter {
         last_hit_at TEXT
       );
 
+      CREATE TABLE IF NOT EXISTS blueprints (
+        id TEXT PRIMARY KEY,
+        definition TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS switches (
         key TEXT PRIMARY KEY,
         value_json TEXT NOT NULL,
@@ -244,6 +257,7 @@ export class StrategyBusG extends EventEmitter {
 
     // Default outer-loop switches (Knob defaults)
     const defaults = [
+      ['run_timeout_seconds', 600, '运行超时秒数，0 表示禁用'],
       ['max_concurrent_runs', 3, '内循环最大并发 CLI 数量'],
       ['enforce_worktree_isolation', true, 'Git 仓库节点默认开启 Worktree 隔离'],
       ['auto_verify_on_merge', true, '串行合入队列强制执行组合复验'],
@@ -284,7 +298,11 @@ export class StrategyBusG extends EventEmitter {
   setSwitch(key, value, { source = 'manual', proposalId = null, recordHistory = true } = {}) {
     const k = String(key || '').trim();
     if (!k) throw new Error('Switch key is required');
-    if (['max_concurrent_runs', 'lru_terminal_budget', 'stale_node_hours'].includes(k)) {
+    if (k === 'run_timeout_seconds') {
+      if (!Number.isFinite(value) || value < 0 || value * 1000 > 2147483647) {
+        throw new Error('Invalid run_timeout_seconds');
+      }
+    } else if (['max_concurrent_runs', 'lru_terminal_budget', 'stale_node_hours'].includes(k)) {
       const n = Number(value);
       if (!Number.isInteger(n) || n < 1 || n > 1000) {
         throw new Error(`Switch ${k} must be an integer between 1 and 1000`);
@@ -355,6 +373,7 @@ export class StrategyBusG extends EventEmitter {
 
   // ---------- Nodes ----------
   createNode(input) {
+    validateOwnership(input.meta?.owned_paths);
     const id = input.id || genId('node');
     const ts = nowIso();
     const node = {
@@ -478,6 +497,7 @@ export class StrategyBusG extends EventEmitter {
       }
     }
     if (patch.meta !== undefined) {
+      validateOwnership(patch.meta?.owned_paths);
       sets.push('meta_json = ?');
       params.push(JSON.stringify({ ...existing.meta, ...patch.meta }));
     }
@@ -1171,7 +1191,12 @@ export class StrategyBusG extends EventEmitter {
       )
       .all(RUN_STATUS.SETTLED, RUN_STATUS.FAILED, RUN_STATUS.CONFLICT, safeWindow);
 
-    const byCli = {};
+    const average = (rows) => {
+      const times = rows.map((r) => Date.parse(r.finished_at) - Date.parse(r.started_at))
+        .filter((ms) => ms >= 0);
+      return times.length ? Math.round(times.reduce((a, b) => a + b, 0) / times.length) : 0;
+    };
+    const byCli = Object.create(null);
     let settled = 0;
     let failed = 0;
     let conflict = 0;
@@ -1194,7 +1219,8 @@ export class StrategyBusG extends EventEmitter {
       }
     }
 
-    for (const b of Object.values(byCli)) {
+    for (const [cli, b] of Object.entries(byCli)) {
+      b.avg_duration_ms = average(matureRows.filter((r) => r.cli_type === cli));
       b.settled_rate = b.total > 0 ? Number((b.settled / b.total).toFixed(3)) : 0;
     }
 
@@ -1214,6 +1240,7 @@ export class StrategyBusG extends EventEmitter {
       conflict,
       settled_rate: total > 0 ? Number((settled / total).toFixed(3)) : 0,
       conflict_rate: total > 0 ? Number((conflict / total).toFixed(3)) : 0,
+      avg_duration_ms: average(matureRows),
       by_cli: byCli,
       g4_pinned_count: pinnedCount,
       g4_distilled_chars: distilledChars,
@@ -1402,11 +1429,20 @@ export class StrategyBusG extends EventEmitter {
 
   // ---------- Full Projection Snapshot ----------
   getSnapshot() {
+    const nodes = this.listNodes();
+    const edges = this.listEdges();
     return {
       schema_version: SCHEMA_VERSION,
-      nodes: this.listNodes(),
-      edges: this.listEdges(),
-      runs: this.listRuns(60),
+      nodes,
+      edges,
+      ownership_conflicts: detectOwnershipConflicts(nodes, edges),
+      // Keep the recent window and the latest run for every visible task.
+      runs: this.db.prepare(`
+        SELECT * FROM runs WHERE run_id IN (
+          SELECT run_id FROM (SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 60)
+          UNION SELECT latest_run_id FROM nodes WHERE archived = 0 AND latest_run_id IS NOT NULL
+        ) ORDER BY started_at DESC
+      `).all(),
       artifacts: this.listArtifacts(60),
       decisions: this.listDecisions(),
       proposals: this.listProposals(),

@@ -1,3 +1,4 @@
+import { blueprintPlan } from './blueprints.mjs';
 import path from 'node:path';
 import { RUN_STATUS } from './bus.mjs';
 import { planGoalTopology } from './planner.mjs';
@@ -120,12 +121,12 @@ export class Autopilot {
    * One-line goal launcher powered by AI Auto-Planner (planGoalTopology).
    * Supports both lean 2-node chains and multi-parallel fan-out DAGs + optional Cross-Model Review Gate.
    */
-  launchGoal({ goal, cwd, cli = 'auto', verifyCmd = '', command = '', crossReview = false }) {
+  launchGoal({ goal, cwd, cli = 'auto', verifyCmd = '', command = '', crossReview = false, blueprint }) {
     const resolvedCwd = path.resolve(String(cwd || process.cwd()));
     const visible = this.bus.listNodes().filter((n) => !n.collapsed_into);
     const baseY = visible.length > 0 ? Math.max(...visible.map((n) => n.y)) + 240 : 120;
 
-    const plan = planGoalTopology({
+    const plan = blueprint ? blueprintPlan(blueprint, goal, this.availableClis, baseY) : planGoalTopology({
       goal,
       cwd: resolvedCwd,
       availableClis: this.availableClis,
@@ -136,6 +137,14 @@ export class Autopilot {
       baseY,
     });
 
+    if (blueprint) {
+      if (this.disableShell && plan.nodes.some((n) => n.cli_type === 'shell' || n.command?.trim())) {
+        throw Object.assign(new Error('Shell disabled'), { statusCode: 403 });
+      }
+      if (this.executor.getActiveCount() >= this.bus.getSwitches().max_concurrent_runs.value) {
+        throw new Error('Concurrency limit reached');
+      }
+    }
     const createdByKey = new Map();
     const createdNodes = [];
     for (const spec of plan.nodes) {
@@ -186,16 +195,22 @@ export class Autopilot {
     }
 
     const createdEdges = [];
-    for (const [srcKey, dstKey] of plan.edges) {
+    for (const [srcKey, dstKey, label] of plan.edges) {
       const src = createdByKey.get(srcKey);
       const dst = createdByKey.get(dstKey);
       if (src && dst) {
-        createdEdges.push(this.bus.createEdge(src.id, dst.id, 'artifact'));
+        createdEdges.push(this.bus.createEdge(src.id, dst.id, label));
       }
     }
 
-    const rootNode = createdNodes[0];
-    const run = this.executor.startNodeRun(rootNode.id);
+    const targets = new Set(createdEdges.map((e) => e.target_id));
+    const roots = createdNodes.filter((n) => !targets.has(n.id));
+    const initialRuns = [];
+    const limit = this.bus.getSwitches().max_concurrent_runs.value;
+    for (const root of roots) {
+      if (initialRuns.length && this.executor.getActiveCount() >= limit) break;
+      initialRuns.push(this.executor.startNodeRun(root.id));
+    }
 
     return {
       mode: plan.mode,
@@ -205,7 +220,8 @@ export class Autopilot {
       nodes: createdNodes,
       edge: createdEdges[0] || null,
       edges: createdEdges,
-      initial_run: run,
+      initial_run: initialRuns[0],
+      initial_runs: initialRuns,
     };
   }
 
@@ -442,7 +458,7 @@ export class Autopilot {
         continue;
       }
       const upstreamIds = incomingMap.get(target.id) || [];
-      if (upstreamIds.length === 0) continue;
+      if (!upstreamIds.length && !target.meta.blueprint_id) continue;
 
       const allUpstreamSettled = upstreamIds.every((upId) => {
         const up = nodeMap.get(upId);

@@ -77,6 +77,36 @@ body {
   z-index: 30;
 }
 
+#boards {
+  display: flex;
+  flex: none;
+  gap: 4px;
+  padding: 5px 12px;
+  background: var(--bg-window);
+  border-bottom: 1px solid var(--hairline);
+  overflow-x: auto;
+}
+#boards button {
+  flex: none;
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-sm);
+  color: var(--label-secondary);
+  font: inherit;
+  font-size: 12px;
+  padding: 4px 14px;
+  cursor: pointer;
+}
+#boards button:hover { background: var(--hairline); }
+#boards [aria-current="page"] {
+  background: var(--bg-elevated);
+  color: var(--label-primary);
+  box-shadow: var(--inner-highlight), 0 1px 3px #0004;
+}
 .brand,
 .top-right {
   display: flex;
@@ -327,6 +357,8 @@ body {
   position: relative;
 }
 .dropdown-menu {
+  max-height: calc(100vh - 64px);
+  overflow-y: auto;
   position: absolute;
   top: calc(100% + 8px);
   right: 0;
@@ -776,6 +808,19 @@ body {
   cursor: grab;
 }
 .node-header:active { cursor: grabbing; }
+.node-header .badge { flex: none; }
+.collision { cursor: pointer; }
+.collision:hover { border-color: var(--sys-orange); }
+#ownership-detail {
+  color: var(--sys-orange);
+  font-size: 12px;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+.run-duration { color: var(--label-secondary); font-size: 11px; margin-left: auto; }
+.node-footer, .node-actions { flex-wrap: wrap; }
+#blueprint-list strong { overflow-wrap: anywhere; }
+#blueprint-list button { flex: none; }
 .node-title {
   font-size: 13px;
   font-weight: 600;

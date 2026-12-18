@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-function pickRankedAiClis(availableClis) {
+export function pickRankedAiClis(availableClis) {
   const ai = Object.values(availableClis || {})
     .filter((c) => c.available && !c.builtin_shell && c.id !== 'shell')
     .sort((a, b) => Number(b.priority || 0) - Number(a.priority || 0))
@@ -236,4 +236,69 @@ export function planGoalTopology({
     nodes,
     edges,
   };
+}
+
+// Match two glob patterns against each other. A star can skip or consume one token.
+function intersects(a, b, star, matches) {
+  const pending = [[0, 0]];
+  const seen = new Set();
+  while (pending.length) {
+    const [i, j] = pending.pop();
+    if (i === a.length && j === b.length) return true;
+    const key = i * (b.length + 1) + j;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const x = a[i], y = b[j];
+    if (x === star) pending.push([i + 1, j]);
+    if (y === star) pending.push([i, j + 1]);
+    if (x === undefined || y === undefined) continue;
+    if (x === star) pending.push([i, j + 1]);
+    else if (y === star) pending.push([i + 1, j]);
+    else if (matches(x, y)) pending.push([i + 1, j + 1]);
+  }
+  return false;
+}
+
+function overlaps(left, right) {
+  const parts = (p) => {
+    const normalized = path.posix.normalize(p.trim().replaceAll('\\', '/')).replace(/\/$/, '');
+    const segments = (process.platform === 'win32' ? normalized.toLowerCase() : normalized).split('/');
+    if (!/[*?]/.test(p)) segments.push('**'); // Literal paths also own descendants.
+    return segments;
+  };
+  return intersects(parts(left), parts(right), '**', (a, b) =>
+    intersects(a, b, '*', (x, y) => x === y || x === '?' || y === '?'));
+}
+
+export function detectOwnershipConflicts(nodes, edges) {
+  const owners = nodes.filter((n) => !n.archived && n.type !== 'capsule' &&
+    !['Settled', 'Archived', 'Capsule'].includes(n.status) &&
+    Array.isArray(n.meta?.owned_paths) && n.meta.owned_paths.length);
+  const children = new Map();
+  for (const { source_id, target_id } of edges) {
+    if (!children.has(source_id)) children.set(source_id, []);
+    children.get(source_id).push(target_id);
+  }
+  const reachable = owners.map(({ id }) => {
+    const seen = new Set([id]);
+    for (const key of seen) for (const child of children.get(key) || []) seen.add(child);
+    return seen;
+  });
+  const conflicts = [];
+  for (const [i, a] of owners.entries()) {
+    for (let j = i + 1; j < owners.length; j++) {
+      const b = owners[j];
+      if (reachable[i].has(b.id) || reachable[j].has(a.id)) continue;
+      const paths = new Set();
+      for (const x of a.meta.owned_paths) {
+        for (const y of b.meta.owned_paths) {
+          if (typeof x === 'string' && typeof y === 'string' && overlaps(x, y)) {
+            paths.add(x).add(y);
+          }
+        }
+      }
+      if (paths.size) conflicts.push({ node_a: a.id, node_b: b.id, overlapping_paths: [...paths] });
+    }
+  }
+  return conflicts;
 }

@@ -1,3 +1,5 @@
+import { listBlueprints, saveBlueprint } from './blueprints.mjs';
+import { exportReport } from './report.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
@@ -100,6 +102,7 @@ export function createApp({
 
   const defaultCtx = createWorkspaceContext({
     wsId: 'default',
+    local: !enablePool,
     dataDir: resolvedDataDir,
     defaultCwd: resolvedDefaultCwd,
     allowedRoots: resolvedRoots,
@@ -110,7 +113,8 @@ export function createApp({
 
   const pool = new WorkspacePool({
     defaultCtx,
-    sessionsDir: path.join(resolvedDataDir, 'sessions'),
+    local: !enablePool,
+    sessionsDir: path.join(resolvedDataDir, enablePool ? 'sessions' : 'boards'),
     defaultCwd: resolvedDefaultCwd,
     allowedRoots: resolvedRoots,
     disableShell,
@@ -189,8 +193,16 @@ export function createApp({
       // Resolve isolated workspace context (signed aec_ws cookie prevents cross-visitor spoofing)
       const cookies = parseCookies(req.headers.cookie);
       const signedWsId = verifySignedWsCookie(cookies.aec_ws);
-      const headerWsId = !resolvedAuthToken || isAuthorized(req) ? String(req.headers['x-workspace-id'] || '').trim() : '';
-      const reqWsId = enablePool ? signedWsId || headerWsId || 'default' : 'default';
+      if (pathname === '/api/boards') {
+        if (enablePool) return sendJson(res, 403, { error: 'Local boards only' });
+        if (method === 'GET') return sendJson(res, 200, { boards: pool.listBoards() });
+        if (method === 'POST') return sendJson(res, 201, pool.createBoard(await readJsonBody(req)));
+      }
+      const headerWsId = String(req.headers['x-workspace-id'] || '').trim();
+      // Reserve generated visitor IDs for signed cookies. Legacy named API sessions stay isolated.
+      const reqWsId = enablePool
+        ? signedWsId || (/^ws_/i.test(headerWsId) ? '' : headerWsId) || 'default'
+        : headerWsId || url.searchParams.get('board') || 'default';
       const ctx = pool.get(reqWsId);
       const {
         bus,
@@ -203,6 +215,22 @@ export function createApp({
         recoveredOrphans,
         sseClients,
       } = ctx;
+
+      if (method === 'GET' && pathname === '/api/export/report') {
+        return sendJson(res, 200, exportReport(bus));
+      }
+      if (pathname === '/api/blueprints') {
+        if (method === 'GET') return sendJson(res, 200, { blueprints: listBlueprints(bus) });
+        if (method === 'POST') return sendJson(res, 201, saveBlueprint(bus, await readJsonBody(req)));
+      }
+      const apply = pathname.match(/^\/api\/blueprints\/([^/]+)\/apply$/);
+      if (method === 'POST' && apply) {
+        const blueprint = listBlueprints(bus).find((bp) => bp.id === apply[1]);
+        if (!blueprint) return sendJson(res, 404, { error: 'Blueprint not found' });
+        const { goal, cwd } = await readJsonBody(req);
+        const safeCwd = assertAllowedPath(cwd || resolvedDefaultCwd, resolvedRoots);
+        return sendJson(res, 201, autopilot.launchGoal({ blueprint, goal, cwd: safeCwd }));
+      }
 
       // SSE stream
       if (method === 'GET' && pathname === '/api/events') {
@@ -233,11 +261,19 @@ export function createApp({
         return sendJson(res, 200, {
           name: 'AntiEntropyCanvas',
           version: PKG_VERSION,
-          schema_version: '1.0',
+          schema_version: '1.1',
           providers_config: 'cli-providers.json (override: data/cli-providers.json)',
           providers_schema: 'cli-providers.schema.json',
           available_clis: availableClis,
           endpoints: [
+            { method: 'GET', path: '/api/blueprints' },
+            { method: 'POST', path: '/api/blueprints', body: { name: 'string?' } },
+            { method: 'POST', path: '/api/blueprints/:id/apply', body: { goal: 'string', cwd: 'string?' } },
+            { method: 'GET', path: '/api/export/report' },
+            ...enablePool ? [] : [
+              { method: 'GET', path: '/api/boards', description: 'Select via X-Workspace-Id or ?board=' },
+              { method: 'POST', path: '/api/boards', body: { id: 'string', name: 'string' } },
+            ],
             { method: 'POST', path: '/api/launch', body: { goal: 'string (required)', cwd: 'string?', cli: 'auto|<provider_id>?', verify_cmd: 'string?' }, description: 'One-line Autopilot goal launcher' },
             { method: 'GET', path: '/api/snapshot', description: 'Full Bus G state projection (nodes, edges, runs, artifacts, decisions, proposals, verifications, memory_rules, switches, telemetry)' },
             { method: 'GET', path: '/api/events', description: 'SSE real-time stream (bus events, rsi.pulse, terminal chunks)' },

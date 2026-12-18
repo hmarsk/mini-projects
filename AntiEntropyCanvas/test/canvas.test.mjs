@@ -1019,3 +1019,118 @@ test('v1.0.0 Production Hardening: self-committed CLI diff, credential isolation
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
 });
+
+test('v1.1.0: persistent boards, blueprints, ownership, report, timeout and webhooks', async () => {
+  const dataDir = makeTmpDir('aec-v11-');
+  const notifications = [];
+  const mock = http.createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    if (req.url === '/hook') notifications.push(JSON.parse(body));
+    res.end(JSON.stringify({ choices: [{ message: { content: 'Diagnosis OK' } }] }));
+  });
+  await new Promise((resolve) => mock.listen(0, '127.0.0.1', resolve));
+  const host = 'http://127.0.0.1:' + mock.address().port;
+  const previous = process.env.AEC_WEBHOOK_URL;
+  delete process.env.AEC_WEBHOOK_URL;
+  process.env.AEC_TEST_KEY = 'local-test';
+  fs.writeFileSync(path.join(dataDir, 'cli-providers.json'), JSON.stringify({
+    providers: ['alpha', 'beta'].map((id, i) => ({
+      id, label: id, type: 'http_api', model: id, priority: 1000 - i,
+      api_url: host + '/chat', api_key_env: 'AEC_TEST_KEY',
+    })),
+  }));
+  let app, url;
+  async function start(multiTenant = false) {
+    app = createApp({ dataDir, defaultCwd: dataDir, multiTenant, demoMode: false, authToken: '' });
+    await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+    url = 'http://127.0.0.1:' + app.server.address().port;
+  }
+  async function api(route, body, board, method = body ? 'POST' : 'GET') {
+    const res = await fetch(url + '/api/' + route, {
+      method, headers: board ? { 'X-Workspace-Id': board } : {}, body: JSON.stringify(body),
+    });
+    const data = await res.json();
+    assert.ok(res.ok, data.error);
+    return data;
+  }
+  async function until(check) {
+    for (let i = 0; i < 100 && !check(); i++) await new Promise((r) => setTimeout(r, 50));
+    assert.ok(check());
+  }
+  try {
+    await start();
+    await api('boards', { id: 'project', name: '项目' });
+    assert.deepEqual((await api('boards')).boards.map((b) => b.id), ['default', 'project']);
+    assert.equal((await fetch(url + '/api/snapshot?board=../x')).status, 400);
+    const bus = app.pool.get('project').bus;
+    bus.setSwitch('webhook_url', host + '/hook', { recordHistory: false });
+    const templates = (await api('blueprints')).blueprints;
+    assert.deepEqual(templates.map((bp) => bp.nodes.length), [4, 3, 3, 3]);
+    const plan = await api('blueprints/bug_council/apply', { goal: '定位问题', cwd: dataDir }, 'project');
+    assert.deepEqual(plan.initial_runs.map((r) => r.cli_type), ['alpha', 'beta']);
+    await until(() => notifications.some((n) => n.title.includes('全部完成')));
+    const snap = await api('snapshot?board=project');
+    assert.equal(snap.telemetry.total_mature, 3);
+    assert.ok(snap.telemetry.avg_duration_ms > 0);
+    assert.ok(snap.telemetry.by_cli.alpha.avg_duration_ms > 0);
+    assert.equal((await api('snapshot')).nodes.length, 0);
+
+    const task = { type: 'cli', cli_type: 'shell', command: 'echo ok', meta: { owned_paths: ['src/**'] } };
+    const a = await api('nodes', task);
+    const b = await api('nodes', task);
+    await api('nodes/' + b.id, { meta: { owned_paths: ['src/auth/*.mjs'] } }, null, 'PATCH');
+    const conflicts = (await api('snapshot')).ownership_conflicts;
+    assert.equal(conflicts.length, 1);
+    assert.ok(conflicts[0].overlapping_paths.includes('src/auth/*.mjs'));
+    const mid = await api('nodes', { ...task, meta: {} });
+    await api('edges', { source_id: b.id, target_id: mid.id });
+    await api('edges', { source_id: mid.id, target_id: a.id });
+    assert.deepEqual((await api('snapshot')).ownership_conflicts, []);
+    const saved = await api('blueprints', { name: '回放' });
+    for (const n of [a, b]) app.bus.saveArtifact({
+      node_id: n.id, run_id: n.id, summary: '复盘摘要', changed_files: ['src/index.js'],
+    });
+    const report = await api('export/report');
+    assert.match(report.filename, /\.md$/);
+    assert.match(report.markdown, /flowchart LR[\s\S]*-->[\s\S]*复盘摘要[\s\S]*G-3[\s\S]*G-4/);
+    assert.equal(report.markdown.split('src/index.js').length, 2);
+    await app.close();
+    await start();
+    assert.equal((await api('snapshot', undefined, 'project')).nodes.length, 3);
+    const replay = await api('blueprints/' + saved.id + '/apply', { goal: '再次执行' });
+    assert.equal(replay.edges.length, 2);
+    assert.equal(replay.initial_run.node_id, replay.nodes[1].id);
+    await until(() => app.bus.getNode(replay.nodes[0].id).status === 'Settled');
+
+    assert.equal(app.bus.getSwitches().run_timeout_seconds.value, 600);
+    process.env.AEC_WEBHOOK_URL = host + '/hook';
+    await api('switches', { key: 'run_timeout_seconds', value: 0.3 }, null, 'PATCH');
+    const slow = await api('nodes', { ...task, command: IS_WIN ? 'Start-Sleep 10' : 'sleep 10' });
+    const run = await api('nodes/' + slow.id + '/run', {});
+    const done = await waitForRunTerminalStatus(app.bus, run.run_id, 5000);
+    assert.equal(done.status, RUN_STATUS.CANCELLED);
+    assert.match(done.error_message, /timed out/);
+    assert.ok(app.bus.listDecisions().some((d) => d.kind === 'timeout' && d.run_id === run.run_id));
+    await until(() => notifications.some((n) => n.text.includes('超时') && n.detail));
+    assert.equal(app.bus.getMatureTelemetry().total_mature, 3);
+
+    await app.close();
+    await start(true);
+    assert.equal((await fetch(url + '/api/boards')).status, 403);
+    const cookie = (await fetch(url)).headers.get('set-cookie').split(';')[0];
+    const visitor = cookie.split('=')[1].split('.')[0];
+    await fetch(url + '/api/nodes', { method: 'POST', headers: { cookie }, body: '{"title":"private"}' });
+    const forged = await fetch(url + '/api/snapshot?board=project', {
+      headers: { cookie: cookie + 'bad', 'X-Workspace-Id': visitor },
+    });
+    assert.ok(!(await forged.json()).nodes.some((n) => n.title === 'private'));
+  } finally {
+    if (previous === undefined) delete process.env.AEC_WEBHOOK_URL;
+    else process.env.AEC_WEBHOOK_URL = previous;
+    delete process.env.AEC_TEST_KEY;
+    await app.close();
+    mock.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});

@@ -1,4 +1,9 @@
-const state = {
+let boards = [];
+let events;
+const canvasState = (boardId = '') => ({
+  boardId,
+  conflicts: new Map(),
+  snapshotReady: false,
   nodes: [],
   edges: [],
   runs: [],
@@ -19,7 +24,7 @@ const state = {
 
   selectedIds: new Set(),
   focusedNodeId: null,
-  activeDrawer: null, // null | 'inspector' | 'inbox' | 'rules'
+  activeDrawer: null,
   connectMode: false,
   connectSourceId: null,
 
@@ -45,7 +50,8 @@ const state = {
   cmdkMatches: [],
   loadedDiffRunId: null,
   nodeDomMap: new Map(), // nodeId -> { el, sig }
-};
+});
+let state = canvasState();
 
 const STATUS_LABELS = {
   Idle: '待开始',
@@ -71,7 +77,7 @@ function showToast(message, tone = 'ok') {
   if (!stack) return;
   const el = document.createElement('div');
   el.className = `toast-item ${tone}`;
-  el.textContent = message;
+  el.innerHTML = escapeHtml(message);
   stack.appendChild(el);
   setTimeout(() => {
     el.style.opacity = '0';
@@ -80,16 +86,21 @@ function showToast(message, tone = 'ok') {
   }, 3400);
 }
 
-async function api(path, opts = {}) {
+async function api(path, opts = {}, boardId = state.boardId) {
+  const origin = state;
+  const headers = { 'Content-Type': 'application/json' };
+  if (boardId) headers['X-Workspace-Id'] = boardId;
   const res = await fetch(path, {
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     ...opts,
     body: opts.body ? JSON.stringify(opts.body) : undefined,
   });
   const data = await res.json().catch(() => ({}));
+  if (origin !== state) throw new Error('已切换画布，忽略旧画布响应');
   if (res.status === 401) {
     $('#auth-overlay')?.classList.remove('hidden');
   }
+  if (res.status === 403 && path === '/api/boards' && !opts.method) return { boards: [] };
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
   return data;
 }
@@ -126,7 +137,13 @@ function openDrawer(pane) {
   drawer.classList.remove('hidden');
   document.querySelectorAll('.drawer-pane').forEach((el) => el.classList.add('hidden'));
   $(`#pane-${pane}`).classList.remove('hidden');
-  const titles = { inspector: '节点详情', inbox: '待处理', rules: '团队约定与自愈' };
+  const titles = { inspector: '节点详情', inbox: '待处理', rules: '团队约定与自愈', blueprints: '工作流模板' };
+  if (pane === 'rules') {
+    $('#run-timeout').value = state.switches.run_timeout_seconds?.value ?? 600;
+    $('#webhook-url').value = state.switches.webhook_url?.value || '';
+    $('#webhook-row').classList.toggle('hidden', !state.boardId);
+    renderNotificationButton();
+  }
   $('#drawer-title').textContent = titles[pane] || '详情';
 }
 
@@ -509,6 +526,15 @@ function renderEdges() {
   }
 }
 
+function duration(ms) {
+  if (!(ms >= 0)) return '—';
+  return ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`;
+}
+
+function runDuration(run) {
+  return duration((run.finished_at ? Date.parse(run.finished_at) : Date.now()) - Date.parse(run.started_at));
+}
+
 function renderNodes() {
   const layer = $('#nodes-layer');
   const nodes = visibleNodes();
@@ -536,8 +562,10 @@ function renderNodes() {
     const cls = `node-card ${node.type === 'capsule' ? 'capsule' : ''} status-${node.status} ${isSelected ? 'selected' : ''} ${isAurora ? 'aurora-active' : ''} ${isDimmed ? 'dimmed' : ''}`;
     const sig = `${node.title}|${node.status}|${node.cli_type}|${node.isolate_worktree}|${art?.artifact_id || ''}|${art?.summary?.length || 0}|${art?.changed_files?.length || 0}|${run?.run_id || ''}|${node.meta?.member_ids?.length || 0}`;
 
+    const collision = state.conflicts.get(node.id);
+    const cardSig = JSON.stringify([sig, collision, run?.finished_at]);
     let rec = state.nodeDomMap.get(node.id);
-    if (rec && rec.sig === sig) {
+    if (rec && rec.sig === cardSig) {
       // Fast path: incremental patch of classes & coordinates without rebuilding inner DOM
       if (rec.el.className !== cls) rec.el.className = cls;
       rec.el.style.left = `${node.x}px`;
@@ -559,6 +587,15 @@ function renderNodes() {
       <span class="badge ${statusBadgeClass(node.status)}">${escapeHtml(STATUS_LABELS[node.status] || node.status)}</span>
     `;
 
+    if (collision) {
+      const badge = makeBtn('写域碰撞', 'badge warn collision', () => {
+        selectNode(node.id, false, true);
+        $('#ownership-detail').scrollIntoView({ block: 'nearest' });
+      });
+      badge.title = collision;
+      badge.onmousedown = (ev) => ev.stopPropagation();
+      header.appendChild(badge);
+    }
     header.addEventListener('mousedown', (ev) => {
       if (ev.button !== 0) return;
       ev.stopPropagation();
@@ -693,11 +730,19 @@ function renderNodes() {
     }
 
     footer.appendChild(actions);
+    if (run) {
+      const time = document.createElement('span');
+      time.className = 'run-duration mono tabular';
+      time.title = '本次运行耗时';
+      time.textContent = runDuration(run);
+      if (!run.finished_at) time.dataset.running = run.run_id;
+      footer.appendChild(time);
+    }
     card.append(header, body, footer);
     if (!rec) {
       layer.appendChild(card);
     }
-    state.nodeDomMap.set(node.id, { el: card, sig });
+    state.nodeDomMap.set(node.id, { el: card, sig: cardSig });
   }
 
   const collapseBtn = $('#btn-collapse');
@@ -721,6 +766,16 @@ function renderInspector() {
   form.elements.cli_type.value = node.cli_type || 'shell';
   form.elements.isolate_worktree.checked = Boolean(node.isolate_worktree);
   form.elements.cwd.value = node.cwd || '';
+  const paths = form.elements.owned_paths;
+  const savedPaths = (node.meta?.owned_paths || []).join(', ');
+  if (paths.dataset.node !== node.id || paths.dataset.saved !== savedPaths) {
+    paths.value = savedPaths;
+    paths.dataset.node = node.id;
+    paths.dataset.saved = savedPaths;
+  }
+  const collision = state.conflicts.get(node.id);
+  $('#ownership-detail').innerHTML = escapeHtml(collision);
+  $('#ownership-detail').classList.toggle('hidden', !collision);
   form.elements.prompt.value = node.prompt || '';
   form.elements.command.value = node.command || '';
   form.elements.verify_cmd.value = node.verify_cmd || '';
@@ -1107,6 +1162,7 @@ function renderPulseOverlay() {
     .reverse();
 
   $('#pulse-samples-badge').textContent = `${t?.total_mature || 0} 成熟样本`;
+  $('#pulse-duration').textContent = '平均耗时 ' + (t?.total_mature ? duration(t.avg_duration_ms) : '—');
   $('#pulse-trend-label').textContent =
     t && t.total_mature > 0 ? `${Math.round(t.settled_rate * 100)}% 通过` : '等待样本';
 
@@ -1210,7 +1266,7 @@ function makeBtn(label, cls, onClick) {
   const btn = document.createElement('button');
   btn.type = 'button';
   btn.className = cls;
-  btn.textContent = label;
+  btn.innerHTML = escapeHtml(label);
   btn.onclick = (e) => {
     e.stopPropagation();
     onClick();
@@ -1264,8 +1320,118 @@ async function handleConnectClick(nodeId) {
   $('#btn-connect-mode').textContent = '连线模式：关';
 }
 
+function reportError(err) {
+  showToast(err.message, 'danger');
+}
+
+async function loadBlueprints() {
+  const list = $('#blueprint-list');
+  list.replaceChildren();
+  const { blueprints } = await api('/api/blueprints');
+  for (const bp of blueprints) {
+    const card = document.createElement('div');
+    card.className = 'card-item';
+    card.innerHTML = `<div class="card-item-head"><strong>${escapeHtml(bp.name)}</strong></div>
+      <div class="section-desc">${bp.builtin ? '内置' : '自定义'} · ${escapeHtml(bp.nodes.length)} 个节点</div>`;
+    const apply = makeBtn('套用并运行', 'btn sm accent', async () => {
+      const input = $('#blueprint-goal');
+      const goal = input.value.trim();
+      if (!goal) {
+        input.focus();
+        return showToast('请输入任务目标', 'warn');
+      }
+      apply.disabled = true;
+      try {
+        await api(`/api/blueprints/${encodeURIComponent(bp.id)}/apply`, {
+          method: 'POST', body: { goal, cwd: $('#launch-cwd').value.trim() || state.default_cwd },
+        });
+        input.value = '';
+        if (state.activeDrawer === 'blueprints') closeDrawer();
+        await refreshSnapshot();
+        fitToContent();
+        showToast('工作流已启动');
+      } catch (err) { reportError(err); }
+      finally { apply.disabled = false; }
+    });
+    card.firstElementChild.appendChild(apply);
+    list.appendChild(card);
+  }
+}
+
+async function exportReport() {
+  const { markdown, filename } = await api('/api/export/report');
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([markdown], { type: 'text/markdown;charset=utf-8' }));
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+  showToast('复盘报告已开始下载');
+}
+
+function renderNotificationButton() {
+  const btn = $('#btn-notify');
+  const permission = window.Notification?.permission;
+  btn.disabled = !permission || permission === 'denied' || permission === 'granted';
+  btn.textContent = !permission ? '浏览器不支持通知' : permission === 'granted' ? '桌面通知已开启'
+    : permission === 'denied' ? '通知已被浏览器阻止' : '开启桌面通知';
+}
+
+function notifyChanges(snap) {
+  if (!state.snapshotReady || window.Notification?.permission !== 'granted') return;
+  const pending = new Set(state.decisions.map((d) => d.id));
+  for (const d of snap.decisions) {
+    if (d.status === 'pending' && !pending.has(d.id)) new Notification('新的待处理决策', { body: d.title });
+  }
+  const tasks = snap.nodes.filter((n) => n.meta?.autopilot && n.type !== 'capsule');
+  if (tasks.length && tasks.every((n) => n.status === 'Settled') && tasks.some((n) => {
+    const prev = state.nodeMap.get(n.id);
+    return prev?.status !== 'Settled' || prev.latest_run_id !== n.latest_run_id;
+  })) new Notification('Autopilot 全部完成', { body: `${tasks.length} 个节点已完成` });
+}
+
 function bindEvents() {
   const viewport = $('#viewport');
+
+  $('#btn-blueprints').onclick = () => {
+    $('#more-menu').classList.add('hidden');
+    openDrawer('blueprints');
+    $('#blueprint-goal').focus();
+    loadBlueprints().catch(reportError);
+  };
+  $('#blueprint-save').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const input = ev.target.elements.name;
+    try {
+      await api('/api/blueprints', { method: 'POST', body: { name: input.value.trim() } });
+      input.value = '';
+      showToast('当前画布已保存为模板');
+      await loadBlueprints();
+    } catch (err) { reportError(err); }
+  };
+  $('#btn-report').onclick = () => {
+    $('#more-menu').classList.add('hidden');
+    exportReport().catch(reportError);
+  };
+  $('#btn-notify').onclick = async () => {
+    try {
+      await Notification.requestPermission();
+      renderNotificationButton();
+    } catch (err) { reportError(err); }
+  };
+  $('#switch-form').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const values = { run_timeout_seconds: $('#run-timeout').valueAsNumber };
+    if (state.boardId) values.webhook_url = $('#webhook-url').value.trim();
+    try {
+      for (const [key, value] of Object.entries(values)) {
+        if ((state.switches[key]?.value ?? '') !== value) {
+          await api('/api/switches', { method: 'PATCH', body: { key, value } });
+        }
+      }
+      await refreshSnapshot();
+      showToast('运行与通知配置已保存');
+    } catch (err) { reportError(err); }
+  };
 
   // Cloud Auth Login Form
   $('#auth-form')?.addEventListener('submit', async (ev) => {
@@ -1277,8 +1443,7 @@ function bindEvents() {
       await api('/api/auth/login', { method: 'POST', body: { token } });
       input.value = '';
       $('#auth-overlay').classList.add('hidden');
-      await refreshSnapshot();
-      connectSse();
+      await initializeCanvas();
       showToast('已解锁进入画布', 'ok');
     } catch (err) {
       showToast(err.message, 'danger');
@@ -1559,19 +1724,20 @@ function bindEvents() {
     ev.preventDefault();
     if (!state.focusedNodeId) return;
     const f = ev.target.elements;
-    await api(`/api/nodes/${state.focusedNodeId}`, {
+    const saved = await api(`/api/nodes/${state.focusedNodeId}`, {
       method: 'PATCH',
       body: {
         title: f.title.value,
         cli_type: f.cli_type.value,
         isolate_worktree: f.isolate_worktree.checked,
         cwd: f.cwd.value,
+        meta: { owned_paths: f.owned_paths.value.split(/[,，]/).map((s) => s.trim()).filter(Boolean) },
         prompt: f.prompt.value,
         command: f.command.value,
         verify_cmd: f.verify_cmd.value,
       },
-    });
-    showToast('节点配置已保存', 'ok');
+    }).catch(reportError);
+    if (saved) showToast('节点配置已保存', 'ok');
   });
 
   $('#btn-delete-node').addEventListener('click', async () => {
@@ -1619,13 +1785,94 @@ function bindEvents() {
   });
 }
 
+function renderBoards() {
+  const bar = $('#boards');
+  bar.replaceChildren();
+  bar.classList.toggle('hidden', !boards.length);
+  if (!boards.length) return;
+  for (const board of boards) {
+    const tab = makeBtn(board.name, '', () => {
+      if (board.id !== state.boardId) switchBoard(board.id).catch(reportError);
+    });
+    tab.title = board.name;
+    if (board.id === state.boardId) tab.setAttribute('aria-current', 'page');
+    bar.appendChild(tab);
+  }
+  bar.appendChild(makeBtn('+ 新建画布', '', async () => {
+    const name = prompt('画布名称')?.trim();
+    if (!name) return;
+    try {
+      const id = crypto.randomUUID();
+      boards.push(await api('/api/boards', { method: 'POST', body: { id, name } }));
+      renderBoards();
+      await switchBoard(id);
+    } catch (err) { reportError(err); }
+  }));
+  bar.querySelector('[aria-current]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
+
+async function switchBoard(id) {
+  const bar = $('#boards');
+  bar.inert = true;
+  try {
+    const snap = await api('/api/snapshot', {}, id);
+    events?.close();
+    clearTimeout(state.refreshTimer);
+    clearTimeout(state.islandTimer);
+    closeDrawer();
+    closeCmdk();
+    state = canvasState(id);
+    $('#bus-dot').classList.remove('live');
+    $('#nodes-layer').replaceChildren();
+    $('#terminal-containers').replaceChildren();
+    $('#terminal-dock').classList.add('collapsed');
+    $('#btn-toggle-dock').textContent = '终端';
+    $('#btn-connect-mode').textContent = '连线模式：关';
+    $('#rsi-island').classList.remove('pulsing', 'tone-ok', 'tone-warn', 'tone-danger', 'tone-aurora');
+    $('#island-sub').classList.add('hidden');
+    $('#pulse-overlay').classList.add('hidden');
+    $('#launch-form').reset();
+    $('#blueprint-save').reset();
+    $('#blueprint-goal').value = '';
+    $('#memory-form').reset();
+    $('#terminal-input-form').reset();
+    applyTransform();
+    renderBoards();
+    applySnapshot(snap);
+    connectSse();
+  } finally {
+    bar.inert = false;
+  }
+}
+
+async function initializeCanvas() {
+  ({ boards } = await api('/api/boards'));
+  await switchBoard(boards.length ? 'default' : '');
+}
+
 async function refreshSnapshot() {
   const snap = await api('/api/snapshot');
+  if (snap.ts && snap.ts < state.snapshotTime) return;
+  applySnapshot(snap);
+}
+
+function applySnapshot(snap) {
+  try { notifyChanges(snap); } catch (err) { console.warn(err); }
+  state.snapshotReady = true;
+  state.snapshotTime = snap.ts;
   state.nodes = snap.nodes || [];
   state.edges = snap.edges || [];
   state.runs = snap.runs || [];
   state.artifacts = snap.artifacts || [];
   state.nodeMap = new Map(state.nodes.map((n) => [n.id, n]));
+  state.conflicts.clear();
+  for (const { node_a, node_b, overlapping_paths } of snap.ownership_conflicts || []) {
+    for (const [id, other] of [[node_a, node_b], [node_b, node_a]]) {
+      const line = `与「${state.nodeMap.get(other)?.title || other}」重叠：${overlapping_paths.join('，')}`;
+      const previous = state.conflicts.get(id);
+      state.conflicts.set(id, previous ? previous + '\n' + line : line);
+    }
+  }
   state.artifactMap = new Map(state.artifacts.map((a) => [a.artifact_id, a]));
   state.runMap = new Map(state.runs.map((r) => [r.run_id, r]));
   state.decisions = snap.decisions || [];
@@ -1661,9 +1908,16 @@ function scheduleRefreshSnapshot() {
 }
 
 function connectSse() {
-  const es = new EventSource('/api/events');
-  es.addEventListener('hello', () => $('#bus-dot').classList.add('live'));
+  const query = state.boardId ? '?board=' + encodeURIComponent(state.boardId) : '';
+  const es = new EventSource('/api/events' + query);
+  events = es;
+  es.addEventListener('hello', () => {
+    if (events !== es) return;
+    $('#bus-dot').classList.add('live');
+    scheduleRefreshSnapshot();
+  });
   es.addEventListener('bus', (ev) => {
+    if (events !== es) return;
     try {
       const evt = JSON.parse(ev.data);
       if (evt.type === 'rsi.pulse' && evt.payload) {
@@ -1674,17 +1928,24 @@ function connectSse() {
     scheduleRefreshSnapshot();
   });
   es.addEventListener('terminal', (ev) => {
+    if (events !== es) return;
     const data = JSON.parse(ev.data);
     appendTerminalChunk(data.run_id, data.chunk);
   });
-  es.onerror = () => $('#bus-dot').classList.remove('live');
+  es.onerror = () => {
+    if (events === es) $('#bus-dot').classList.remove('live');
+  };
 }
 
 async function main() {
   bindEvents();
-  applyTransform();
-  await refreshSnapshot();
-  connectSse();
+  setInterval(() => {
+    for (const el of document.querySelectorAll('[data-running]')) {
+      const run = getRunById(el.dataset.running);
+      if (run) el.textContent = runDuration(run);
+    }
+  }, 1000);
+  await initializeCanvas();
   if (new URLSearchParams(window.location.search).get('pulse') === '1') {
     $('#pulse-overlay').classList.remove('hidden');
     triggerIslandPulse({

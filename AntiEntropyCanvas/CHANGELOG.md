@@ -2,6 +2,16 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [语义化版本](https://semver.org/lang/zh-CN/) 规范。
 
+## [1.1.0] - 2026-12-18
+
+### Added
+- **工作流模板库（Workflow Blueprints）**（`src/blueprints.mjs` + `GET/POST /api/blueprints` + `POST /api/blueprints/:id/apply`）：内置 4 套高频多模型模板（全栈功能开发、疑难 Bug 双模型会诊、PR 安全红队审计、发版回归），支持输入目标一键套用并自动分配可用 AI CLI，支持将当前画布保存为自定义模板。
+- **事前文件写域冲突雷达（Pre-Flight File Ownership Radar）**（`src/planner.mjs`、`src/bus.mjs`）：支持为节点声明 `meta.owned_paths`（支持 glob 通配符），实时检测并行未结算节点间的写域重叠并在节点卡片上显示橙色「写域碰撞」徽章与重叠路径详情。
+- **一键导出研发复盘报告（Markdown）**（`src/report.mjs` + `GET /api/export/report`）：导出包含 Mermaid `flowchart LR` 拓扑图、节点实测耗时、Artifact 摘要、去重变更文件列表、`G-3` 验真记录与 `G-4` 团队规矩的完整复盘报告，前端一键下载。
+- **节点实测耗时遥测与超时熔断开关**（`src/bus.mjs`、`src/executor.mjs`）：遥测新增总体与分 CLI `avg_duration_ms`，卡片与脉搏面板实时显示耗时；新增可配置 `run_timeout_seconds` 开关（默认 `600s`，`0` 禁用），超时自动终止进程树并提交 `timeout` 决策。
+- **浏览器桌面通知与非阻塞 Webhook 推送**（`src/notifier.mjs`）：支持企业微信、飞书/Lark、Slack 及通用 JSON Webhook，在关键中断/超时/冲突决策或 Autopilot 全部完成时非阻塞推送（云端多租户模式默认屏蔽本地 `webhook_url` 防 SSRF）；前端支持一键开启浏览器桌面通知。
+- **本机持久化多项目画布标签页（Multi-Board）**（`src/workspace-pool.mjs` + `GET/POST /api/boards`）：本机模式下顶栏下方展示多画布标签条，支持新建与无缝切换独立持久化 SQLite 画布（`X-Workspace-Id` / `?board=`），云端多租户模式自动隐藏并保持签名 Cookie 隔离。
+
 ## [1.0.0] - 2026-12-18
 
 ### Added

@@ -62,6 +62,9 @@
         <div class="menu-wrap">
           <button class="btn" id="btn-more-menu">更多 ▾</button>
           <div class="dropdown-menu hidden" id="more-menu">
+            <button class="menu-item" id="btn-blueprints">工作流模板</button>
+            <button class="menu-item" id="btn-report">导出复盘报告 (.md)</button>
+            <div class="menu-sep"></div>
             <div class="menu-label">手动编排（高级）</div>
             <div id="menu-add-clis"></div>
             <div class="menu-sep"></div>
@@ -77,6 +80,7 @@
         </div>
       </div>
     </header>
+    <nav id="boards" class="hidden" aria-label="本机项目画布"></nav>
 
     <main class="workspace">
       <section class="canvas-viewport" id="viewport" data-zoom-tier="mid">
@@ -133,6 +137,7 @@
                 <span class="mono tabular" id="pulse-trend-label">--</span>
               </div>
               <svg class="pulse-svg" id="pulse-svg" viewBox="0 0 320 124" preserveAspectRatio="none"></svg>
+              <div class="section-desc tabular" id="pulse-duration"></div>
             </div>
             <div class="pulse-feed-box">
               <div class="pulse-box-title">最近进化心跳</div>
@@ -225,6 +230,19 @@
             <button class="icon-close" id="btn-close-drawer" title="关闭">✕</button>
           </div>
 
+          <div class="drawer-pane hidden" id="pane-blueprints">
+            <div class="form-row">
+              <label for="blueprint-goal">任务目标</label>
+              <textarea id="blueprint-goal" rows="3" placeholder="希望这套工作流完成什么？" required></textarea>
+            </div>
+            <p class="section-desc">套用后会在当前画布追加节点，使用顶栏项目目录自动执行。</p>
+            <div class="stack-list" id="blueprint-list"></div>
+            <h4 class="sub-heading">将当前画布保存为模板</h4>
+            <form id="blueprint-save" class="inline-form">
+              <input name="name" aria-label="模板名称" placeholder="模板名称" required />
+              <button class="btn sm primary">保存模板</button>
+            </form>
+          </div>
           <div class="drawer-pane hidden" id="pane-inspector">
             <form id="inspector-form" class="inspector-form">
               <div class="form-row">
@@ -251,6 +269,11 @@
               <div class="form-row">
                 <label>项目目录</label>
                 <input type="text" name="cwd" />
+              </div>
+              <div class="form-row">
+                <label for="owned-paths">写域路径（owned_paths，逗号分隔）</label>
+                <input id="owned-paths" name="owned_paths" placeholder="src/api/**, public/app.js" />
+                <div id="ownership-detail" class="hidden"></div>
               </div>
               <div class="form-row">
                 <label>任务要求</label>
@@ -302,6 +325,19 @@
 
             <h4 class="sub-heading">后台自动调优记录</h4>
             <div id="verifications-list" class="stack-list"></div>
+            <h4 class="sub-heading">运行与通知</h4>
+            <form id="switch-form">
+              <div class="form-row">
+                <label for="run-timeout">运行超时（秒，0 表示关闭）</label>
+                <input id="run-timeout" name="run_timeout_seconds" type="number" min="0" max="2147483.647" step="any" required />
+              </div>
+              <div class="form-row hidden" id="webhook-row">
+                <label for="webhook-url">本地 Webhook 地址（留空关闭）</label>
+                <input id="webhook-url" name="webhook_url" type="url" pattern="https?://.+" placeholder="https://…" />
+              </div>
+              <button class="btn sm primary">保存配置</button>
+              <button type="button" class="btn sm" id="btn-notify">开启桌面通知</button>
+            </form>
           </div>
         </aside>
       </section>

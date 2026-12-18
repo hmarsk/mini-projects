@@ -1,3 +1,4 @@
+import { attachNotifier } from './notifier.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { StrategyBusG } from './bus.mjs';
@@ -13,7 +14,9 @@ const SAFE_WS_ID = /^[a-z0-9_-]{1,36}$/i;
 
 export function createWorkspaceContext({
   wsId = 'default',
+  local = false,
   dataDir,
+  providerDir,
   defaultCwd,
   allowedRoots,
   disableShell,
@@ -26,6 +29,7 @@ export function createWorkspaceContext({
   const executor = new RunExecutor({
     bus,
     dataDir,
+    providerDir,
     defaultCwd,
     allowedRoots,
     disableShell,
@@ -46,6 +50,8 @@ export function createWorkspaceContext({
     availableClis,
     disableShell: demoMode ? false : disableShell,
   });
+
+  attachNotifier(bus, local);
 
   if (bus.listMemoryRules({ activeOnly: false }).length === 0) {
     bus.addMemoryRule({
@@ -112,6 +118,7 @@ export class WorkspacePool {
   constructor({
     defaultCtx,
     sessionsDir,
+    local = false,
     defaultCwd,
     allowedRoots,
     disableShell,
@@ -121,6 +128,7 @@ export class WorkspacePool {
     idleTtlMs = 15 * 60 * 1000,
   }) {
     this.defaultCtx = defaultCtx;
+    this.local = local;
     this.sessionsDir = sessionsDir;
     this.defaultCwd = defaultCwd;
     this.allowedRoots = allowedRoots;
@@ -135,8 +143,33 @@ export class WorkspacePool {
     if (this._sweepTimer.unref) this._sweepTimer.unref();
   }
 
+  listBoards() {
+    const boards = [{ id: 'default', name: '默认画布' }];
+    if (!fs.existsSync(this.sessionsDir)) return boards;
+    for (const entry of fs.readdirSync(this.sessionsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !SAFE_WS_ID.test(entry.name)) continue;
+      const file = path.join(this.sessionsDir, entry.name, 'name.txt');
+      if (fs.existsSync(file)) boards.push({ id: entry.name, name: fs.readFileSync(file, 'utf8') });
+    }
+    return boards;
+  }
+
+  createBoard({ id, name }) {
+    if (typeof id !== 'string' || !SAFE_WS_ID.test(id) || /^(con|prn|aux|nul|com[0-9]|lpt[0-9])$/i.test(id)
+        || typeof name !== 'string' || !name.trim()) throw new Error('Invalid board id or name');
+    if (this.listBoards().some((b) => b.id.toLowerCase() === id.toLowerCase())) {
+      throw Object.assign(new Error('Board already exists'), { statusCode: 409 });
+    }
+    fs.mkdirSync(this.sessionsDir, { recursive: true });
+    const dir = path.join(this.sessionsDir, id);
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, 'name.txt'), name.trim());
+    return { id, name: name.trim() };
+  }
+
   get(wsId) {
     const clean = String(wsId || '').trim();
+    if (this.local && !SAFE_WS_ID.test(clean)) throw new Error('Invalid board id');
     if (!clean || clean === 'default' || !SAFE_WS_ID.test(clean)) {
       this.defaultCtx.lastAccess = Date.now();
       return this.defaultCtx;
@@ -151,7 +184,10 @@ export class WorkspacePool {
       return ctx;
     }
 
-    while (this.sessions.size >= this.maxSessions) {
+    if (this.local && !this.listBoards().some((b) => b.id === clean)) {
+      throw Object.assign(new Error('Board not found'), { statusCode: 404 });
+    }
+    while (!this.local && this.sessions.size >= this.maxSessions) {
       const oldestKey = this.sessions.keys().next().value;
       this._destroySession(oldestKey);
     }
@@ -159,7 +195,9 @@ export class WorkspacePool {
     const dir = path.join(this.sessionsDir, clean);
     const ctx = createWorkspaceContext({
       wsId: clean,
+      local: this.local,
       dataDir: dir,
+      providerDir: this.local ? this.defaultCtx.dataDir : dir,
       defaultCwd: this.defaultCwd,
       allowedRoots: this.allowedRoots,
       disableShell: this.disableShell,
@@ -178,7 +216,7 @@ export class WorkspacePool {
       ctx.close();
     } catch {}
     try {
-      fs.rmSync(ctx.dataDir, { recursive: true, force: true });
+      if (!this.local) fs.rmSync(ctx.dataDir, { recursive: true, force: true });
     } catch {}
   }
 

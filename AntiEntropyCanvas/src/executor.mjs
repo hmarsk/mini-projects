@@ -22,7 +22,7 @@ export function stripAnsi(text) {
   return String(text || '').replace(ANSI_REGEX, '');
 }
 
-export function killProcessTree(pid) {
+export function killProcessTree(pid, child) {
   if (!pid || !Number.isInteger(pid) || pid <= 0) return;
   try {
     if (IS_WIN) {
@@ -38,7 +38,8 @@ export function killProcessTree(pid) {
       }
     }
   } catch {
-    // Process already exited
+    // Windows may deny taskkill even for our own child. Use its handle as a fallback.
+    if (IS_WIN && child?.exitCode === null) child.kill();
   }
 }
 
@@ -140,10 +141,10 @@ function summarizeOutput(rawText, exitCode) {
  * - Emits structured Artifact Envelopes to StrategyBusG
  */
 export class RunExecutor extends EventEmitter {
-  constructor({ bus, dataDir, defaultCwd, allowedRoots = [], disableShell = false, demoMode = false }) {
+  constructor({ bus, dataDir, providerDir = dataDir, defaultCwd, allowedRoots = [], disableShell = false, demoMode = false }) {
     super();
     this.bus = bus;
-    this.dataDir = dataDir;
+    this.providerDir = providerDir;
     this.logsDir = path.join(dataDir, 'logs');
     this.defaultCwd = defaultCwd || process.cwd();
     this.allowedRoots = allowedRoots;
@@ -346,6 +347,7 @@ export class RunExecutor extends EventEmitter {
       }
       return { ok: false, reason: 'Run is not active' };
     }
+    clearTimeout(entry.timeoutTimer);
     entry.cancelling = true;
     this.bus.updateRun(runId, { status: RUN_STATUS.CANCELLING });
     if (entry.abortController) {
@@ -354,7 +356,7 @@ export class RunExecutor extends EventEmitter {
       } catch {}
     }
     if (entry.proc?.pid) {
-      killProcessTree(entry.proc.pid);
+      killProcessTree(entry.proc.pid, entry.proc);
     }
     return { ok: true };
   }
@@ -444,13 +446,28 @@ export class RunExecutor extends EventEmitter {
     this.pendingSlots.delete(run.run_id);
     this.active.set(run.run_id, entry);
 
+    const switches = this.bus.getSwitches();
+    const seconds = switches.run_timeout_seconds?.value ?? 600;
+    const armTimeout = () => {
+      if (!seconds) return;
+      entry.timeoutTimer = setTimeout(() => {
+        entry.timeoutError = 'Run timed out after ' + seconds + 's';
+        this._appendLog(entry, '\n[bus-G] ' + entry.timeoutError + '\n');
+        this.cancelRun(run.run_id);
+        this.bus.createDecision({
+          kind: 'timeout', node_id: node.id, run_id: run.run_id,
+          title: '[超时熔断] ' + node.title, detail: entry.timeoutError,
+        });
+      }, seconds * 1000);
+    };
+
     if (this.demoMode) {
+      armTimeout();
       this._executeDemoRun(entry, node, run, targetCwd);
       return;
     }
 
     try {
-      const switches = this.bus.getSwitches();
       const enforceWorktree = Boolean(switches.enforce_worktree_isolation?.value ?? true);
       const wantsWorktree = node.isolate_worktree && enforceWorktree;
 
@@ -500,9 +517,10 @@ export class RunExecutor extends EventEmitter {
         prompt: compactContext || node.prompt,
         contextFile,
         cwd: execCwd,
-        dataDir: this.dataDir,
+        dataDir: this.providerDir,
       });
 
+      armTimeout();
       if (spec.mode === 'http_api') {
         await this._executeHttpApi(entry, node, run, spec, execCwd);
         return;
@@ -515,7 +533,7 @@ export class RunExecutor extends EventEmitter {
 
       const env = buildSanitizedChildEnv({
         cliType: node.cli_type,
-        dataDir: this.dataDir,
+        dataDir: this.providerDir,
         extra: {
           AEC_RUN_ID: run.run_id,
           AEC_NODE_ID: node.id,
@@ -598,6 +616,7 @@ export class RunExecutor extends EventEmitter {
   async _finalizeRun(entry, node, exitCode, execCwd, errMsg) {
     if (entry.finalized || this.closed) return;
     entry.finalized = true;
+    clearTimeout(entry.timeoutTimer);
 
     try {
       if (entry.leaseTimer) clearInterval(entry.leaseTimer);
@@ -615,6 +634,7 @@ export class RunExecutor extends EventEmitter {
       entry.logStream.end();
       this.bus.updateRun(entry.runId, {
         status: RUN_STATUS.CANCELLED,
+        error_message: entry.timeoutError || '',
         exit_code: exitCode,
         finished_at: nowIso(),
         lease_expires_at: null,
@@ -809,15 +829,7 @@ export class RunExecutor extends EventEmitter {
   async _executeHttpApi(entry, node, run, spec, execCwd) {
     const ac = new AbortController();
     entry.abortController = ac;
-    const HTTP_TIMEOUT_MS = 120_000;
     const MAX_HTTP_BYTES = 2 * 1024 * 1024;
-    let timedOut = false;
-    const timeoutTimer = setTimeout(() => {
-      timedOut = true;
-      try {
-        ac.abort();
-      } catch {}
-    }, HTTP_TIMEOUT_MS);
 
     this._appendLog(
       entry,
@@ -912,11 +924,9 @@ export class RunExecutor extends EventEmitter {
         this._finalizeRun(entry, node, 130, execCwd, '');
         return;
       }
-      const msg = timedOut ? `HTTP API request timed out after ${HTTP_TIMEOUT_MS}ms` : err.message;
+      const msg = err.message;
       this._appendLog(entry, `\n[bus-G] HTTP API error: ${msg}\n`);
       this._finalizeRun(entry, node, 1, execCwd, msg);
-    } finally {
-      clearTimeout(timeoutTimer);
     }
   }
 
@@ -924,13 +934,14 @@ export class RunExecutor extends EventEmitter {
     if (permanent) this.closed = true;
     for (const [runId, entry] of this.active.entries()) {
       entry.cancelling = true;
+      clearTimeout(entry.timeoutTimer);
       if (entry.leaseTimer) clearInterval(entry.leaseTimer);
       if (entry.abortController) {
         try {
           entry.abortController.abort();
         } catch {}
       }
-      if (entry.proc?.pid) killProcessTree(entry.proc.pid);
+      if (entry.proc?.pid) killProcessTree(entry.proc.pid, entry.proc);
       try {
         entry.logStream.end();
       } catch {}

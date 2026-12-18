@@ -1,6 +1,6 @@
 {
   "name": "anti-entropy-canvas",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "description": "Anti-Entropy Multi-CLI Collaboration & Infinite Canvas Orchestrator (Dual-Loop + Star Bus G)",
