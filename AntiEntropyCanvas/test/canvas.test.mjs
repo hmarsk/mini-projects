@@ -1497,10 +1497,13 @@ test('Batch 3: schema matches local and demo routes', async (t) => {
   for (const demoMode of [false, true]) {
     const url = await listenApi(batch2App(t, { demoMode }).server);
     const { version, schema_version, endpoints } = await (await fetch(url + 'schema')).json();
-    assert.equal(version, '1.2.0');
-    assert.equal(schema_version, '1.2');
+    assert.equal(version, '1.3.0');
+    assert.equal(schema_version, '1.3');
     const routes = endpoints.map((e) => e.method + ' ' + e.path.slice(5));
     assert.deepEqual(routes.sort(), [
+      'GET requirements', 'POST requirements', 'PATCH requirements/:id', 'DELETE requirements/:id',
+      'GET assumptions', 'POST assumptions', 'PATCH assumptions/:id', 'DELETE assumptions/:id',
+      'GET edges/:id/context', 'PATCH edges/:id', 'POST arena', 'GET arena/:arenaId', 'POST arena/:arenaId/select',
       'GET health', 'POST auth/login', 'GET schema', 'GET snapshot', 'GET events', 'GET export/report',
       'GET blueprints', 'POST blueprints', 'POST blueprints/:id/apply', 'POST launch', 'POST plan',
       'POST nodes', 'PATCH nodes/:id', 'DELETE nodes/:id', 'POST nodes/:id/run', 'POST nodes/:id/retry',
@@ -1594,4 +1597,163 @@ test('Batch 3: webhook pins checked DNS answers and rejects mixed private answer
     assert.ifError(err);
     assert.deepEqual(result, [publicIp]);
   });
+});
+
+async function batch1Api(server) {
+  const url = await listenApi(server);
+  return async (route, method = 'GET', body, expected = method === 'POST' ? 201 : 200) => {
+    const res = await fetch(url + route, { method, body: JSON.stringify(body) });
+    const data = await res.json();
+    assert.equal(res.status, expected, JSON.stringify(data));
+    return data;
+  };
+}
+
+test('1.3 Batch 1: requirement splitting, per-run evidence and workflow filtering', async (t) => {
+  const { bus, server, executor } = batch2App(t);
+  const api = await batch1Api(server);
+  executor.startNodeRun = (node_id) => bus.createRun({ node_id, status: 'Provisioning' });
+  const launch = await api('launch', 'POST', { goal: '甲，乙、丙；丁并且戊同时己以及庚', cli: 'shell', command: 'echo ok' });
+  const { run_id, node_id } = launch.initial_run;
+  const list = () => bus.listRequirements({ workflowId: launch.workflow_id });
+  const extra = await api('requirements', 'POST', { text: '其他', workflow_id: 'other' });
+  assert.deepEqual(list().map((r) => r.text), [...'甲乙丙丁戊己']);
+  assert.ok(list().every((r) => r.status === 'in_progress'));
+  bus.updateRun(run_id, { status: 'Settled' });
+  assert.equal(list()[0].status, 'unverified');
+  const next = bus.createRun({ node_id, status: 'Running' });
+  bus.saveArtifact({ run_id: next.run_id, node_id, verified: true });
+  bus.updateRun(next.run_id, { status: 'Settled' });
+  bus.updateRun(run_id, { status: 'Failed' });
+  assert.ok(list().every((r) => r.status === 'verified' && r.evidence_run_id === next.run_id));
+  bus.updateRun(next.run_id, { status: 'Conflict' });
+  assert.equal(list()[0].status, 'drifted');
+  await api('requirements/' + extra.id, 'PATCH', { evidence_note: '记录' });
+  assert.equal((await api('requirements?workflow_id=other')).requirements[0].evidence_note, '记录');
+  await api('requirements/' + extra.id, 'DELETE');
+  assert.equal(bus.getSnapshot().requirements.length, 6);
+  assert.match((await api('export/report')).markdown, /需求守恒清单/);
+});
+
+test('1.3 Batch 1: complexity gate blocks fast-forward until explicit override', async (t) => {
+  const repo = initTempGitRepo();
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const { bus, executor, server } = batch2App(t, { defaultCwd: repo });
+  const api = await batch1Api(server);
+  assert.throws(() => bus.setSwitch('max_diff_lines', -1));
+  assert.throws(() => bus.setSwitch('forbid_new_deps', 1));
+  bus.setSwitch('max_diff_lines', 1);
+  bus.setSwitch('max_changed_files', 1);
+  bus.setSwitch('forbid_new_deps', true);
+  assert.equal(bus.listSwitchHistory().length, 0);
+  const pkg = '{"dependencies":{"alpha":"1"},"devDependencies":{"beta":"2"}}';
+  const command = IS_WIN ? `Set-Content package.json '${pkg}' -Encoding ascii; Set-Content a.txt ok -Encoding ascii`
+    : `echo '${pkg}' > package.json; echo ok > a.txt`;
+  const node = bus.createNode({ command, cli_type: 'shell', meta: { budget: { max_changed_files: 0 } } });
+  const { run_id } = executor.startNodeRun(node.id);
+  assert.equal((await waitForRunTerminalStatus(bus, run_id)).status, 'ReadyToMerge');
+  assert.deepEqual(bus.getArtifactByRunId(run_id).assertions.complexity.new_deps, ['alpha', 'beta']);
+  const route = 'runs/' + run_id + '/merge';
+  await api(route, 'POST', {}, 409);
+  const blocked = bus.getRun(run_id);
+  assert.equal(blocked.status, 'ReadyToMerge');
+  assert.match(blocked.error_message, /max_diff_lines.*forbid_new_deps/);
+  assert.doesNotMatch(blocked.error_message, /max_changed_files/);
+  assert.ok(bus.listDecisions('pending').some((d) => d.kind === 'budget'));
+  assert.ok(!fs.existsSync(path.join(repo, 'package.json')));
+  assert.equal((await api(route, 'POST', { ignore_budget: true }, 200)).status, 'Settled');
+  assert.equal(bus.getArtifactByRunId(run_id).assertions.complexity.changed_files_count, 2);
+  assert.ok(fs.existsSync(path.join(repo, 'package.json')));
+});
+
+test('1.3 Batch 1: edge pruning matches real AEC_UPSTREAM_JSON and AEC_CONTEXT_FILE', async (t) => {
+  const { bus, executor, server } = batch2App(t);
+  const api = await batch1Api(server);
+  const src = bus.createNode({ title: 'source' });
+  const run = bus.createRun({ node_id: src.id, status: 'Settled' });
+  bus.saveArtifact({ node_id: src.id, run_id: run.run_id, summary: 'keep-HIDDEN', changed_files: ['HIDDEN'],
+    assertions: { HIDDEN: true }, open_risks: ['HIDDEN'] });
+  const command = IS_WIN
+    ? 'Set-Content upstream.json $env:AEC_UPSTREAM_JSON -Encoding utf8; Copy-Item $env:AEC_CONTEXT_FILE context.md'
+    : 'echo "$AEC_UPSTREAM_JSON" > upstream.json; cp "$AEC_CONTEXT_FILE" context.md';
+  const dst = bus.createNode({ cli_type: 'shell', command });
+  const route = 'edges/' + bus.createEdge(src.id, dst.id).id;
+  await api(route, 'PATCH', { context_config: { excluded_fields: ['verified'] } }, 400);
+  await api(route, 'PATCH', { context_config: { excluded_fields: ['changed_files', 'assertions', 'open_risks'],
+    pinned_note: '保留备注', max_summary_chars: 4 } });
+  const preview = await api(route + '/context');
+  assert.equal(preview.filtered_artifact.summary, 'keep');
+  assert.ok(preview.estimated_tokens > 0);
+  const result = await waitForRunTerminalStatus(bus, executor.startNodeRun(dst.id).run_id);
+  assert.equal(result.status, 'Settled', result.error_message);
+  const read = (name) => fs.readFileSync(path.join(executor.defaultCwd, name), 'utf8').trim();
+  const [up] = JSON.parse(read('upstream.json'));
+  assert.equal(up.pinned_note, '保留备注');
+  assert.equal(up.summary, 'keep');
+  assert.doesNotMatch(JSON.stringify(up) + read('context.md'), /HIDDEN|changed_files|open_risks|assertions/);
+  assert.match(read('context.md'), /保留备注/);
+});
+
+test('1.3 Batch 1: arena holds isolated runs, merges winner and archives loser', async (t) => {
+  const repo = initTempGitRepo();
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const { bus, server } = batch2App(t, { defaultCwd: repo, allowedRoots: [repo] });
+  const api = await batch1Api(server);
+  const input = { goal: '竞速', clis: ['shell', 'shell'], verify_cmd: 'echo ok',
+    command: IS_WIN ? 'Set-Content winner.txt $env:AEC_NODE_ID -Encoding ascii; Set-Content extra.txt ok -Encoding ascii'
+      : 'echo "$AEC_NODE_ID" > winner.txt; echo ok > extra.txt' };
+  const locked = await batch1Api(batch2App(t, { disableShell: true }).server);
+  await locked('arena', 'POST', input, 403);
+  await api('arena', 'POST', { ...input, cwd: path.dirname(repo) }, 403);
+  bus.setSwitch('max_concurrent_runs', 1);
+  await api('arena', 'POST', input, 409);
+  assert.equal(bus.listNodes().length, 0);
+  bus.setSwitch('max_concurrent_runs', 2);
+  const { arena_id, initial_runs } = await api('arena', 'POST', input);
+  const runs = await Promise.all(initial_runs.map((r) => waitForRunTerminalStatus(bus, r.run_id)));
+  assert.notEqual(runs[0].worktree_path, runs[1].worktree_path);
+  const route = 'arena/' + arena_id;
+  const { scorecard } = await api(route);
+  assert.equal(scorecard.length, 2);
+  assert.ok(scorecard.every((s) => s.status === 'ReadyToMerge' && s.added_lines === 2));
+  assert.ok(!fs.existsSync(path.join(repo, 'winner.txt')));
+  const winner_node_id = scorecard[1].node_id;
+  bus.setSwitch('max_changed_files', 1);
+  await api(route + '/select', 'POST', { winner_node_id: scorecard[0].node_id }, 409);
+  assert.equal(bus.listNodes().length, 2);
+  assert.ok(bus.listNodes().every((n) => n.meta.arena_hold_merge));
+  const result = await api(route + '/select', 'POST', { winner_node_id, ignore_budget: true }, 200);
+  assert.ok(!bus.listDecisions('pending').some((d) => d.kind === 'budget'));
+  assert.equal(fs.readFileSync(path.join(repo, 'winner.txt'), 'utf8').trim(), winner_node_id);
+  assert.ok(result.scorecard.some((s) => s.verified && s.arena_outcome === 'winner'));
+  const loser = bus.getNode(scorecard[0].node_id);
+  assert.ok(loser.archived && loser.meta.arena_outcome === 'eliminated');
+  assert.equal((await api(route)).scorecard.length, 2);
+});
+
+test('1.3 Batch 1: refuted assumptions propagate through DAG and clean up independently', async (t) => {
+  const { bus, server } = batch2App(t);
+  const api = await batch1Api(server);
+  const [a, b, c, d] = ['A', 'B', 'C', 'D'].map((title) => bus.createNode({ title }).id);
+  for (const [src, dst] of [[a, b], [a, c], [b, d], [c, d]]) bus.createEdge(src, dst);
+  const input = { statement: '接口稳定', workflow_id: 'wf', source_node_id: a };
+  const first = await api('assumptions', 'POST', input);
+  const route = 'assumptions/' + first.id;
+  await api(route, 'PATCH', { status: 'refuted' });
+  const ids = (id) => bus.getNode(id).meta.tainted_by_assumptions || [];
+  assert.deepEqual(ids(a), []);
+  for (const id of [b, c, d]) assert.deepEqual(ids(id), [first.id]);
+  assert.equal(bus.getNode(d).status, 'Idle');
+  assert.equal(bus.listDecisions('pending').filter((v) => v.kind === 'interrupt').length, 1);
+  const second = bus.createAssumption({ ...input, status: 'refuted', dependent_node_ids: [c] });
+  assert.deepEqual(ids(d), [first.id, second.id]);
+  await api(route, 'PATCH', { status: 'confirmed' });
+  assert.deepEqual(ids(b), []);
+  assert.deepEqual(ids(d), [second.id]);
+  bus.updateNode(d, { archived: true });
+  await api('assumptions/' + second.id, 'DELETE');
+  assert.deepEqual(ids(d), []);
+  assert.equal(bus.getSnapshot().assumptions.length, 1);
+  assert.deepEqual((await api('assumptions?workflow_id=other')).assumptions, []);
+  assert.match((await api('export/report?workflow_id=wf')).markdown, /假设与证伪追踪.*接口稳定/s);
 });

@@ -2,6 +2,25 @@ import { blueprintPlan } from './blueprints.mjs';
 import path from 'node:path';
 import { genId, RUN_STATUS } from './bus.mjs';
 import { planGoalTopology } from './planner.mjs';
+import { assertAllowedPath } from './security.mjs';
+import { getGitRoot, hasGitHead } from './executor.mjs';
+
+export function getArenaScorecard(bus, arenaId) {
+  const nodes = bus.listNodes({ includeArchived: true }).filter((n) => n.meta.arena_id === arenaId);
+  if (!arenaId || !nodes.length) throw Object.assign(new Error('Arena not found'), { statusCode: 404 });
+  return nodes.map((n) => {
+    const run = n.latest_run_id && bus.getRun(n.latest_run_id);
+    const art = run && bus.getArtifactByRunId(run.run_id);
+    const stats = art?.assertions.complexity;
+    return {
+      node_id: n.id, title: n.title, cli_type: n.cli_type, status: n.status,
+      duration_ms: run ? Date.parse(run.finished_at || new Date().toISOString()) - Date.parse(run.started_at) : 0,
+      verified: art?.verified === true, added_lines: stats?.added_lines ?? 0, deleted_lines: stats?.deleted_lines ?? 0,
+      changed_files_count: stats?.changed_files_count ?? 0, new_deps: stats?.new_deps ?? [],
+      arena_outcome: n.meta.arena_outcome || 'pending', latest_run_id: n.latest_run_id,
+    };
+  });
+}
 
 const IS_WIN = process.platform === 'win32';
 const REVIEW_BLOCK_LINE_REGEX = /(^|[\s\[【])(P0|P1|BLOCK|REJECT)([\s\]】]|[:：]|$)|需要修复|阻塞问题/i;
@@ -103,9 +122,75 @@ export class Autopilot {
     this._rsiTimer = null;
     this._closed = false;
     this._mergingRuns = new Set();
+    this._selectingArenas = new Set();
 
     this._onBusEvent = (evt) => this._handleBusEvent(evt);
     this.bus.on('bus:event', this._onBusEvent);
+  }
+
+  launchArena({ goal, cwd, clis, command = '', verifyCmd = '' }) {
+    if (typeof goal !== 'string' || !goal.trim() || !Array.isArray(clis) || clis.length < 2) {
+      throw new Error('Arena requires a goal and at least two CLIs');
+    }
+    if (this.disableShell && (command || verifyCmd || clis.includes('shell'))) {
+      throw Object.assign(new Error('Shell disabled'), { statusCode: 403 });
+    }
+    for (const cli of clis) {
+      if (typeof cli !== 'string' || !this.availableClis[cli]?.available) throw new Error(`Unavailable CLI: ${cli}`);
+      if (cli === 'shell' && !command.trim()) throw new Error('Shell requires command');
+    }
+    const target = assertAllowedPath(cwd || this.executor.defaultCwd, this.executor.allowedRoots);
+    const free = this.bus.getSwitches().max_concurrent_runs.value - this.executor.getActiveCount();
+    if (clis.length > free) throw Object.assign(new Error(`Concurrency limit: ${free} slots available`), { statusCode: 409 });
+    if (!this.executor.demoMode) {
+      const root = getGitRoot(target);
+      if (!root || !hasGitHead(assertAllowedPath(root, this.executor.allowedRoots))) {
+        throw new Error('Arena worktree isolation requires a Git repository with HEAD');
+      }
+    }
+    const arena_id = genId('arena');
+    const workflow_id = genId('wf');
+    const y = Math.max(-120, ...this.bus.listNodes().map((n) => n.y)) + 240;
+    const nodes = clis.map((cli, i) => this.bus.createNode({
+      title: `竞速 ${i + 1} · ${cli}`, cli_type: cli, prompt: goal.trim(), cwd: target,
+      command: cli === 'shell' ? command : '',
+      verify_cmd: verifyCmd, isolate_worktree: true, x: 120 + i * 360, y,
+      meta: { workflow_id, arena_id, arena_hold_merge: true, autopilot: true, role: 'worker' },
+    }));
+    const initial_runs = nodes.map((n) => this.executor.startNodeRun(n.id));
+    return { arena_id, workflow_id, nodes, initial_runs };
+  }
+
+  async selectArenaWinner({ arenaId, winnerNodeId, ignoreBudget = false }) {
+    const scores = getArenaScorecard(this.bus, arenaId);
+    const winner = scores.find((s) => s.node_id === winnerNodeId);
+    if (!winner) throw new Error('Winner does not belong to this arena');
+    if (this._selectingArenas.has(arenaId) || scores.some((s) => s.arena_outcome === 'winner') ||
+        ![RUN_STATUS.READY_TO_MERGE, RUN_STATUS.SETTLED].includes(winner.status)) {
+      throw Object.assign(new Error('Arena already selected or winner not ready'), { statusCode: 409 });
+    }
+    this._selectingArenas.add(arenaId);
+    try {
+      if (winner.status === RUN_STATUS.READY_TO_MERGE) {
+        const merged = await this.mergeQueue.enqueue(winner.latest_run_id, { ignoreBudget, arenaId });
+        if (!merged.ok) return { ...merged, arena_id: arenaId, scorecard: getArenaScorecard(this.bus, arenaId) };
+      }
+      for (const s of scores) {
+        const won = s === winner;
+        if (!won && s.latest_run_id) this.executor.cancelRun(s.latest_run_id);
+        this.bus.updateNode(s.node_id, { archived: !won, meta: {
+          arena_hold_merge: !won, arena_outcome: won ? 'winner' : 'eliminated',
+        } });
+        this.bus.supersedePendingDecisions({ runId: s.latest_run_id, kind: 'merge', reason: '竞速已择优' });
+        if (!won) this.bus.supersedePendingDecisions({ runId: s.latest_run_id, kind: 'budget', reason: '竞速已淘汰' });
+      }
+      const decision = this.bus.createDecision({ kind: 'arena', node_id: winnerNodeId,
+        run_id: winner.latest_run_id, title: `竞速胜出 · ${winner.title}`, detail: arenaId });
+      this.bus.resolveDecision(decision.id, { status: 'approved', reason: '人工择优' });
+      return { ok: true, arena_id: arenaId, winner_node_id: winnerNodeId, scorecard: getArenaScorecard(this.bus, arenaId) };
+    } finally {
+      this._selectingArenas.delete(arenaId);
+    }
   }
 
   close() {
@@ -198,6 +283,12 @@ export class Autopilot {
     }
 
     const targets = new Set(createdEdges.map((e) => e.target_id));
+    const worker = createdNodes.find((n) => n.meta.role === 'worker') || createdNodes[0];
+    const items = String(goal || plan.goal || worker.title).split(/[\r\n;；，、]|并且|同时|以及/)
+      .map((s) => s.trim()).filter(Boolean).slice(0, 6);
+    for (const text of items.length ? items : [worker.title]) {
+      this.bus.createRequirement({ workflow_id, node_id: worker.id, text });
+    }
     const roots = createdNodes.filter((n) => !targets.has(n.id));
     const initialRuns = [];
     const limit = this.bus.getSwitches().max_concurrent_runs.value;
@@ -382,6 +473,7 @@ export class Autopilot {
     // 1. Auto-merge ReadyToMerge autopilot runs via SerialMergeQueue
     if (
       run.status === RUN_STATUS.READY_TO_MERGE &&
+      !run.error_message && !node.meta.arena_hold_merge && !node.archived &&
       node?.meta?.autopilot &&
       !this._mergingRuns.has(run.run_id)
     ) {

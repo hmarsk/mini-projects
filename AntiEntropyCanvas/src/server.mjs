@@ -1,5 +1,6 @@
 import { listBlueprints, saveBlueprint } from './blueprints.mjs';
 import { exportReport } from './report.mjs';
+import { getArenaScorecard } from './autopilot.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
@@ -35,7 +36,25 @@ const NODE_FIELDS = {
   latest_run_id: 'string?', latest_artifact_id: 'string?',
 };
 const RESOLUTION = { status: 'approved|rejected', reason: 'string?', pin_rule: 'boolean?' };
+const REQUIREMENT_FIELDS = { workflow_id: 'string?', node_id: 'string?' };
+const ASSUMPTION_FIELDS = { workflow_id: 'string?', source_node_id: 'string?', dependent_node_ids: 'string[]?',
+  status: 'unverified|confirmed|refuted?', evidence_note: 'string?' };
 const API_ENDPOINTS = [
+  { method: 'GET', path: '/api/requirements', query: { workflow_id: 'string?' } },
+  { method: 'POST', path: '/api/requirements', body: { ...REQUIREMENT_FIELDS, text: 'string' } },
+  { method: 'PATCH', path: '/api/requirements/:id', body: { ...REQUIREMENT_FIELDS, text: 'string?',
+    status: 'pending|in_progress|verified|unverified|drifted?', evidence_run_id: 'string?', evidence_note: 'string?' } },
+  { method: 'DELETE', path: '/api/requirements/:id' },
+  { method: 'GET', path: '/api/assumptions', query: { workflow_id: 'string?' } },
+  { method: 'POST', path: '/api/assumptions', body: { ...ASSUMPTION_FIELDS, statement: 'string' } },
+  { method: 'PATCH', path: '/api/assumptions/:id', body: { ...ASSUMPTION_FIELDS, statement: 'string?' } },
+  { method: 'DELETE', path: '/api/assumptions/:id' },
+  { method: 'GET', path: '/api/edges/:id/context' },
+  { method: 'PATCH', path: '/api/edges/:id', body: { context_config: {
+    excluded_fields: '(summary|changed_files|assertions|open_risks)[]?', pinned_note: 'string <=600?', max_summary_chars: 'positive integer?' } } },
+  { method: 'POST', path: '/api/arena', body: { goal: 'string', cwd: 'Git workspace?', clis: 'string[] (min 2)', command: 'string (required for shell only)', verify_cmd: 'string?' } },
+  { method: 'GET', path: '/api/arena/:arenaId' },
+  { method: 'POST', path: '/api/arena/:arenaId/select', body: { winner_node_id: 'string', ignore_budget: 'boolean?' } },
   { method: 'GET', path: '/api/health' },
   { method: 'POST', path: '/api/auth/login', body: { token: 'string' } },
   { method: 'GET', path: '/api/schema' },
@@ -63,7 +82,7 @@ const API_ENDPOINTS = [
   { method: 'GET', path: '/api/runs/:runId/diff' },
   { method: 'POST', path: '/api/runs/:runId/input', body: { text: 'string' } },
   { method: 'POST', path: '/api/runs/:runId/cancel' },
-  { method: 'POST', path: '/api/runs/:runId/merge', body: { verify_cmd: 'string?' } },
+  { method: 'POST', path: '/api/runs/:runId/merge', body: { verify_cmd: 'string?', ignore_budget: 'boolean?' } },
   { method: 'POST', path: '/api/decisions/:id/resolve', body: RESOLUTION },
   { method: 'POST', path: '/api/proposals/:id/resolve', body: RESOLUTION },
   { method: 'POST', path: '/api/memory', body: { tier: 'pinned|distilled?', rule_text: 'string' } },
@@ -92,8 +111,9 @@ const MIME_TYPES = {
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
     let raw = '';
+    req.setEncoding('utf8');
     req.on('data', (chunk) => {
-      raw += chunk.toString('utf8');
+      raw += chunk;
       if (raw.length > 2 * 1024 * 1024) {
         reject(new Error('Request body too large'));
       }
@@ -322,7 +342,7 @@ export function createApp({
         return sendJson(res, 200, {
           name: 'AntiEntropyCanvas',
           version: PKG_VERSION,
-          schema_version: '1.2',
+          schema_version: '1.3',
           providers_config: 'cli-providers.json (override: data/cli-providers.json)',
           providers_schema: 'cli-providers.schema.json',
           available_clis: availableClis,
@@ -356,6 +376,43 @@ export function createApp({
       }
 
       // First-Principles One-Line Goal Launcher
+      const ledger = pathname.match(/^\/api\/(requirements|assumptions)(?:\/([^/]+))?$/);
+      if (ledger) {
+        const [, name, id] = ledger;
+        const reqs = name === 'requirements';
+        if (!id && method === 'GET') {
+          const filter = { workflowId: url.searchParams.get('workflow_id') };
+          return sendJson(res, 200, { [name]: reqs ? bus.listRequirements(filter) : bus.listAssumptions(filter) });
+        }
+        if (!id && method === 'POST') {
+          const body = await readJsonBody(req);
+          return sendJson(res, 201, reqs ? bus.createRequirement(body) : bus.createAssumption(body));
+        }
+        if (id && method === 'PATCH') {
+          const body = await readJsonBody(req);
+          const row = reqs ? bus.updateRequirement(id, body) : bus.updateAssumption(id, body);
+          return row ? sendJson(res, 200, row) : sendJson(res, 404, { error: 'Record not found' });
+        }
+        if (id && method === 'DELETE') {
+          const ok = reqs ? bus.deleteRequirement(id) : bus.deleteAssumption(id);
+          return ok ? sendJson(res, 200, { ok }) : sendJson(res, 404, { error: 'Record not found' });
+        }
+      }
+      if (method === 'POST' && pathname === '/api/arena') {
+        const { goal, cwd, clis, command, verify_cmd } = await readJsonBody(req);
+        return sendJson(res, 201, autopilot.launchArena({ goal, cwd, clis, command, verifyCmd: verify_cmd }));
+      }
+      const arena = pathname.match(/^\/api\/arena\/([^/]+)(\/select)?$/);
+      if (arena && !arena[2] && method === 'GET') {
+        return sendJson(res, 200, { arena_id: arena[1], scorecard: getArenaScorecard(bus, arena[1]) });
+      }
+      if (arena?.[2] && method === 'POST') {
+        const body = await readJsonBody(req);
+        const out = await autopilot.selectArenaWinner({ arenaId: arena[1], winnerNodeId: body.winner_node_id,
+          ignoreBudget: body.ignore_budget === true });
+        return sendJson(res, out.ok ? 200 : 409, out);
+      }
+
       if (method === 'POST' && pathname === '/api/launch') {
         const body = await readJsonBody(req);
         const safeCwd = assertAllowedPath(body.cwd || resolvedDefaultCwd, resolvedRoots);
@@ -420,6 +477,15 @@ export function createApp({
         return sendJson(res, 201, edge);
       }
       const edgeMatch = pathname.match(/^\/api\/edges\/([^/]+)$/);
+      const preview = pathname.match(/^\/api\/edges\/([^/]+)\/context$/);
+      if (preview && method === 'GET') {
+        const out = bus.getEdgeContextPreview(preview[1]);
+        return out ? sendJson(res, 200, out) : sendJson(res, 404, { error: 'Edge not found' });
+      }
+      if (edgeMatch && method === 'PATCH') {
+        const edge = bus.updateEdgeContext(edgeMatch[1], (await readJsonBody(req)).context_config);
+        return edge ? sendJson(res, 200, edge) : sendJson(res, 404, { error: 'Edge not found' });
+      }
       if (edgeMatch && method === 'DELETE') {
         const ok = bus.deleteEdge(edgeMatch[1]);
         return ok ? sendJson(res, 200, { ok: true }) : sendJson(res, 404, { error: 'Edge not found' });
@@ -463,7 +529,7 @@ export function createApp({
       const runMergeMatch = pathname.match(/^\/api\/runs\/([^/]+)\/merge$/);
       if (runMergeMatch && method === 'POST') {
         const body = await readJsonBody(req);
-        const out = await mergeQueue.enqueue(runMergeMatch[1], { verifyCmd: body.verify_cmd || '' });
+        const out = await mergeQueue.enqueue(runMergeMatch[1], { verifyCmd: body.verify_cmd || '', ignoreBudget: body.ignore_budget === true });
         return sendJson(res, out.ok ? 200 : 409, out);
       }
 

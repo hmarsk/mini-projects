@@ -2,6 +2,19 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [语义化版本](https://semver.org/lang/zh-CN/) 规范。
 
+## [1.3.0] - 2026-12-19
+
+### Added
+- **需求守恒清单（Requirement Conservation Map）**（`src/bus.mjs`、`src/autopilot.mjs`、`src/report.mjs`、`public/app.js`）：`launchGoal()` 自动将目标拆解为 1~6 条验收条目并与运行证据实时同步（`pending / in_progress / verified / unverified / drifted`）；支持按工作流过滤、手动增删改与进度条展示（「更多 ▾ → 守恒」），并纳入 Markdown 复盘报告。
+- **MDL 复杂度预算门禁（Complexity Budget Gate）**（`src/executor.mjs`、`src/merge-queue.mjs`、`src/bus.mjs`、`public/app.js`）：新增 `max_diff_lines`、`max_changed_files`、`forbid_new_deps` 全局豁免开关（默认不限）及节点级 `meta.budget` 覆盖；自动计算增删行数、变更文件数与 `package.json` 新增依赖，节点卡片展示复杂度芯片，超额时合入前拦截并创建 `M2` `budget` 决策支持「允许超额合入」（`ignore_budget: true`）。
+- **上下文连线透视与裁剪器（Edge Context Inspector & Pruner）**（`src/bus.mjs`、`src/adapters.mjs`、`src/executor.mjs`、`public/app.js`）：`edges` 表平滑迁移新增 `context_config_json`；点击画布任意连线即可预览过滤后的 `Artifact Envelope` 与估算 Token 数，支持排除字段、截断摘要长度与添加 `pinned_note`（≤600 字），真实作用于 `AEC_UPSTREAM_JSON` 与 `AEC_CONTEXT_FILE`。
+- **平行宇宙竞速（Best-of-N Arena）**（`src/autopilot.mjs`、`src/server.mjs`、`public/app.js`）：支持选择 2 个以上可用引擎在隔离 Git Worktree 中并行竞速（`POST /api/arena`），并排展示耗时、真验状态、增删行数、文件数与新增依赖计分卡，一键「择优合入」（`POST /api/arena/:arenaId/select`）并自动取消/归档落败方案；严守 `AEC_ALLOWED_ROOTS`、`AEC_DISABLE_SHELL` 与复杂度预算。
+- **假设卡片与证伪扩散（Assumption Ledger & Taint Propagation）**（`src/bus.mjs`、`src/report.mjs`、`public/app.js`）：支持登记假设并关联下游节点；标记为 `refuted` 时沿出边 BFS 扩散 `meta.tainted_by_assumptions` 独立污染标记（不破坏节点原状态）并创建 `M2` 决策，画布卡片弹出「假设已证伪」徽章一键定位；恢复证实或删除时自动清理。
+- **统一 `/api/schema`（`1.3`）**：新增 13 条路由定义，覆盖需求守恒、假设追踪、连线上下文裁剪与平行宇宙竞速。
+
+### Fixed
+- **JSON 请求体多字节 UTF-8 分片解码**（`src/server.mjs`）：`readJsonBody()` 启用 `req.setEncoding('utf8')`，防止中文请求体在跨 TCP 分片时被错误解码。
+
 ## [1.2.0] - 2026-12-19
 
 ### Added

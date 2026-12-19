@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { RUN_STATUS, nowIso } from './bus.mjs';
-import { buildSanitizedChildEnv, getGitRoot, runGitAsync, runShellCommandAsync } from './executor.mjs';
+import { buildSanitizedChildEnv, computeGitComplexity, getGitRoot, runGitAsync, runShellCommandAsync } from './executor.mjs';
 
 /**
  * Serialized Per-Repository Merge Queue with Isolated Staging Worktree Verification.
@@ -24,7 +24,7 @@ export class SerialMergeQueue {
     return this.localPendingCount > 0;
   }
 
-  enqueue(runId, { verifyCmd = '' } = {}) {
+  enqueue(runId, { verifyCmd = '', ignoreBudget = false, arenaId } = {}) {
     const run = this.bus.getRun(runId);
     const node = run ? this.bus.getNode(run.node_id) : null;
     const baseCwd = node?.cwd ? path.resolve(node.cwd) : this.defaultCwd;
@@ -36,7 +36,7 @@ export class SerialMergeQueue {
     this.localPendingCount++;
 
     const prev = this.chainsByRepo.get(repoKey) || Promise.resolve();
-    const task = prev.then(() => this._processMerge(runId, verifyCmd));
+    const task = prev.then(() => this._processMerge(runId, verifyCmd, ignoreBudget, arenaId));
     const release = () => {
       this.localPendingCount--;
       if (this.chainsByRepo.get(repoKey) === chain) this.chainsByRepo.delete(repoKey);
@@ -55,7 +55,7 @@ export class SerialMergeQueue {
     return dirtyLines;
   }
 
-  async _processMerge(runId, overrideVerifyCmd) {
+  async _processMerge(runId, overrideVerifyCmd, ignoreBudget, arenaId) {
     const run = this.bus.getRun(runId);
     if (!run) throw new Error(`Run not found: ${runId}`);
     if (run.status !== RUN_STATUS.READY_TO_MERGE) {
@@ -65,6 +65,9 @@ export class SerialMergeQueue {
     }
     const node = this.bus.getNode(run.node_id);
     if (!node) throw new Error(`Node not found for run ${runId}`);
+    if ((node.meta.arena_hold_merge && (!arenaId || arenaId !== node.meta.arena_id)) || node.meta.arena_outcome === 'eliminated') {
+      throw new Error('Choose the arena winner before merging');
+    }
     if (node.status === RUN_STATUS.STALE) {
       throw new Error(`Node "${node.title}" is Stale due to upstream changes; rerun before merging.`);
     }
@@ -138,12 +141,13 @@ export class SerialMergeQueue {
 
       // 3. Post-Merge Combination Verification inside staging worktree
       let postMergeVerify = autoVerify && verifyCmd && this.disableShell ? 'blocked' : 'skipped';
+      let complexity;
       const recordVerification = (headSha) => {
         const art = this.bus.getArtifactByRunId(runId);
         if (art) this.bus.saveArtifact({
           ...art,
           head_sha: headSha ?? art.head_sha,
-          assertions: { ...art.assertions, post_merge_verify: postMergeVerify },
+          assertions: { ...art.assertions, complexity: complexity ?? art.assertions.complexity, post_merge_verify: postMergeVerify },
           verified: postMergeVerify === 'passed',
         });
       };
@@ -173,6 +177,7 @@ export class SerialMergeQueue {
       }
 
       const stagedSha = await runGitAsync(stagingPath, ['rev-parse', 'HEAD']);
+      complexity = await computeGitComplexity(repoRoot, preMergeSha, stagedSha);
 
       // 4. Re-check main working tree cleanliness & HEAD before atomic fast-forward
       const dirtyAfter = await this._isMainTreeDirty(repoRoot);
@@ -196,6 +201,30 @@ export class SerialMergeQueue {
         return { ok: false, status: RUN_STATUS.READY_TO_MERGE, error: msg };
       }
 
+      const budget = this.bus.getNode(node.id)?.meta.budget || {};
+      const globals = this.bus.getSwitches();
+      const limit = (key) => budget[key] ?? globals[key].value;
+      const violations = [];
+      for (const [key, count] of [
+        ['max_diff_lines', complexity.added_lines + complexity.deleted_lines],
+        ['max_changed_files', complexity.changed_files_count],
+      ]) {
+        if (limit(key) && count > limit(key)) violations.push(`${key}: ${count} > ${limit(key)}`);
+      }
+      if (limit('forbid_new_deps') && complexity.new_deps.length) {
+        violations.push('forbid_new_deps: ' + complexity.new_deps.join(', '));
+      }
+      if (violations.length && ignoreBudget !== true) {
+        const msg = '复杂度超额 · ' + violations.join('；');
+        const art = this.bus.getArtifactByRunId(runId);
+        if (art) this.bus.saveArtifact({ ...art, assertions: { ...art.assertions, complexity } });
+        this.bus.updateRun(runId, { status: RUN_STATUS.READY_TO_MERGE, error_message: msg });
+        this.bus.supersedePendingDecisions({ runId, kind: 'budget', reason: '重新评估预算' });
+        this.bus.createDecision({ kind: 'budget', node_id: node.id, run_id: runId,
+          title: `[复杂度超额] ${node.title}`, detail: msg + '\n请精简重做或允许超额合入。' });
+        return { ok: false, status: RUN_STATUS.READY_TO_MERGE, error: msg };
+      }
+
       // Atomic fast-forward main to the staged merge commit
       await runGitAsync(repoRoot, ['merge', '--ff-only', stagedSha]);
 
@@ -212,6 +241,7 @@ export class SerialMergeQueue {
       }
 
       recordVerification(stagedSha);
+      this.bus.supersedePendingDecisions({ runId, kind: 'budget', reason: ignoreBudget === true ? '允许超额合入' : '预算通过' });
 
       this.bus.updateRun(runId, {
         status: RUN_STATUS.SETTLED,

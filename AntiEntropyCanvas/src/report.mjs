@@ -23,6 +23,14 @@ export function exportReport(bus, { workflow_id } = {}) {
       (artifact?.summary || run?.error_message || '暂无摘要').replace(/^/gm, '> '));
   }
   lines.push('', '## 变更文件', '', ...[...files].sort().map((file) => '- ' + file));
+  lines.push('', '## 需求守恒清单', '');
+  for (const r of bus.listRequirements({ workflowId: workflow_id })) {
+    lines.push(`- [${r.status}] ${r.text} · ${r.evidence_run_id || '暂无运行证据'} ${r.evidence_note}`.trim());
+  }
+  lines.push('', '## 假设与证伪追踪', '');
+  for (const a of bus.listAssumptions({ workflowId: workflow_id })) {
+    lines.push(`- [${a.status}] ${a.statement} · ${a.id} ${a.evidence_note}`.trim());
+  }
   if (!workflow_id) {
     lines.push('', '## G-3 验真记录', '');
     for (const v of bus.listVerifications(-1)) {

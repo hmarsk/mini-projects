@@ -262,6 +262,8 @@ export function buildDemoPipeline({ bus, cwd, liveRun = false }) {
 export function resetDemoWorkspace({ bus, executor, cwd, liveRun = false }) {
   executor.shutdownAll();
   bus.db.exec(`
+    DELETE FROM requirements;
+    DELETE FROM assumptions;
     DELETE FROM edges;
     DELETE FROM artifacts;
     DELETE FROM runs;

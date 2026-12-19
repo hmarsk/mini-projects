@@ -448,6 +448,14 @@ body {
   pointer-events: none;
 }
 
+.edge-hit {
+  fill: none;
+  stroke: transparent;
+  stroke-width: 14;
+  pointer-events: stroke;
+  cursor: pointer;
+}
+.edge-hit:hover { stroke: rgba(10, 132, 255, 0.14); }
 .edge-path {
   fill: none;
   stroke: rgba(142, 147, 160, 0.45);
@@ -811,6 +819,8 @@ body {
 .node-header .badge { flex: none; }
 .collision { cursor: pointer; }
 .collision:hover { border-color: var(--sys-orange); }
+.badge.taint { cursor: pointer; color: #ff819b; background: rgba(255, 45, 85, 0.18); }
+.taint:hover, #assumptions .highlight { border-color: #ff375f; }
 #ownership-detail {
   color: var(--sys-orange);
   font-size: 12px;
@@ -1070,6 +1080,17 @@ body {
   box-shadow: 0 0 0 2.5px rgba(10, 132, 255, 0.24);
 }
 .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; align-items: end; }
+label.form-row, #node-budget summary { font-size: 12px; color: var(--label-secondary); }
+#node-budget summary { cursor: pointer; margin-bottom: 10px; }
+.form-grid .form-row, .form-grid input, #arena-history { min-width: 0; }
+#pane-ledger, #pane-arena, #pane-edge { overflow-wrap: anywhere; color-scheme: dark; }
+#ledger-progress progress { display: block; width: 100%; height: 8px; margin-top: 6px; accent-color: var(--sys-green); }
+#requirements .card-item-actions, #assumptions { margin-top: 9px; }
+#requirements select { cursor: pointer; }
+#arena-form, #edge-form { margin-bottom: 18px; }
+#arena-clis { display: flex; flex-wrap: wrap; column-gap: 12px; margin-bottom: 8px; }
+#arena-scores { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+#arena-scores strong { display: block; margin-bottom: 6px; }
 .checkbox-row label {
   display: flex;
   align-items: center;

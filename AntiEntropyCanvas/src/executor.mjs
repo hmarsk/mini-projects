@@ -62,6 +62,32 @@ export async function runGitAsync(cwd, args) {
   return String(stdout || '').trim();
 }
 
+export async function computeGitComplexity(repoRoot, baseSha, targetRef) {
+  const result = { added_lines: 0, deleted_lines: 0, changed_files_count: 0, new_deps: [] };
+  if (!repoRoot || baseSha === targetRef || ![baseSha, targetRef].every((ref) => typeof ref === 'string' && ref && !ref.startsWith('-'))) return result;
+  try {
+    const stats = await runGitAsync(repoRoot, ['diff', '--numstat', baseSha, targetRef, '--']);
+    for (const line of stats.split('\n').filter(Boolean)) {
+      const [added, deleted] = line.split('\t');
+      result.added_lines += Number(added) || 0;
+      result.deleted_lines += Number(deleted) || 0;
+      result.changed_files_count++;
+    }
+    if (!stats.includes('package.json')) return result;
+    const change = await runGitAsync(repoRoot, ['diff', '--name-status', '--no-renames', baseSha, targetRef, '--', 'package.json']);
+    if (!change || change.startsWith('D')) return result;
+    const packages = async (ref) => {
+      const pkg = JSON.parse(await runGitAsync(repoRoot, ['show', ref + ':package.json']));
+      return new Set(Object.keys({ ...pkg.dependencies, ...pkg.devDependencies }));
+    };
+    const before = change.startsWith('A') ? new Set() : await packages(baseSha);
+    result.new_deps = [...await packages(targetRef)].filter((name) => !before.has(name));
+  } catch {
+    // Preserve line and file counts even when the manifest is invalid.
+  }
+  return result;
+}
+
 export async function runShellCommandAsync(cwd, cmd, timeoutMs = 60_000, env, signal) {
   const file = IS_WIN ? 'powershell.exe' : '/bin/sh';
   const args = IS_WIN ? ['-NoLogo', '-NoProfile', '-Command', cmd] : ['-lc', cmd];
@@ -490,7 +516,7 @@ export class RunExecutor extends EventEmitter {
 
     try {
       const enforceWorktree = Boolean(switches.enforce_worktree_isolation?.value ?? true);
-      const wantsWorktree = node.isolate_worktree && enforceWorktree;
+      const wantsWorktree = node.isolate_worktree && (enforceWorktree || node.meta.arena_id);
 
       let execCwd = targetCwd;
       const repoRoot = getGitRoot(targetCwd);
@@ -571,6 +597,9 @@ export class RunExecutor extends EventEmitter {
               artifact_id: u.artifact.artifact_id,
               summary: u.artifact.summary,
               changed_files: u.artifact.changed_files,
+              assertions: u.artifact.assertions,
+              open_risks: u.artifact.open_risks,
+              pinned_note: u.artifact.pinned_note,
               verified: u.artifact.verified,
             }))
           ),
@@ -671,13 +700,15 @@ export class RunExecutor extends EventEmitter {
       if (this._isCancelled(entry)) return await this._finishCancelled(entry, exitCode);
 
     if (exitCode !== 0 || errMsg) {
+      const complexity = await computeGitComplexity(execCwd, entry.baseSha, 'HEAD');
+      if (this._isCancelled(entry)) return await this._finishCancelled(entry, exitCode);
       const summary = summarizeOutput(entry.ring, exitCode);
       this.bus.saveArtifact({
         run_id: entry.runId,
         node_id: node.id,
         base_sha: entry.baseSha,
         summary,
-        assertions: { exit_code: exitCode, passed: false },
+        assertions: { exit_code: exitCode, passed: false, complexity },
         open_risks: [errMsg || `Non-zero exit code (${exitCode})`],
         raw_log_ref: path.join(this.logsDir, `${entry.runId}.log`),
         verified: false,
@@ -767,6 +798,7 @@ export class RunExecutor extends EventEmitter {
       }
     }
 
+    const complexity = await computeGitComplexity(execCwd, entry.baseSha, headSha);
     if (this._isCancelled(entry)) return await this._finishCancelled(entry, exitCode);
 
     const summary = summarizeOutput(entry.ring, exitCode);
@@ -785,6 +817,7 @@ export class RunExecutor extends EventEmitter {
       summary,
       changed_files: changedFiles,
       assertions: {
+        complexity,
         exit_code: exitCode,
         verify_gate: verifyNote,
         has_git_changes: hasGitChanges,

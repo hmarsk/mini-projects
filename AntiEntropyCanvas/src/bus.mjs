@@ -11,6 +11,9 @@ export const MAX_ARTIFACT_SUMMARY_CHARS = 3200; // ~1k tokens hard cap
 export const MAX_DISTILLED_MEMORY_CHARS = 4800; // ~1.5k tokens hard cap
 
 export const SWITCH_REGISTRY = Object.freeze({
+  max_diff_lines: { category: 'complexity', m3_verify: false },
+  max_changed_files: { category: 'complexity', m3_verify: false },
+  forbid_new_deps: { category: 'complexity', m3_verify: false },
   max_concurrent_runs: { category: 'execution', m3_verify: true, metric: 'conflict_rate' },
   enforce_worktree_isolation: { category: 'isolation', m3_verify: true, metric: 'git_failure_rate' },
   auto_verify_on_merge: { category: 'verification', m3_verify: true, metric: 'settled_rate' },
@@ -87,6 +90,16 @@ function validateOwnership(paths) {
   }
 }
 
+function validateBudget(budget = {}) {
+  if (!budget || typeof budget !== 'object' || Array.isArray(budget)) throw new Error('Invalid budget');
+  for (const [key, value] of Object.entries(budget)) {
+    if (SWITCH_REGISTRY[key]?.category !== 'complexity' ||
+        (key === 'forbid_new_deps' ? typeof value !== 'boolean' : !Number.isSafeInteger(value) || value < 0)) {
+      throw new Error(`Invalid budget: ${key}`);
+    }
+  }
+}
+
 /**
  * Star-Topology Single Source of Truth Bus G.
  * Enforces single-writer serialization via synchronous DatabaseSync (WAL mode)
@@ -135,7 +148,21 @@ export class StrategyBusG extends EventEmitter {
         updated_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS requirements (
+        id TEXT PRIMARY KEY, workflow_id TEXT, text TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','in_progress','verified','unverified','drifted')),
+        node_id TEXT, evidence_run_id TEXT, evidence_note TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS assumptions (
+        id TEXT PRIMARY KEY, workflow_id TEXT, statement TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'unverified' CHECK(status IN ('unverified','confirmed','refuted')),
+        source_node_id TEXT, dependent_node_ids_json TEXT NOT NULL DEFAULT '[]',
+        evidence_note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS edges (
+        context_config_json TEXT NOT NULL DEFAULT '{}',
         id TEXT PRIMARY KEY,
         source_id TEXT NOT NULL,
         target_id TEXT NOT NULL,
@@ -263,6 +290,8 @@ export class StrategyBusG extends EventEmitter {
       );
     `);
 
+    try { this.db.exec("ALTER TABLE edges ADD COLUMN context_config_json TEXT NOT NULL DEFAULT '{}'"); } catch {}
+
     const setMeta = this.db.prepare(
       'INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)'
     );
@@ -270,6 +299,9 @@ export class StrategyBusG extends EventEmitter {
 
     // Default outer-loop switches (Knob defaults)
     const defaults = [
+      ['max_diff_lines', 0, '最大增删行数，0 表示不限'],
+      ['max_changed_files', 0, '最大变更文件数，0 表示不限'],
+      ['forbid_new_deps', false, '禁止新增依赖'],
       ['run_timeout_seconds', 600, '运行超时秒数，0 表示禁用'],
       ['max_concurrent_runs', 3, '内循环最大并发 CLI 数量'],
       ['enforce_worktree_isolation', true, 'Git 仓库节点默认开启 Worktree 隔离'],
@@ -311,6 +343,7 @@ export class StrategyBusG extends EventEmitter {
   setSwitch(key, value, { source = 'manual', proposalId = null, recordHistory = true } = {}) {
     const k = String(key || '').trim();
     if (!k) throw new Error('Switch key is required');
+    if (SWITCH_REGISTRY[k]?.category === 'complexity') validateBudget({ [k]: value });
     if (k === 'webhook_url' && value !== '' && !isSafeWebhookUrl(value)) {
       throw new Error('webhook_url 必须是安全的 HTTP(S) 地址，默认禁止私网和本机地址，可用空字符串清空');
     }
@@ -390,6 +423,7 @@ export class StrategyBusG extends EventEmitter {
 
   // ---------- Nodes ----------
   createNode(input) {
+    validateBudget(input.meta?.budget);
     validateOwnership(input.meta?.owned_paths);
     const id = input.id || genId('node');
     const ts = nowIso();
@@ -514,6 +548,7 @@ export class StrategyBusG extends EventEmitter {
       }
     }
     if (patch.meta !== undefined) {
+      validateBudget(patch.meta?.budget);
       validateOwnership(patch.meta?.owned_paths);
       sets.push('meta_json = ?');
       params.push(JSON.stringify({ ...existing.meta, ...patch.meta }));
@@ -581,7 +616,7 @@ export class StrategyBusG extends EventEmitter {
          VALUES (?, ?, ?, ?, ?, ?)`
       )
       .run(id, sourceId, targetId, artifactId, label, ts);
-    const edge = this.db.prepare('SELECT * FROM edges WHERE id = ?').get(id);
+    const edge = this._getEdge(id);
     this._emitChange('edge.created', edge);
     return edge;
   }
@@ -627,7 +662,53 @@ export class StrategyBusG extends EventEmitter {
   }
 
   listEdges() {
-    return this.db.prepare('SELECT * FROM edges ORDER BY created_at ASC').all();
+    return this.db.prepare('SELECT * FROM edges ORDER BY created_at ASC').all()
+      .map((e) => ({ ...e, context_config: JSON.parse(e.context_config_json) }));
+  }
+
+  _getEdge(id) {
+    const edge = this.db.prepare('SELECT * FROM edges WHERE id=?').get(id);
+    return edge && { ...edge, context_config: JSON.parse(edge.context_config_json) };
+  }
+
+  updateEdgeContext(id, config) {
+    if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('Invalid context_config');
+    const { excluded_fields = [], pinned_note = '', max_summary_chars } = config;
+    if (!Array.isArray(excluded_fields) ||
+        excluded_fields.some((f) => !['summary', 'changed_files', 'assertions', 'open_risks'].includes(f)) ||
+        typeof pinned_note !== 'string' || pinned_note.length > 600 ||
+        (max_summary_chars !== undefined && (!Number.isSafeInteger(max_summary_chars) || max_summary_chars <= 0))) {
+      throw new Error('Invalid context_config');
+    }
+    const json = JSON.stringify({ excluded_fields, pinned_note, max_summary_chars });
+    if (!this.db.prepare('UPDATE edges SET context_config_json=? WHERE id=?').run(json, id).changes) return null;
+    const edge = this._getEdge(id);
+    this._emitChange('edge.updated', edge);
+    return edge;
+  }
+
+  _filteredArtifact(src, config) {
+    const art = src?.latest_artifact_id && this.getArtifact(src.latest_artifact_id);
+    if (!art && !config.pinned_note) return null;
+    const filtered = art || {};
+    delete filtered.raw_log_ref;
+    if (config.max_summary_chars && art) filtered.summary = art.summary.slice(0, config.max_summary_chars);
+    for (const key of config.excluded_fields || []) delete filtered[key];
+    if (config.pinned_note) filtered.pinned_note = config.pinned_note;
+    return filtered;
+  }
+
+  getEdgeContextPreview(id) {
+    const edge = this._getEdge(id);
+    if (!edge) return null;
+    const src = this.getNode(edge.source_id);
+    const filtered = this._filteredArtifact(src, edge.context_config);
+    return {
+      edge, source_title: src?.title, target_title: this.getNode(edge.target_id)?.title,
+      context_config: edge.context_config, filtered_artifact: filtered,
+      estimated_tokens: filtered ? Math.ceil(JSON.stringify(filtered).length / 3.2) : 0,
+      g4_rules: this.listMemoryRules(),
+    };
   }
 
   deleteEdge(id) {
@@ -640,12 +721,12 @@ export class StrategyBusG extends EventEmitter {
   }
 
   getUpstreamArtifacts(nodeId) {
-    const edges = this.db.prepare('SELECT source_id FROM edges WHERE target_id = ?').all(nodeId);
+    const edges = this.db.prepare('SELECT source_id, context_config_json FROM edges WHERE target_id = ?').all(nodeId);
     const results = [];
     for (const e of edges) {
       const src = this.getNode(e.source_id);
-      if (!src || !src.latest_artifact_id) continue;
-      const art = this.getArtifact(src.latest_artifact_id);
+      if (!src) continue;
+      const art = this._filteredArtifact(src, JSON.parse(e.context_config_json));
       if (art) {
         results.push({ source_node_id: src.id, source_title: src.title, artifact: art });
       }
@@ -758,6 +839,7 @@ export class StrategyBusG extends EventEmitter {
       );
     const run = this.getRun(runId);
     this.updateNode(input.node_id, { latest_run_id: runId, status: run.status });
+    this.syncRequirementsForRun(run);
     this._emitChange('run.created', run);
     return run;
   }
@@ -817,10 +899,131 @@ export class StrategyBusG extends EventEmitter {
     const updated = this.getRun(runId);
     if (patch.status !== undefined && this.getNode(existing.node_id)?.latest_run_id === runId) {
       this.updateNode(existing.node_id, { status: patch.status });
+      this.syncRequirementsForRun(updated);
     }
     const leaseOnly = sets.length === 1 && patch.lease_expires_at !== undefined;
     this._emitChange('run.updated', leaseOnly ? { ...updated, lease_only: true } : updated);
     return updated;
+  }
+
+  listRequirements({ workflowId } = {}) {
+    return this.db.prepare('SELECT * FROM requirements WHERE ? IS NULL OR workflow_id = ? ORDER BY rowid')
+      .all(workflowId || null, workflowId || null);
+  }
+
+  createRequirement({ workflow_id = null, text, node_id = null }) {
+    if (typeof text !== 'string' || !text.trim()) throw new Error('Requirement text required');
+    const ts = nowIso();
+    const row = this.db.prepare('INSERT INTO requirements (id,workflow_id,text,node_id,created_at,updated_at) VALUES (?,?,?,?,?,?) RETURNING *')
+      .get(genId('req'), workflow_id, text.trim(), node_id, ts, ts);
+    this._emitChange('requirement.created', row);
+    return row;
+  }
+
+  updateRequirement(id, patch) {
+    const old = this.db.prepare('SELECT * FROM requirements WHERE id = ?').get(id);
+    if (!old) return null;
+    const r = { ...old, ...patch };
+    if (typeof r.text !== 'string' || !r.text.trim()) throw new Error('Requirement text required');
+    const row = this.db.prepare(`UPDATE requirements SET workflow_id=?, text=?, status=?, node_id=?,
+      evidence_run_id=?, evidence_note=?, updated_at=? WHERE id=? RETURNING *`)
+      .get(r.workflow_id, r.text.trim(), r.status, r.node_id, r.evidence_run_id, r.evidence_note, nowIso(), id);
+    this._emitChange('requirement.updated', row);
+    return row;
+  }
+
+  deleteRequirement(id) {
+    if (!this.db.prepare('DELETE FROM requirements WHERE id=?').run(id).changes) return false;
+    this._emitChange('requirement.deleted', { id });
+    return true;
+  }
+
+  syncRequirementsForRun(run) {
+    let status;
+    if (['Provisioning', 'Running', 'Verifying', 'Merging'].includes(run.status)) status = 'in_progress';
+    else if (run.status === RUN_STATUS.SETTLED) {
+      status = this.getArtifactByRunId(run.run_id)?.verified === true ? 'verified' : 'unverified';
+    } else if (['Failed', 'Conflict'].includes(run.status)) status = 'drifted';
+    else return;
+    const workflow = this.getNode(run.node_id)?.meta.workflow_id;
+    const rows = this.db.prepare(`UPDATE requirements SET status=?, evidence_run_id=?, updated_at=?
+      WHERE node_id=? OR (node_id IS NULL AND workflow_id=?) RETURNING *`)
+      .all(status, run.run_id, nowIso(), run.node_id, typeof workflow === 'string' ? workflow : null);
+    for (const row of rows) this._emitChange('requirement.updated', row);
+  }
+
+  _hydrateAssumption({ dependent_node_ids_json, ...row }) {
+    return { ...row, dependent_node_ids: JSON.parse(dependent_node_ids_json) };
+  }
+
+  listAssumptions({ workflowId } = {}) {
+    return this.db.prepare('SELECT * FROM assumptions WHERE ? IS NULL OR workflow_id = ? ORDER BY rowid')
+      .all(workflowId || null, workflowId || null).map((row) => this._hydrateAssumption(row));
+  }
+
+  createAssumption(input) {
+    return this._saveAssumption(genId('asm'), input, null);
+  }
+
+  updateAssumption(id, patch) {
+    const row = this.db.prepare('SELECT * FROM assumptions WHERE id=?').get(id);
+    return row ? this._saveAssumption(id, patch, this._hydrateAssumption(row)) : null;
+  }
+
+  _saveAssumption(id, patch, old) {
+    const ts = nowIso();
+    const { workflow_id = null, statement, status = 'unverified', source_node_id = null,
+      dependent_node_ids = [], evidence_note = '' } = { ...old, ...patch };
+    if (typeof statement !== 'string' || !statement.trim()) throw new Error('Assumption statement required');
+    if (!Array.isArray(dependent_node_ids) || dependent_node_ids.some((v) => typeof v !== 'string' || !v)) {
+      throw new Error('Invalid dependent_node_ids');
+    }
+    const row = this.db.prepare(`INSERT OR REPLACE INTO assumptions
+      (id,workflow_id,statement,status,source_node_id,dependent_node_ids_json,evidence_note,created_at,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?) RETURNING *`)
+      .get(id, workflow_id, statement.trim(), status, source_node_id, JSON.stringify([...new Set(dependent_node_ids)]),
+        evidence_note, old?.created_at || ts, ts);
+    const card = this._hydrateAssumption(row);
+    if (old?.status === 'refuted' || status === 'refuted') {
+      this._syncTaint(id, status === 'refuted' ? card : null, old?.status !== 'refuted');
+    }
+    this._emitChange(old ? 'assumption.updated' : 'assumption.created', card);
+    return card;
+  }
+
+  deleteAssumption(id) {
+    if (!this.db.prepare('DELETE FROM assumptions WHERE id=?').run(id).changes) return false;
+    this._syncTaint(id, null);
+    this._emitChange('assumption.deleted', { id });
+    return true;
+  }
+
+  _syncTaint(id, card, notify) {
+    const affected = new Set();
+    if (card) {
+      const children = new Map();
+      for (const { source_id, target_id } of this.listEdges()) {
+        if (!children.has(source_id)) children.set(source_id, []);
+        children.get(source_id).push(target_id);
+      }
+      const roots = card.dependent_node_ids.length ? card.dependent_node_ids : children.get(card.source_node_id) || [];
+      for (const root of roots) affected.add(root);
+      for (const nodeId of affected) {
+        for (const child of children.get(nodeId) || []) affected.add(child);
+      }
+    }
+    const titles = [];
+    for (const node of this.listNodes({ includeArchived: true })) {
+      const active = !node.archived && affected.has(node.id);
+      if (active) titles.push(node.title);
+      const ids = Array.isArray(node.meta.tainted_by_assumptions) ? node.meta.tainted_by_assumptions : [];
+      if (ids.includes(id) === active) continue;
+      this.updateNode(node.id, { meta: { tainted_by_assumptions: active ? [...ids, id] : ids.filter((v) => v !== id) } });
+    }
+    if (card && notify) this.createDecision({
+      kind: 'interrupt', node_id: card.source_node_id, title: `假设已证伪，影响 ${titles.length} 个节点`,
+      detail: `${id} · ${card.statement}\n${titles.join('、')}`,
+    });
   }
 
   // ---------- Artifacts ----------
@@ -1532,6 +1735,8 @@ export class StrategyBusG extends EventEmitter {
         ) ORDER BY created_at DESC
       `).all().map((row) => this._hydrateArtifact(row)),
       decisions: this.listDecisions(),
+      requirements: this.listRequirements(),
+      assumptions: this.listAssumptions(),
       proposals: this.listProposals(),
       switch_history: this.listSwitchHistory(null, 30),
       verifications: this.listVerifications(30),

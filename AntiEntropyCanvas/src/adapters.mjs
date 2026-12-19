@@ -227,15 +227,17 @@ export function buildCompactContext({ node, upstreamArtifacts, memoryRules }) {
   if (upstreamArtifacts.length > 0) {
     const blocks = upstreamArtifacts.map(({ source_title, artifact }) => {
       const files =
-        artifact.changed_files.length > 0
+        artifact.changed_files?.length > 0
           ? `Changed files: ${artifact.changed_files.join(', ')}`
-          : 'Changed files: (none)';
+          : artifact.changed_files ? 'Changed files: (none)' : '';
       const risks =
-        artifact.open_risks.length > 0
+        artifact.open_risks?.length > 0
           ? `Open risks: ${artifact.open_risks.join('; ')}`
           : '';
       return [
-        `### Upstream [${source_title}] (${artifact.artifact_id}, verified=${artifact.verified})`,
+        `### Upstream [${source_title}]` + (artifact.artifact_id ? ` (${artifact.artifact_id}, verified=${artifact.verified})` : ''),
+        artifact.pinned_note && `Pinned note: ${artifact.pinned_note}`,
+        artifact.assertions && `Assertions: ${JSON.stringify(artifact.assertions)}`,
         artifact.summary,
         files,
         risks,

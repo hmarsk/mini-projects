@@ -9,6 +9,10 @@ const canvasState = (boardId = '') => ({
   runs: [],
   artifacts: [],
   decisions: [],
+  requirements: [],
+  assumptions: [],
+  edgeId: null,
+  scoreSeq: 0,
   proposals: [],
   switch_history: [],
   verifications: [],
@@ -103,7 +107,7 @@ async function api(path, opts = {}, boardId = state.boardId) {
     $('#auth-overlay')?.classList.remove('hidden');
   }
   if (res.status === 403 && path === '/api/boards' && !opts.method) return { boards: [] };
-  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status}`), { status: res.status });
   return data;
 }
 
@@ -134,13 +138,19 @@ function applyTransform() {
 }
 
 function openDrawer(pane) {
+  $('#more-menu').classList.add('hidden');
   state.activeDrawer = pane;
   const drawer = $('#drawer');
   drawer.classList.remove('hidden');
   document.querySelectorAll('.drawer-pane').forEach((el) => el.classList.add('hidden'));
   $(`#pane-${pane}`).classList.remove('hidden');
-  const titles = { inspector: '节点详情', inbox: '待处理', rules: '团队约定与自愈', blueprints: '工作流模板' };
+  const titles = { inspector: '节点详情', inbox: '待处理', rules: '团队约定与自愈', blueprints: '工作流模板',
+    ledger: '守恒', edge: '连线上下文', arena: '平行宇宙竞速' };
+  if (pane === 'ledger') renderLedger();
   if (pane === 'rules') {
+    const fields = $('#switch-form').elements;
+    for (const key of budgetLimits) fields[key].value = state.switches[key]?.value ?? 0;
+    fields.forbid_new_deps.checked = !!state.switches.forbid_new_deps?.value;
     $('#run-timeout').value = state.switches.run_timeout_seconds?.value ?? 600;
     $('#webhook-url').value = state.switches.webhook_url?.value || '';
     $('#webhook-row').classList.toggle('hidden', !state.boardId);
@@ -503,6 +513,10 @@ function renderEdges() {
     const isVerified = Boolean(art?.verified);
     path.setAttribute('class', `edge-path ${isVerified ? 'verified' : ''}${dimCls}`);
     svg.appendChild(path);
+    const hit = path.cloneNode();
+    hit.setAttribute('class', 'edge-hit');
+    hit.onclick = () => showEdge(edge.id).catch(reportError);
+    svg.appendChild(hit);
 
     // Active-Frontier Flow: only animate kinetic stream & glowing orb on active wave edges
     const activeStatuses = ['Queued', 'Provisioning', 'Running', 'Verifying', 'Merging'];
@@ -565,7 +579,10 @@ function renderNodes() {
     const sig = `${node.title}|${node.status}|${node.cli_type}|${node.isolate_worktree}|${art?.artifact_id || ''}|${art?.summary?.length || 0}|${art?.changed_files?.length || 0}|${run?.run_id || ''}|${node.meta?.member_ids?.length || 0}`;
 
     const collision = state.conflicts.get(node.id);
-    const cardSig = JSON.stringify([sig, collision, run?.finished_at]);
+    const stats = art?.assertions?.complexity;
+    const taints = node.meta?.tainted_by_assumptions || [];
+    const statements = taints.map((id) => state.assumptions.find((a) => a.id === id)?.statement || id);
+    const cardSig = JSON.stringify([sig, collision, run?.finished_at, stats, taints, statements, node.meta?.arena_hold_merge]);
     let rec = state.nodeDomMap.get(node.id);
     if (rec && rec.sig === cardSig) {
       // Fast path: incremental patch of classes & coordinates without rebuilding inner DOM
@@ -589,6 +606,17 @@ function renderNodes() {
       <span class="badge ${statusBadgeClass(node.status)}">${escapeHtml(STATUS_LABELS[node.status] || node.status)}</span>
     `;
 
+    if (taints.length) {
+      const badge = makeBtn('假设已证伪', 'badge danger taint', () => {
+        openDrawer('ledger');
+        const target = document.querySelector('[data-assumption="' + CSS.escape(taints[0]) + '"]');
+        target?.classList.add('highlight');
+        target?.scrollIntoView({ block: 'center' });
+      });
+      badge.title = statements.join('\n');
+      badge.onmousedown = (ev) => ev.stopPropagation();
+      header.append(badge);
+    }
     if (collision) {
       const badge = makeBtn('写域碰撞', 'badge warn collision', () => {
         selectNode(node.id, false, true);
@@ -693,7 +721,9 @@ function renderNodes() {
         );
       }
 
-      if (node.status === 'ReadyToMerge' && run) {
+      if (node.status === 'ReadyToMerge' && node.meta?.arena_hold_merge) {
+        actions.append(makeBtn('查看竞速', 'btn sm accent', () => openArena(node.meta.arena_id)));
+      } else if (node.status === 'ReadyToMerge' && run) {
         actions.appendChild(
           makeBtn('合入主干', 'btn sm accent', () => {
             api(`/api/runs/${run.run_id}/merge`, { method: 'POST', body: {} })
@@ -732,6 +762,19 @@ function renderNodes() {
     }
 
     footer.appendChild(actions);
+    if (stats && (stats.added_lines || stats.deleted_lines || stats.changed_files_count || stats.new_deps?.length)) {
+      const chip = document.createElement('span');
+      chip.className = 'badge muted mono';
+      chip.textContent = diffLabel(stats);
+      footer.append(chip);
+      if (stats.new_deps?.length) {
+        const deps = document.createElement('span');
+        deps.className = 'badge warn';
+        deps.textContent = '+' + stats.new_deps.length + ' dep';
+        deps.title = stats.new_deps.join('、');
+        footer.append(deps);
+      }
+    }
     if (run) {
       const time = document.createElement('span');
       time.className = 'run-duration mono tabular';
@@ -747,6 +790,7 @@ function renderNodes() {
     state.nodeDomMap.set(node.id, { el: card, sig: cardSig });
   }
 
+  if (state.activeDrawer === 'ledger') renderLedger();
   const scope = selectedWorkflowId() ? '选中节点所属工作流' : '当前画布';
   $('#btn-report').textContent = '导出' + scope + '复盘报告 (.md)';
   $('#blueprint-save').previousElementSibling.textContent = '将' + scope + '保存为模板';
@@ -773,6 +817,13 @@ function renderInspector() {
   form.elements.isolate_worktree.checked = Boolean(node.isolate_worktree);
   form.elements.cwd.value = node.cwd || '';
   const paths = form.elements.owned_paths;
+  const budget = node.meta?.budget || {};
+  const details = $('#node-budget');
+  const savedBudget = JSON.stringify([node.id, budget]);
+  if (details.dataset.saved !== savedBudget) {
+    for (const key of [...budgetLimits, 'forbid_new_deps']) form.elements[key].value = budget[key] ?? '';
+    details.dataset.saved = savedBudget;
+  }
   const savedPaths = (node.meta?.owned_paths || []).join(', ');
   if (paths.dataset.node !== node.id || paths.dataset.saved !== savedPaths) {
     paths.value = savedPaths;
@@ -1005,7 +1056,17 @@ function renderInbox() {
     if (dec.node_id) {
       actions.appendChild(makeBtn('定位', 'btn sm', () => focusOnNode(dec.node_id)));
     }
-    actions.appendChild(
+    if (dec.kind === 'budget' && dec.run_id) {
+      const arena = state.nodeMap.get(dec.node_id)?.meta?.arena_id;
+      actions.append(makeBtn(arena ? '允许超额并择优合入' : '允许超额合入', 'btn sm primary', async () => {
+        try {
+          if (arena) return await selectWinner(arena, dec.node_id, true);
+          await api('/api/runs/' + encodeURIComponent(dec.run_id) + '/merge', { method: 'POST', body: { ignore_budget: true } });
+          await refreshSnapshot();
+          showToast('已允许超额并合入');
+        } catch (err) { reportError(err); }
+      }));
+    } else actions.appendChild(
       makeBtn('同意', 'btn sm primary', async () => {
         await api(`/api/decisions/${dec.id}/resolve`, { method: 'POST', body: { status: 'approved' } });
         if (dec.kind === 'merge' && dec.run_id) {
@@ -1255,6 +1316,7 @@ function renderPulseOverlay() {
 }
 
 function renderAll() {
+  if (state.activeDrawer === 'arena') renderArena().catch(reportError);
   renderCliPills();
   renderNodes();
   renderEdges();
@@ -1402,7 +1464,248 @@ function notifyChanges(snap) {
   })) new Notification('Autopilot 全部完成', { body: `${tasks.length} 个节点已完成` });
 }
 
+const requirementLabels = { pending: '待处理', in_progress: '进行中', verified: '已验证', unverified: '未验证', drifted: '已偏离' };
+const assumptionLabels = { unverified: '未验证', confirmed: '已证实', refuted: '已证伪' };
+const tones = { verified: 'ok', confirmed: 'ok', unverified: 'warn', drifted: 'danger', refuted: 'danger', in_progress: 'running', pending: 'muted' };
+
+async function updateLedger(path, method, body, form) {
+  await api(path, { method, body });
+  form?.reset();
+  await refreshSnapshot();
+}
+
+function renderLedger() {
+  const workflow = selectedWorkflowId();
+  const rows = state.requirements.filter((r) => !workflow || r.workflow_id === workflow);
+  const count = rows.filter((r) => r.status === 'verified').length;
+  const progress = $('#ledger-progress');
+  progress.textContent = (workflow || '全画布') + ' · 已验证 ' + count + '/' + rows.length;
+  const bar = document.createElement('progress');
+  bar.max = rows.length || 1;
+  bar.value = count;
+  progress.append(bar);
+
+  const link = $('#assumption-form').elements.link;
+  const ids = [...state.selectedIds].filter((id) => state.nodeMap.has(id));
+  link.disabled = !ids.length;
+  if (link.dataset.ids !== JSON.stringify(ids)) link.checked = false;
+  link.dataset.ids = JSON.stringify(ids);
+  const title = (id) => state.nodeMap.get(id)?.title || id || '无';
+  $('#dependent-label').textContent = ids.length ? '关联下游 · ' + ids.map(title).join('、') : '选中节点后可关联下游';
+
+  for (const [kind, items] of [['requirements', rows], ['assumptions', state.assumptions]]) {
+    const list = $('#' + kind);
+    list.replaceChildren();
+    for (const row of items) {
+      const path = '/api/' + kind + '/' + encodeURIComponent(row.id);
+      const card = document.createElement('div');
+      card.className = 'card-item';
+      const actions = document.createElement('div');
+      actions.className = 'card-item-actions';
+      const patch = (status) => updateLedger(path, 'PATCH', { status }).catch((err) => {
+        reportError(err);
+        renderLedger();
+      });
+      if (kind === 'requirements') {
+        card.textContent = row.text;
+        const select = document.createElement('select');
+        select.className = 'badge ' + tones[row.status];
+        select.setAttribute('aria-label', '需求状态');
+        for (const [value, label] of Object.entries(requirementLabels)) select.add(new Option(label, value));
+        select.value = row.status;
+        select.onchange = () => patch(select.value);
+        actions.append(select);
+      } else {
+        card.dataset.assumption = row.id;
+        card.innerHTML = `<div class="card-item-head"><strong>${escapeHtml(row.statement)}</strong>
+          <span class="badge ${escapeHtml(tones[row.status])}">${escapeHtml(assumptionLabels[row.status])}</span></div>
+          <div class="card-item-body">来源 · ${escapeHtml(title(row.source_node_id))}<br>下游 · ${escapeHtml(row.dependent_node_ids.map(title).join('、') || '无')}</div>`;
+        for (const status of ['confirmed', 'refuted']) {
+          if (row.status !== status) actions.append(makeBtn(assumptionLabels[status], 'btn sm', () => patch(status)));
+        }
+      }
+      actions.append(makeBtn('删除', 'btn sm danger', () => updateLedger(path, 'DELETE').catch(reportError)));
+      card.append(actions);
+      list.append(card);
+    }
+  }
+}
+
+async function showEdge(id) {
+  openDrawer('edge');
+  state.edgeId = id;
+  const form = $('#edge-form');
+  form.hidden = true;
+  $('#edge-title').textContent = '读取连线上下文…';
+  $('#edge-stats').textContent = $('#edge-preview').textContent = '';
+  const data = await api('/api/edges/' + encodeURIComponent(id) + '/context');
+  if (state.edgeId !== id || state.activeDrawer !== 'edge') return;
+  $('#edge-title').textContent = data.source_title + ' → ' + data.target_title;
+  $('#edge-stats').textContent = '约 ' + data.estimated_tokens + ' tokens · G-4 规矩 ' + data.g4_rules.length + ' 条';
+  $('#edge-preview').textContent = JSON.stringify(data.filtered_artifact, null, 2) ?? '暂无产出';
+  const config = data.context_config;
+  for (const box of form.elements.exclude) box.checked = !!config.excluded_fields?.includes(box.value);
+  form.elements.max_summary_chars.value = config.max_summary_chars ?? '';
+  form.elements.pinned_note.value = config.pinned_note || '';
+  form.hidden = false;
+}
+
+function updateArenaInputs() {
+  const form = $('#arena-form');
+  const clis = new FormData(form).getAll('clis');
+  const shell = clis.includes('shell');
+  $('#arena-shell').classList.toggle('hidden', !shell);
+  form.elements.command.required = shell;
+  form.querySelector('button').disabled = clis.length < 2;
+}
+
+function openArena(id) {
+  openDrawer('arena');
+  const list = $('#arena-clis');
+  const checked = new FormData($('#arena-form')).getAll('clis');
+  list.replaceChildren();
+  for (const cli of Object.values(state.available_clis)) {
+    if (!cli.available) continue;
+    const label = document.createElement('label');
+    label.textContent = cli.label;
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.name = 'clis';
+    box.value = cli.id;
+    box.checked = checked.includes(cli.id);
+    label.prepend(box);
+    list.append(label);
+  }
+  updateArenaInputs();
+  renderArena(id).catch(reportError);
+}
+
+async function renderArena(id = $('#arena-history').value) {
+  const history = $('#arena-history');
+  const scores = $('#arena-scores');
+  const arenas = new Map();
+  for (const node of state.nodes) {
+    if (node.meta?.arena_id) arenas.set(node.meta.arena_id, node.prompt);
+  }
+  history.replaceChildren();
+  for (const [key, goal] of arenas) history.add(new Option(goal + ' · ' + key, key));
+  if (arenas.has(id)) history.value = id;
+  else history.selectedIndex = arenas.size - 1;
+  id = history.value;
+  history.disabled = !id;
+  const seq = ++state.scoreSeq;
+  if (scores.dataset.id !== id) {
+    scores.dataset.id = id;
+    scores.textContent = id ? '读取计分卡…' : '暂无竞速记录';
+  }
+  if (!id) return;
+  const { scorecard } = await api('/api/arena/' + encodeURIComponent(id));
+  if (seq !== state.scoreSeq || state.activeDrawer !== 'arena') return;
+  const decided = scorecard.some((s) => s.arena_outcome === 'winner');
+  scores.replaceChildren();
+  for (const s of scorecard) {
+    const card = document.createElement('div');
+    card.className = 'card-item';
+    const outcome = { winner: '胜出 · ', eliminated: '淘汰 · ' }[s.arena_outcome] || '';
+    card.innerHTML = `<strong>${escapeHtml(s.cli_type)}</strong>
+      <div class="card-item-body">${escapeHtml(outcome + (STATUS_LABELS[s.status] || s.status))}<br>${escapeHtml(duration(s.duration_ms))} · ${s.verified ? '已真验' : '未真验'}
+      <br>${escapeHtml(diffLabel(s))}<br>新增依赖 · ${escapeHtml(s.new_deps.join('、') || '无')}</div>`;
+    if (!decided && ['ReadyToMerge', 'Settled'].includes(s.status)) {
+      card.append(makeBtn('择优合入', 'btn sm primary', () => selectWinner(id, s.node_id).catch(reportError)));
+    }
+    scores.append(card);
+  }
+}
+
+async function selectWinner(id, winner_node_id, override = false) {
+  const path = '/api/arena/' + encodeURIComponent(id) + '/select';
+  const select = (ignore_budget) => api(path, { method: 'POST', body: { winner_node_id, ignore_budget } });
+  try {
+    await select(override);
+  } catch (err) {
+    if (override || err.status !== 409 || !err.message.startsWith('复杂度超额')) throw err;
+    if (!confirm(err.message + '\n仍要允许超额合入此方案并淘汰其他方案吗？')) return;
+    await select(true);
+  }
+  await refreshSnapshot();
+  showToast('已择优合入');
+}
+
+function diffLabel(stats) {
+  return '+' + stats.added_lines + '/-' + stats.deleted_lines + ' · ' + stats.changed_files_count + 'f';
+}
+
+const budgetLimits = ['max_diff_lines', 'max_changed_files'];
+
+function readBudget(fields) {
+  const budget = {};
+  for (const key of budgetLimits) {
+    if (fields[key].value !== '') budget[key] = fields[key].valueAsNumber;
+  }
+  const deps = fields.forbid_new_deps;
+  if (deps.type === 'checkbox') budget.forbid_new_deps = deps.checked;
+  else if (deps.value) budget.forbid_new_deps = deps.value === 'true';
+  return budget;
+}
+
 function bindEvents() {
+  $('#btn-ledger').onclick = () => openDrawer('ledger');
+  $('#btn-arena').onclick = () => openArena();
+  $('#requirement-form').onsubmit = (ev) => {
+    ev.preventDefault();
+    const form = ev.target;
+    updateLedger('/api/requirements', 'POST', {
+      text: form.elements.text.value.trim(), workflow_id: selectedWorkflowId(),
+    }, form).catch(reportError);
+  };
+  $('#assumption-form').onsubmit = (ev) => {
+    ev.preventDefault();
+    const f = ev.target.elements;
+    updateLedger('/api/assumptions', 'POST', {
+      statement: f.statement.value.trim(), workflow_id: selectedWorkflowId(),
+      dependent_node_ids: f.link.checked ? [...state.selectedIds] : [],
+    }, ev.target).catch(reportError);
+  };
+  $('#edge-form').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const id = state.edgeId;
+    const data = new FormData(ev.target);
+    const context_config = {
+      excluded_fields: data.getAll('exclude'),
+      max_summary_chars: Number(data.get('max_summary_chars')) || undefined,
+      pinned_note: data.get('pinned_note'),
+    };
+    try {
+      await api('/api/edges/' + encodeURIComponent(id), { method: 'PATCH', body: { context_config } });
+      if (state.activeDrawer === 'edge' && state.edgeId === id) await showEdge(id);
+      showToast('裁剪规则已保存');
+    } catch (err) { reportError(err); }
+  };
+  $('#arena-clis').onchange = updateArenaInputs;
+  $('#arena-history').onchange = () => renderArena().catch(reportError);
+  $('#arena-form').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const form = ev.target;
+    const data = new FormData(form);
+    const clis = data.getAll('clis');
+    if (clis.length < 2) return;
+    const body = {
+      clis, goal: data.get('goal').trim(), verify_cmd: data.get('verify_cmd').trim(),
+      command: clis.includes('shell') ? data.get('command').trim() : '',
+      cwd: $('#launch-cwd').value.trim(),
+    };
+    const button = form.querySelector('button');
+    button.disabled = true;
+    try {
+      const { arena_id } = await api('/api/arena', { method: 'POST', body });
+      form.reset();
+      await refreshSnapshot();
+      if (state.activeDrawer === 'arena') await renderArena(arena_id);
+      showToast('竞速已开始');
+    } catch (err) { reportError(err); }
+    finally { updateArenaInputs(); }
+  };
+
   const viewport = $('#viewport');
 
   $('#btn-blueprints').onclick = () => {
@@ -1434,7 +1737,7 @@ function bindEvents() {
   };
   $('#switch-form').onsubmit = async (ev) => {
     ev.preventDefault();
-    const values = { run_timeout_seconds: $('#run-timeout').valueAsNumber };
+    const values = { run_timeout_seconds: $('#run-timeout').valueAsNumber, ...readBudget(ev.target.elements) };
     if (state.boardId) values.webhook_url = $('#webhook-url').value.trim();
     try {
       for (const [key, value] of Object.entries(values)) {
@@ -1745,7 +2048,7 @@ function bindEvents() {
         cli_type: f.cli_type.value,
         isolate_worktree: f.isolate_worktree.checked,
         cwd: f.cwd.value,
-        meta: { owned_paths: f.owned_paths.value.split(/[,，]/).map((s) => s.trim()).filter(Boolean) },
+        meta: { budget: readBudget(f), owned_paths: f.owned_paths.value.split(/[,，]/).map((s) => s.trim()).filter(Boolean) },
         prompt: f.prompt.value,
         command: f.command.value,
         verify_cmd: f.verify_cmd.value,
@@ -1836,6 +2139,13 @@ async function switchBoard(id) {
     closeDrawer();
     closeCmdk();
     state = canvasState(id);
+    for (const form of document.querySelectorAll('#drawer form')) form.reset();
+    $('#node-budget').open = false;
+    delete $('#node-budget').dataset.saved;
+    delete $('#inspector-form').elements.owned_paths.dataset.node;
+    for (const el of document.querySelectorAll('#requirements, #assumptions, #ledger-progress, #edge-preview, #edge-title, #edge-stats, #arena-history, #arena-scores, #arena-clis')) el.replaceChildren();
+    delete $('#arena-scores').dataset.id;
+    $('#more-menu').classList.add('hidden');
     $('#bus-dot').classList.remove('live');
     $('#nodes-layer').replaceChildren();
     $('#terminal-containers').replaceChildren();
@@ -1846,9 +2156,7 @@ async function switchBoard(id) {
     $('#island-sub').classList.add('hidden');
     $('#pulse-overlay').classList.add('hidden');
     $('#launch-form').reset();
-    $('#blueprint-save').reset();
     $('#blueprint-goal').value = '';
-    $('#memory-form').reset();
     $('#terminal-input-form').reset();
     applyTransform();
     renderBoards();
@@ -1890,6 +2198,8 @@ function applySnapshot(snap) {
   state.artifactMap = new Map(state.artifacts.map((a) => [a.artifact_id, a]));
   state.runMap = new Map(state.runs.map((r) => [r.run_id, r]));
   state.decisions = snap.decisions || [];
+  state.requirements = snap.requirements || [];
+  state.assumptions = snap.assumptions || [];
   state.proposals = snap.proposals || [];
   state.switch_history = snap.switch_history || [];
   state.verifications = snap.verifications || [];
