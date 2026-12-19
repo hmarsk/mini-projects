@@ -16,7 +16,8 @@ export function createWorkspaceContext({
   wsId = 'default',
   local = false,
   dataDir,
-  providerDir,
+  providerDir = dataDir,
+  sharedChains,
   defaultCwd,
   allowedRoots,
   disableShell,
@@ -35,7 +36,7 @@ export function createWorkspaceContext({
     disableShell,
     demoMode,
   });
-  const mergeQueue = new SerialMergeQueue({ bus, defaultCwd, disableShell });
+  const mergeQueue = new SerialMergeQueue({ bus, defaultCwd, disableShell, providerDir, sharedChains });
   const advisor = new SidecarAdvisorM1({ bus });
   const verifier = new DenoisedVerifierM3({ bus });
   const distiller = new CognitionDistillerM4({ bus, dataDir });
@@ -188,13 +189,17 @@ export class WorkspacePool {
       throw Object.assign(new Error('Board not found'), { statusCode: 404 });
     }
     while (!this.local && this.sessions.size >= this.maxSessions) {
-      const oldestKey = this.sessions.keys().next().value;
-      this._destroySession(oldestKey);
+      const idle = [...this.sessions.values()].find((ctx) => this._isIdle(ctx));
+      if (!idle) {
+        throw Object.assign(new Error('Workspace pool capacity reached'), { statusCode: 503 });
+      }
+      this._destroySession(idle.wsId);
     }
 
     const dir = path.join(this.sessionsDir, clean);
     const ctx = createWorkspaceContext({
       wsId: clean,
+      sharedChains: this.defaultCtx.mergeQueue.chainsByRepo,
       local: this.local,
       dataDir: dir,
       providerDir: this.local ? this.defaultCtx.dataDir : dir,
@@ -208,6 +213,10 @@ export class WorkspacePool {
     return ctx;
   }
 
+  _isIdle(ctx) {
+    return ctx.sseClients.size === 0 && ctx.executor.getActiveCount() === 0 && !ctx.mergeQueue.isBusy();
+  }
+
   _destroySession(wsId) {
     const ctx = this.sessions.get(wsId);
     if (!ctx) return;
@@ -216,7 +225,7 @@ export class WorkspacePool {
       ctx.close();
     } catch {}
     try {
-      if (!this.local) fs.rmSync(ctx.dataDir, { recursive: true, force: true });
+      if (this.demoMode && !this.local) fs.rmSync(ctx.dataDir, { recursive: true, force: true });
     } catch {}
   }
 
@@ -224,8 +233,7 @@ export class WorkspacePool {
     const now = Date.now();
     for (const [id, ctx] of this.sessions.entries()) {
       if (
-        ctx.sseClients.size === 0 &&
-        ctx.executor.getActiveCount() === 0 &&
+        this._isIdle(ctx) &&
         now - ctx.lastAccess > this.idleTtlMs
       ) {
         this._destroySession(id);

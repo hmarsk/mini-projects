@@ -50,6 +50,9 @@ export function planGoalTopology({
   const ranked = pickRankedAiClis(availableClis);
   const primaryCli =
     preferredCli && preferredCli !== 'auto' ? preferredCli : ranked[0] || 'shell';
+  if (primaryCli === 'shell' && disableShell) {
+    throw Object.assign(new Error('Shell 已禁用，请选择可用的 AI CLI'), { statusCode: 403 });
+  }
   const secondaryCli = ranked.find((id) => id !== primaryCli) || primaryCli;
   const repoHints = detectRepoHints(cwd);
   const resolvedVerify = disableShell ? '' : String(verifyCmd || '').trim() || repoHints.verifyCmd;

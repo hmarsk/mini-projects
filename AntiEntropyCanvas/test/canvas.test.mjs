@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
+import dns from 'node:dns/promises';
 import { execFileSync } from 'node:child_process';
 import {
   StrategyBusG,
@@ -13,6 +14,7 @@ import {
 } from '../src/bus.mjs';
 import { RunExecutor } from '../src/executor.mjs';
 import { SerialMergeQueue } from '../src/merge-queue.mjs';
+import { isSafeWebhookUrl } from '../src/notifier.mjs';
 import { createApp } from '../src/server.mjs';
 import { buildSpawnSpec, loadCliProviders, validateProvidersFile } from '../src/adapters.mjs';
 
@@ -103,6 +105,160 @@ test('Bus G enforces artifact summary cap, tiered G-4 memory budget, and reversi
   }
 });
 
+test('Batch 1: reject shell goal substitution and preserve busy workspaces under capacity pressure', async () => {
+  const dataDir = makeTmpDir('aec-pool-');
+  const app = createApp({ dataDir, defaultCwd: dataDir, multiTenant: true });
+  await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+  const pool = app.pool;
+  try {
+    app.autopilot.availableClis = {};
+    const goal = IS_WIN ? '$(New-Item injected)' : '$(touch injected) `touch injected`';
+    assert.throws(() => app.autopilot.launchGoal({ cwd: dataDir, goal }), /command/);
+    app.autopilot.disableShell = true;
+    assert.throws(() => app.autopilot.launchGoal({ cwd: dataDir, goal }), { statusCode: 403 });
+    assert.equal(app.bus.listNodes().length, 0);
+    assert.equal(app.executor.getActiveCount(), 0);
+    assert.equal(fs.existsSync(path.join(dataDir, 'injected')), false);
+
+    pool.maxSessions = 2;
+    const first = pool.get('first');
+    first.sseClients.add({ end() {} });
+    const idle = pool.get('idle');
+    idle.bus.createNode({ title: '持久化' });
+    const next = pool.get('next');
+    assert.equal(pool.sessions.get('first'), first);
+    assert.equal(pool.sessions.has('idle'), false);
+    const queued = next.mergeQueue.enqueue('missing');
+    assert.throws(() => pool.get('third'), { statusCode: 503 });
+    await assert.rejects(queued, /Run not found/);
+    assert.equal(next.mergeQueue.isBusy(), false);
+    const node = next.bus.createNode({ cli_type: 'shell', command: IS_WIN ? 'Start-Sleep 5' : 'sleep 5' });
+    const run = next.executor.startNodeRun(node.id);
+    assert.throws(() => pool.get('third'), { statusCode: 503 });
+    const res = await fetch(`http://127.0.0.1:${app.server.address().port}/api/snapshot`, {
+      headers: { 'x-workspace-id': 'third' },
+    });
+    assert.equal(res.status, 503);
+    assert.equal((await res.json()).error, 'Workspace pool capacity reached');
+    next.executor.cancelRun(run.run_id);
+    await waitForRunTerminalStatus(next.bus, run.run_id);
+    assert.equal(pool.get('idle').bus.listNodes()[0].title, '持久化');
+  } finally {
+    await app.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Batch 1: late run cannot overwrite node or edges, visible artifacts survive the 60-item window', () => {
+  const dataDir = makeTmpDir('aec-window-');
+  const bus = new StrategyBusG(path.join(dataDir, 'bus.sqlite'));
+  try {
+    const node = bus.createNode({ title: 'visible' });
+    const other = bus.createNode({ title: 'other' });
+    bus.createEdge(node.id, other.id);
+    const old = bus.createRun({ node_id: node.id });
+    const current = bus.createRun({ node_id: node.id, status: RUN_STATUS.RUNNING });
+    const art = bus.saveArtifact({ node_id: node.id, run_id: current.run_id, summary: '保留', created_at: '2000-01-01' });
+    bus.updateRun(old.run_id, { status: RUN_STATUS.FAILED });
+    bus.saveArtifact({ node_id: node.id, run_id: old.run_id, summary: '旧产物' });
+    assert.equal(bus.getNode(node.id).status, RUN_STATUS.RUNNING);
+    assert.equal(bus.getNode(node.id).latest_artifact_id, art.artifact_id);
+    assert.equal(bus.listEdges()[0].artifact_id, art.artifact_id);
+    for (let i = 0; i < 61; i++) bus.saveArtifact({ node_id: other.id, run_id: 'other-' + i });
+    assert.ok(!bus.listArtifacts(60).some((a) => a.artifact_id === art.artifact_id));
+    assert.equal(bus.getSnapshot().artifacts.find((a) => a.artifact_id === art.artifact_id).summary, '保留');
+  } finally {
+    bus.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Batch 1: cancellation before launch, during provisioning and during verification retains slot ownership', async () => {
+  const repo = initTempGitRepo();
+  const dataDir = makeTmpDir('aec-cancel-');
+  const bus = new StrategyBusG(path.join(dataDir, 'bus.sqlite'));
+  const executor = new RunExecutor({ bus, dataDir, defaultCwd: repo });
+  try {
+    const node = bus.createNode({ title: 'cancel', cli_type: 'shell', isolate_worktree: true,
+      command: 'echo launched > launched.txt' });
+    const pending = executor.startNodeRun(node.id);
+    assert.throws(() => executor.startNodeRun(node.id), { statusCode: 409 });
+    executor.cancelRun(pending.run_id);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(bus.getRun(pending.run_id).status, RUN_STATUS.CANCELLED);
+    assert.equal(fs.existsSync(pending.raw_log_ref), false);
+    executor.once('terminal:chunk', ({ run_id }) => executor.cancelRun(run_id));
+    const provisioning = executor.startNodeRun(node.id);
+    const cancelled = await waitForRunTerminalStatus(bus, provisioning.run_id);
+    assert.equal(cancelled.status, RUN_STATUS.CANCELLED);
+    assert.equal(cancelled.pid, null);
+    assert.equal(fs.existsSync(path.join(repo, '.aec-worktrees', provisioning.run_id)), false);
+    assert.equal(executor.getActiveCount(), 0);
+
+    bus.updateNode(node.id, { isolate_worktree: false, verify_cmd: IS_WIN ? 'Start-Sleep 5' : 'sleep 5' });
+    bus.setSwitch('max_concurrent_runs', 1);
+    const other = bus.createNode({ title: 'other', cli_type: 'shell', command: 'echo ok' });
+    const verifying = new Promise((resolve) => bus.on('bus:event', ({ type, payload }) => {
+      if (type === 'run.updated' && payload.status === RUN_STATUS.VERIFYING) resolve();
+    }));
+    const run = executor.startNodeRun(node.id);
+    await verifying;
+    assert.equal(executor.getActiveCount(), 1);
+    assert.throws(() => executor.startNodeRun(other.id), /Concurrency limit/);
+    assert.throws(() => executor.startNodeRun(node.id), { statusCode: 409 });
+    executor.cancelRun(run.run_id);
+    assert.equal((await waitForRunTerminalStatus(bus, run.run_id)).status, RUN_STATUS.CANCELLED);
+    assert.equal(bus.getArtifactByRunId(run.run_id), null);
+    assert.equal(executor.getActiveCount(), 0);
+  } finally {
+    executor.shutdownAll();
+    bus.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('Batch 1: both verification gates strip secrets and only executed merge checks certify artifacts', async () => {
+  const repo = initTempGitRepo();
+  const dataDir = makeTmpDir('aec-gates-');
+  const bus = new StrategyBusG(path.join(dataDir, 'bus.sqlite'));
+  const executor = new RunExecutor({ bus, dataDir, defaultCwd: repo });
+  const keys = ['AEC_AUTH_TOKEN', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GEMINI_API_KEY'];
+  const saved = keys.map((key) => process.env[key]);
+  try {
+    for (const key of keys) process.env[key] = 'test-only';
+    const verify = IS_WIN
+      ? `if (${keys.map((key) => '$env:' + key).join(' -or ')}) { exit 1 }`
+      : `test -z "${keys.map((key) => '$' + key).join('')}"`;
+    for (const outcome of ['passed', 'skipped', 'blocked']) {
+      const queue = new SerialMergeQueue({ bus, defaultCwd: repo, disableShell: outcome === 'blocked' });
+      bus.setSwitch('auto_verify_on_merge', outcome !== 'skipped');
+      const node = bus.createNode({ title: outcome, cli_type: 'shell', isolate_worktree: true,
+        command: `echo change > ${outcome}.txt`, verify_cmd: verify });
+      const run = executor.startNodeRun(node.id);
+      assert.equal((await waitForRunTerminalStatus(bus, run.run_id)).status, RUN_STATUS.READY_TO_MERGE);
+      assert.equal(bus.getArtifactByRunId(run.run_id).assertions.verify_gate, 'pass');
+      const merged = await queue.enqueue(run.run_id, { verifyCmd: outcome === 'passed' ? verify : 'exit 1' });
+      assert.equal(merged.status, RUN_STATUS.SETTLED);
+      const art = bus.getArtifactByRunId(run.run_id);
+      assert.equal(art.assertions.post_merge_verify, outcome);
+      assert.equal(art.verified, outcome === 'passed');
+    }
+    const stats = bus.getMatureTelemetry();
+    assert.equal(stats.verified_settled, 1);
+    assert.equal(stats.unverified_settled, 2);
+  } finally {
+    keys.forEach((key, i) => {
+      if (saved[i] === undefined) delete process.env[key];
+      else process.env[key] = saved[i];
+    });
+    executor.shutdownAll();
+    bus.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
 test('Parallel Git Worktree runs + Serial Merge Queue + Post-Merge Verification & Rollback', async () => {
   const repoDir = initTempGitRepo();
   const dataDir = makeTmpDir('aec-exec-');
@@ -159,6 +315,7 @@ test('Parallel Git Worktree runs + Serial Merge Queue + Post-Merge Verification 
     assert.ok(fs.existsSync(path.join(repoDir, 'beta.txt')));
     assert.equal(bus.getRun(doneA.run_id).status, RUN_STATUS.SETTLED);
     assert.equal(bus.getArtifact(bus.getNode(nodeA.id).latest_artifact_id).verified, true);
+    assert.equal(bus.getArtifactByRunId(runA.run_id).assertions.post_merge_verify, 'passed');
 
     // Dirty main working tree guard: must refuse merge & preserve user's uncommitted file
     fs.writeFileSync(path.join(repoDir, 'user-wip.txt'), 'do not lose me', 'utf8');
@@ -201,6 +358,8 @@ test('Parallel Git Worktree runs + Serial Merge Queue + Post-Merge Verification 
     const failMerge = await mergeQueue.enqueue(doneC.run_id, { verifyCmd: 'exit 1' });
     assert.equal(failMerge.ok, false);
     assert.equal(failMerge.status, RUN_STATUS.FAILED);
+    assert.equal(bus.getArtifactByRunId(runC.run_id).assertions.post_merge_verify, 'failed');
+    assert.equal(bus.getArtifactByRunId(runC.run_id).verified, false);
     assert.equal(fs.existsSync(path.join(repoDir, 'bad.txt')), false, 'Main branch must be rolled back');
   } finally {
     executor.shutdownAll();
@@ -438,7 +597,7 @@ test('Phase 3: M3 denoised verifier solidifies good switches & auto-rolls back g
 
     // Scenario B: Good switch change -> 3 settled runs -> solidified (compound gain)
     await new Promise((r) => setTimeout(r, 10));
-    app.bus.setSwitch('lru_terminal_budget', 6, { source: 'manual' });
+    app.bus.setSwitch('auto_verify_on_merge', false, { source: 'manual' });
     for (let i = 0; i < 3; i++) {
       app.bus.createRun({ node_id: node.id, cli_type: 'codex', status: RUN_STATUS.SETTLED });
     }
@@ -450,7 +609,7 @@ test('Phase 3: M3 denoised verifier solidifies good switches & auto-rolls back g
       })
     ).json();
     assert.equal(v3.solidified, 1);
-    assert.equal(app.bus.getSwitches().lru_terminal_budget.value, 6);
+    assert.equal(app.bus.getSwitches().auto_verify_on_merge.value, false);
 
     // M4 consumes G-3 solidified + rolled_back lessons into Distilled memory
     const m4 = await (
@@ -591,6 +750,14 @@ test('First-Principles Autopilot: One-line /api/launch auto-executes, auto-merge
 
     assert.equal(app.bus.getNode(workerNode.id).status, RUN_STATUS.SETTLED);
     assert.equal(app.bus.getNode(verifyNode.id).status, RUN_STATUS.SETTLED);
+    const merged = app.bus.listDecisions().filter((d) => d.run_id === launched.initial_run.run_id && d.kind === 'merge');
+    assert.ok(merged.length && merged.every((d) => d.status === 'superseded' && d.reason === 'Auto-merged by Autopilot'));
+    const workerArt = app.bus.getArtifactByRunId(launched.initial_run.run_id);
+    assert.equal(workerArt.assertions.post_merge_verify, 'skipped');
+    assert.equal(workerArt.verified, false);
+    assert.match(verifyNode.command, /Verification skipped/);
+    assert.equal(app.bus.getArtifact(app.bus.getNode(verifyNode.id).latest_artifact_id).verified, false);
+    assert.equal(app.bus.getMatureTelemetry().unverified_settled, 2);
     assert.ok(fs.existsSync(path.join(repoDir, 'hello.txt')), 'Worker change must be auto-merged to main');
 
     // Custom CLI provider loaded from data/cli-providers.json works without code changes
@@ -765,51 +932,54 @@ test('Demo Mode: seeds 18-node 7-stage pipeline, runs full multi-parallel wave, 
   const baseUrl = `http://127.0.0.1:${port}`;
 
   try {
-    const snap = await (await fetch(`${baseUrl}/api/snapshot`)).json();
+    const cookie = (await fetch(baseUrl)).headers.get('set-cookie').split(';')[0];
+    const visitor = app.pool.get(cookie.split('=')[1].split('.')[0]);
+    const visit = (url, opts) => fetch(url, { ...opts, headers: { cookie } });
+    const snap = await (await visit(`${baseUrl}/api/snapshot`)).json();
     assert.equal(snap.demo_mode, true);
     assert.equal(snap.nodes.length, 18);
     assert.equal(snap.edges.length, 23);
 
     // Launch live 18-node 7-stage multi-parallel + multi-serial wave and measure real peak concurrency
     let peakActive = 0;
-    const launchRes = await fetch(`${baseUrl}/api/demo/launch-pipeline`, { method: 'POST' });
+    const launchRes = await visit(`${baseUrl}/api/demo/launch-pipeline`, { method: 'POST' });
     assert.equal(launchRes.status, 201);
     const start = Date.now();
     while (Date.now() - start < 25_000) {
-      peakActive = Math.max(peakActive, app.executor.active.size);
-      const curNodes = app.bus.listNodes();
+      peakActive = Math.max(peakActive, visitor.executor.active.size);
+      const curNodes = visitor.bus.listNodes();
       if (curNodes.length === 18 && curNodes.every((n) => n.status === RUN_STATUS.SETTLED)) break;
       await new Promise((r) => setTimeout(r, 80));
     }
-    const finalNodes = app.bus.listNodes();
+    const finalNodes = visitor.bus.listNodes();
     assert.equal(finalNodes.filter((n) => n.status === RUN_STATUS.SETTLED).length, 18);
     assert.ok(peakActive >= 3, `Expected true multi-parallel wave (peakActive=${peakActive} >= 3)`);
 
     // Verify slot-release rescheduling prevents fan-out starvation when max_concurrent_runs < fan-out width (2 < 4)
-    await fetch(`${baseUrl}/api/demo/reset`, { method: 'POST' });
-    app.bus.setSwitch('max_concurrent_runs', 2, { source: 'manual', recordHistory: false });
-    const launchTight = await fetch(`${baseUrl}/api/demo/launch-pipeline`, { method: 'POST' });
+    await visit(`${baseUrl}/api/demo/reset`, { method: 'POST' });
+    visitor.bus.setSwitch('max_concurrent_runs', 2, { source: 'manual', recordHistory: false });
+    const launchTight = await visit(`${baseUrl}/api/demo/launch-pipeline`, { method: 'POST' });
     assert.equal(launchTight.status, 201);
     // Reset sets switch to 6 inside launch-pipeline; lower immediately to 2 before Stage 2 fan-out starts
-    app.bus.setSwitch('max_concurrent_runs', 2, { source: 'manual', recordHistory: false });
+    visitor.bus.setSwitch('max_concurrent_runs', 2, { source: 'manual', recordHistory: false });
     let tightPeak = 0;
     const tightStart = Date.now();
     while (Date.now() - tightStart < 30_000) {
-      tightPeak = Math.max(tightPeak, app.executor.active.size);
-      const curNodes = app.bus.listNodes();
+      tightPeak = Math.max(tightPeak, visitor.executor.active.size);
+      const curNodes = visitor.bus.listNodes();
       if (curNodes.length === 18 && curNodes.every((n) => n.status === RUN_STATUS.SETTLED)) break;
       await new Promise((r) => setTimeout(r, 80));
     }
-    assert.equal(app.bus.listNodes().filter((n) => n.status === RUN_STATUS.SETTLED).length, 18);
+    assert.equal(visitor.bus.listNodes().filter((n) => n.status === RUN_STATUS.SETTLED).length, 18);
     assert.ok(tightPeak <= 2, `Must respect max_concurrent_runs=2 without starving fan-out (peak=${tightPeak})`);
 
     // Ensure simulate-rsi rolls back properly when switch bumped from 6 -> 10
-    const sim = await (await fetch(`${baseUrl}/api/demo/simulate-rsi`, { method: 'POST' })).json();
+    const sim = await (await visit(`${baseUrl}/api/demo/simulate-rsi`, { method: 'POST' })).json();
     assert.equal(sim.ok, true);
 
-    const rst = await (await fetch(`${baseUrl}/api/demo/reset`, { method: 'POST' })).json();
+    const rst = await (await visit(`${baseUrl}/api/demo/reset`, { method: 'POST' })).json();
     assert.equal(rst.ok, true);
-    const afterSnap = await (await fetch(`${baseUrl}/api/snapshot`)).json();
+    const afterSnap = await (await visit(`${baseUrl}/api/snapshot`)).json();
     assert.equal(afterSnap.nodes.length, 18);
     assert.equal(afterSnap.verifications.length, 0);
   } finally {
@@ -1020,7 +1190,8 @@ test('v1.0.0 Production Hardening: self-committed CLI diff, credential isolation
   }
 });
 
-test('v1.1.0: persistent boards, blueprints, ownership, report, timeout and webhooks', async () => {
+test('v1.1.0: persistent boards, blueprints, ownership, report, timeout and webhooks', async (t) => {
+  configurePrivateWebhook(t, '1');
   const dataDir = makeTmpDir('aec-v11-');
   const notifications = [];
   const mock = http.createServer(async (req, res) => {
@@ -1133,4 +1304,294 @@ test('v1.1.0: persistent boards, blueprints, ownership, report, timeout and webh
     mock.close();
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
+});
+
+test('Batch 2: exempt switches, overlapping attribution and Git-only samples', async (t) => {
+  const { bus, verifier } = batch2App(t);
+  for (const [key, value] of Object.entries({
+    webhook_url: 'https://example.invalid', lru_terminal_budget: 7, run_timeout_seconds: 5, stale_node_hours: 12,
+  })) bus.setSwitch(key, value);
+  assert.equal(bus.listSwitchHistory('observing').length, 0);
+  assert.throws(() => bus.setSwitch('max_concurrent_runs', 1001));
+  const node = bus.createNode({ title: 'metric' });
+  const sample = (status, base_sha = '') => bus.createRun({ node_id: node.id, status, base_sha });
+  for (let i = 0; i < 3; i++) sample('Settled', 'abc');
+  bus.setSwitch('enforce_worktree_isolation', false);
+  bus.setSwitch('max_concurrent_runs', 5);
+  for (let i = 0; i < 3; i++) sample('Failed', 'abc');
+  for (let i = 0; i < 8; i++) sample('Settled');
+  const { results } = verifier.verify();
+  assert.equal(results.length, 2);
+  for (const result of results) {
+    assert.equal(result.attribution_confidence, 'low');
+    assert.match(result.rationale, /low/);
+  }
+  const git = results.find((r) => r.switch_key === 'enforce_worktree_isolation');
+  assert.equal(git.observed.total_mature, 3);
+  assert.equal(git.observed.git_failure_rate, 1);
+  assert.equal(git.verdict, 'rolled_back');
+  assert.equal(bus.getSwitches().max_concurrent_runs.value, 5);
+  bus.setSwitch('enforce_worktree_isolation', false);
+  const run = sample('Settled');
+  assert.match(verifier.verify().results[0].rationale, /回退/);
+  for (const verified of [false, true]) {
+    bus.saveArtifact({ node_id: node.id, run_id: run.run_id, created_at: run.started_at, verified });
+  }
+  assert.equal(bus.getMatureTelemetry().verified_settled, 1);
+  assert.equal(bus.getArtifactByRunId(run.run_id).verified, true);
+});
+
+function batch2App(t, options = {}) {
+  const dataDir = makeTmpDir('aec-b2-');
+  const app = createApp({ dataDir, defaultCwd: dataDir, ...options });
+  t.after(async () => {
+    await app.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+  return app;
+}
+
+test('Batch 2: distilled rules retain identity and hits, reactivation respects budget', (t) => {
+  const { bus } = batch2App(t);
+  const [rule, old] = bus.replaceDistilledRules(['Keep   Rule', 'old']).inserted;
+  bus.recordMemoryHits([rule.id]);
+  const before = bus.listMemoryRules().find((r) => r.id === rule.id);
+  const result = bus.replaceDistilledRules([' keep rule ', 'KEEP RULE', 'x'.repeat(4800 - rule.rule_text.length)]);
+  assert.equal(result.inserted.length, 1);
+  assert.equal(result.used_chars, 4800);
+  assert.deepEqual(bus.listMemoryRules().find((r) => r.id === rule.id), before);
+  assert.throws(() => bus.toggleMemoryRule(old.id, true), { statusCode: 400, message: 'Distilled memory budget exceeded' });
+  assert.equal(bus.getMatureTelemetry().g4_distilled_chars, 4800);
+});
+
+test('Batch 2: repeated resolutions and stale proposals return HTTP 409', async (t) => {
+  const { bus, server } = batch2App(t);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const approve = async (route) => (await fetch('http://127.0.0.1:' + server.address().port + '/api/' + route + '/resolve',
+    { method: 'POST', body: JSON.stringify({ status: 'approved' }) })).status;
+  const decision = bus.createDecision({});
+  const propose = (fingerprint) => bus.createProposal({ fingerprint, switch_key: 'max_concurrent_runs',
+    proposed_value: 2, evidence: { current_value: 3 } }).proposal;
+  const stale = propose('stale');
+  for (const route of ['decisions/' + decision.id, 'proposals/' + propose('fresh').id]) {
+    assert.equal(await approve(route), 200);
+    assert.equal(await approve(route), 409);
+  }
+  bus.setSwitch('max_concurrent_runs', 4);
+  assert.equal(await approve('proposals/' + stale.id), 409);
+  assert.equal(bus.getSwitches().max_concurrent_runs.value, 4);
+  assert.equal(bus.listProposals('pending')[0].id, stale.id);
+});
+
+test('Batch 2: shared repository queue, local busy state and failed staging recovery', async (t) => {
+  const repo = initTempGitRepo();
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const app = batch2App(t);
+  app.pool.createBoard({ id: 'second', name: '第二画布' });
+  const second = app.pool.get('second');
+  const ready = ({ bus }) => bus.createRun({ node_id: bus.createNode({ title: 'merge', cwd: repo }).id,
+    status: RUN_STATUS.READY_TO_MERGE }).run_id;
+  const a = ready(app);
+  const b = ready(second);
+  const blocked = path.join(repo, '.aec-worktrees', 'staging-' + a);
+  fs.mkdirSync(blocked, { recursive: true });
+  fs.writeFileSync(path.join(blocked, 'keep'), 'occupied', 'utf8');
+  const first = app.mergeQueue.enqueue(a);
+  assert.equal(second.mergeQueue.isBusy(), false);
+  second.mergeQueue._processMerge = () => assert.equal(app.mergeQueue.isBusy(), false);
+  const next = second.mergeQueue.enqueue(b);
+  assert.equal(second.mergeQueue.isBusy(), true);
+  await Promise.all([assert.rejects(first, /worktree|already exists/i), next]);
+  assert.equal(second.mergeQueue.isBusy(), false);
+  assert.equal(app.bus.getRun(a).status, RUN_STATUS.READY_TO_MERGE);
+  assert.ok(app.bus.getRun(a).error_message);
+  assert.ok(app.bus.listDecisions('pending').some((d) => d.run_id === a && d.kind === 'merge'));
+  assert.ok(fs.existsSync(path.join(blocked, 'keep')));
+});
+
+test('Batch 2: independent workflow completion, report files and blueprint edges', async (t) => {
+  configurePrivateWebhook(t, '1');
+  const { bus, server, autopilot, executor } = batch2App(t);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const url = 'http://127.0.0.1:' + server.address().port + '/api/';
+  const notifications = [];
+  const hook = http.createServer((req, res) => {
+    req.resume();
+    notifications.push(req.url);
+    res.end();
+  });
+  await new Promise((resolve) => hook.listen(0, '127.0.0.1', resolve));
+  t.after(() => hook.close());
+  bus.setSwitch('webhook_url', 'http://127.0.0.1:' + hook.address().port + '/done');
+  executor.startNodeRun = (node_id) => bus.createRun({ node_id, status: 'Running' });
+  const launch = (goal) => autopilot.launchGoal({ goal, cli: 'shell', command: 'echo ok' });
+  const a = launch('alpha');
+  const b = launch('beta');
+  assert.ok(a.workflow_id && b.workflow_id && a.workflow_id !== b.workflow_id);
+  bus.createEdge(a.nodes[0].id, b.nodes[1].id);
+  bus.updateRun(b.initial_run.run_id, { status: 'Failed' });
+  for (const plan of [a, b]) {
+    for (const node of plan.nodes) {
+      assert.equal(node.meta.workflow_id, plan.workflow_id);
+      const run = bus.createRun({ node_id: node.id, status: 'Running' });
+      bus.saveArtifact({ node_id: node.id, run_id: run.run_id, summary: plan.goal + '-summary',
+        changed_files: [plan.goal + '.js'] });
+      bus.updateRun(run.run_id, { status: 'Settled' });
+      bus.updateRun(run.run_id, { status: 'Settled' });
+    }
+  }
+  const bp = await (await fetch(url + 'blueprints', { method: 'POST',
+    body: JSON.stringify({ name: 'single', workflow_id: a.workflow_id }) })).json();
+  assert.deepEqual(bp.nodes.map((n) => n.key).sort(), a.nodes.map((n) => n.id).sort());
+  assert.equal(bp.edges.length, a.edges.length);
+  const report = await (await fetch(url + 'export/report?workflow_id=' + a.workflow_id)).json();
+  assert.match(report.markdown, /alpha-summary[\s\S]*alpha\.js/);
+  assert.doesNotMatch(report.markdown, /beta|## G-3|## G-4/);
+  assert.equal(report.markdown.match(/-->/g).length, a.edges.length);
+  for (let i = 0; i < 100 && notifications.length < 2; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(notifications, ['/done', '/done']);
+});
+
+function configurePrivateWebhook(t, value) {
+  const previous = process.env.AEC_ALLOW_PRIVATE_WEBHOOK;
+  process.env.AEC_ALLOW_PRIVATE_WEBHOOK = value;
+  t.after(() => {
+    if (previous === undefined) delete process.env.AEC_ALLOW_PRIVATE_WEBHOOK;
+    else process.env.AEC_ALLOW_PRIVATE_WEBHOOK = previous;
+  });
+}
+
+async function listenApi(server) {
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return 'http://127.0.0.1:' + server.address().port + '/api/';
+}
+
+test('Batch 3: webhook destination policy and switch validation', async (t) => {
+  configurePrivateWebhook(t, '0');
+  const { server, bus } = batch2App(t);
+  const url = await listenApi(server);
+  const patch = (value) => fetch(url + 'switches', {
+    method: 'PATCH', body: JSON.stringify({ key: ' webhook_url ', value }),
+  });
+  const hosts = ['localhost.', '127.0.0.1', '127.1', '0.0.0.0', '169.254.169.254', 'metadata.google.internal',
+    '10.0.0.1', '172.31.2.3', '192.168.0.1', '[::]', '[::1]', '[fd00::1]', '[febf::1]',
+    '[::ffff:127.0.0.1]', '[::ffff:169.254.169.254]', '[::ffff:a00:1]'];
+  for (const host of hosts) assert.equal(isSafeWebhookUrl('http://' + host), false, host);
+  assert.ok(isSafeWebhookUrl('https://example.com/hook'));
+  assert.equal((await patch('https://8.8.8.8/hook')).status, 200);
+  for (const value of ['http://127.0.0.1', 'file:///etc', 'bad', null]) {
+    const res = await patch(value);
+    assert.equal(res.status, 400);
+    assert.match((await res.json()).error, /webhook_url/);
+  }
+  assert.equal(bus.getSwitches().webhook_url.value, 'https://8.8.8.8/hook');
+  process.env.AEC_ALLOW_PRIVATE_WEBHOOK = '1';
+  for (const host of hosts) assert.ok(isSafeWebhookUrl('http://' + host), host);
+  assert.equal(isSafeWebhookUrl('file:///etc'), false);
+  assert.equal((await patch('http://127.0.0.1')).status, 200);
+  assert.equal((await patch('')).status, 200);
+  assert.equal(bus.getSwitches().webhook_url.value, '');
+});
+
+test('Batch 3: schema matches local and demo routes', async (t) => {
+  for (const demoMode of [false, true]) {
+    const url = await listenApi(batch2App(t, { demoMode }).server);
+    const { version, schema_version, endpoints } = await (await fetch(url + 'schema')).json();
+    assert.equal(version, '1.2.0');
+    assert.equal(schema_version, '1.2');
+    const routes = endpoints.map((e) => e.method + ' ' + e.path.slice(5));
+    assert.deepEqual(routes.sort(), [
+      'GET health', 'POST auth/login', 'GET schema', 'GET snapshot', 'GET events', 'GET export/report',
+      'GET blueprints', 'POST blueprints', 'POST blueprints/:id/apply', 'POST launch', 'POST plan',
+      'POST nodes', 'PATCH nodes/:id', 'DELETE nodes/:id', 'POST nodes/:id/run', 'POST nodes/:id/retry',
+      'POST nodes/rerun-stale', 'POST edges', 'DELETE edges/:id', 'POST capsules/collapse',
+      'POST capsules/:id/expand', 'GET runs/:runId/log', 'GET runs/:runId/diff', 'POST runs/:runId/input',
+      'POST runs/:runId/cancel', 'POST runs/:runId/merge', 'POST decisions/:id/resolve', 'POST proposals/:id/resolve',
+      'POST memory', 'PATCH memory/:id', 'PATCH switches', 'GET telemetry', 'GET verifications',
+      'POST outer/m1/analyze', 'POST outer/m3/verify', 'POST outer/m4/distill', 'POST outer/demo-pulse',
+      ...demoMode ? ['POST demo/reset', 'POST demo/launch-pipeline', 'POST demo/simulate-rsi'] : ['GET boards', 'POST boards'],
+    ].sort());
+    for (const path of ['/api/plan', '/api/launch']) {
+      const { body } = endpoints.find((e) => e.path === path);
+      assert.ok(body.cross_review);
+      assert.equal(Boolean(body.command), path === '/api/launch');
+    }
+  }
+});
+
+test('Batch 3: missing merge cwd and proposal JSON comparisons', async (t) => {
+  const { bus, mergeQueue } = batch2App(t);
+  mergeQueue.defaultCwd = path.join(mergeQueue.defaultCwd, 'missing');
+  await assert.rejects(mergeQueue.enqueue('unknown'), /Run not found/);
+  assert.equal(mergeQueue.isBusy(), false);
+  const value = { list: [1, 2] };
+  bus.setSwitch('custom', value);
+  for (const fingerprint of ['same', 'stale']) {
+    const { proposal } = bus.createProposal({ fingerprint, switch_key: 'custom',
+      evidence: { current_value: value }, proposed_value: { list: [2] } });
+    const approve = () => bus.resolveProposal(proposal.id, { status: 'approved' });
+    if (fingerprint === 'same') approve();
+    else assert.throws(approve, { statusCode: 409 });
+  }
+});
+
+test('Batch 3: anonymous workspace headers cannot select named sessions', async (t) => {
+  for (const authToken of ['', 'test-token']) {
+    const { server, pool } = batch2App(t, { multiTenant: true, authToken });
+    pool.get('alice').bus.createNode({ title: 'private' });
+    const url = await listenApi(server);
+    const headers = { 'X-Workspace-Id': 'alice' };
+    if (authToken) {
+      assert.equal((await fetch(url + 'snapshot', { headers })).status, 401);
+      headers.authorization = 'Bearer ' + authToken;
+    }
+    const res = await fetch(url + 'snapshot', { headers });
+    assert.equal((await res.json()).nodes.length, authToken ? 1 : 0);
+    if (authToken) continue;
+    const cookie = res.headers.get('set-cookie').split(';')[0];
+    await fetch(url + 'nodes', { method: 'POST', headers: { cookie }, body: '{"title":"visitor"}' });
+    const snapshot = async (h) => (await (await fetch(url + 'snapshot', { headers: h })).json()).nodes;
+    assert.equal((await snapshot({ cookie, ...headers }))[0].title, 'visitor');
+    assert.equal((await snapshot(headers)).length, 0);
+  }
+});
+
+test('Batch 3: only pure lease renewals can skip SSE snapshot refresh', (t) => {
+  const { bus } = batch2App(t);
+  const node = bus.createNode({ title: '租约' });
+  const run = bus.createRun({ node_id: node.id, status: 'Running' });
+  const updates = [];
+  bus.on('bus:event', ({ type, payload }) => {
+    if (type === 'run.updated') updates.push(payload);
+  });
+  bus.updateRun(run.run_id, { lease_expires_at: new Date().toISOString() });
+  bus.updateRun(run.run_id, { status: 'Cancelled', lease_expires_at: null });
+  assert.equal(updates[0].lease_only, true);
+  assert.equal(updates[1].lease_only, undefined);
+  assert.equal(updates[1].status, 'Cancelled');
+});
+
+test('Batch 3: webhook pins checked DNS answers and rejects mixed private answers', async (t) => {
+  configurePrivateWebhook(t, '0');
+  const { bus } = batch2App(t);
+  bus.setSwitch('webhook_url', 'http://hook.example.org/send');
+  const publicIp = { address: '8.8.8.8', family: 4 };
+  const answers = [publicIp, { address: '10.0.0.1', family: 4 }];
+  t.mock.method(dns, 'lookup', async () => answers);
+  const request = t.mock.method(http, 'request', () => ({ on() {}, end() {} }));
+  const notify = async () => {
+    bus.emit('bus:event', { type: 'decision.created', payload: { kind: 'timeout', title: '超时', detail: '测试' } });
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+  await notify();
+  assert.equal(request.mock.callCount(), 0);
+  answers.pop();
+  await notify();
+  assert.equal(request.mock.callCount(), 1);
+  const [url, options] = request.mock.calls[0].arguments;
+  assert.equal(url.hostname, 'hook.example.org');
+  options.lookup(url.hostname, { all: true }, (err, result) => {
+    assert.ifError(err);
+    assert.deepEqual(result, [publicIp]);
+  });
 });

@@ -2,6 +2,25 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [语义化版本](https://semver.org/lang/zh-CN/) 规范。
 
+## [1.2.0] - 2026-12-19
+
+### Added
+- **开关注册表与 M3 精准策略归因**（`src/bus.mjs`、`src/verifier-m3.mjs`）：定义 `SWITCH_REGISTRY`，豁免 UI/通知/超时开关进入 M3 观察窗防止误回滚；Git 隔离策略仅采样 Git 上下文成熟运行；多开关并发观察时显式标注 `attribution_confidence: 'low'`。
+- **M4 差量蒸馏与记忆预算硬约束**（`src/bus.mjs`）：按规范化文本指纹差量更新 `distilled` 规则，保留已有规则的 `id`、`created_at`、`hit_count` 与 `last_hit_at`；重新激活旧规则强制校验 `4800` 字符预算（超限返回 `400`）。
+- **独立 `workflow_id` 工作流边界**（`src/autopilot.mjs`、`src/notifier.mjs`、`src/blueprints.mjs`、`src/report.mjs`）：每次 `launchGoal()` 分配唯一 `workflow_id`；完成通知、模板保存与复盘报告支持按工作流精准隔离，互不干扰。
+- **Daemon 级共享仓库合入队列**（`src/merge-queue.mjs`、`src/workspace-pool.mjs`）：跨画布按规范化 `repoRoot` 共享串行合入锁，`isBusy()` 保持按当前画布独立计数；覆盖全合入阶段异常恢复（防卡死 `Merging`）。
+- **Webhook SSRF 防护与 DNS 固定**（`src/notifier.mjs`）：默认拦截环回、私网、链路本地/云元数据及 IPv4-mapped IPv6 地址（`AEC_ALLOW_PRIVATE_WEBHOOK=1` 可显式放行）；保存 `webhook_url` 时即校验 `400`，发送域名请求时校验并固定 DNS 结果防重绑定，同时拦截混合公私网 DNS 响应。
+- **统一 `/api/schema`（v1.2）契约清单**（`src/server.mjs`）：基于单一 `API_ENDPOINTS` 数组输出完整 42 条路由定义（含 `cross_review`、`command`、规划/重试/取消/Diff/胶囊/Demo 等），按运行模式自动过滤 `local_only` / `demo_only`。
+
+### Fixed
+- **Ground Truth 复验真值洁癖**（`src/merge-queue.mjs`、`src/autopilot.mjs`、`src/bus.mjs`）：真实记录 `post_merge_verify` 状态（`passed` / `failed` / `skipped` / `blocked`），仅实际复验通过才置 `verified: true`，新增 `verified_settled` / `unverified_settled` 统计；移除无验证命令时伪造 `"Auto-verification passed"` 的输出。
+- **消除 Shell 降级路径命令注入**（`src/autopilot.mjs`、`src/planner.mjs`）：禁止将自然语言 `goal` 拼入 `powershell.exe -Command` 或 `/bin/sh -lc`，无可用 AI CLI 且未显式提供命令时明确报错。
+- **WorkspacePool 容量淘汰保护活跃会话**（`src/workspace-pool.mjs`）：满池淘汰复用空闲判定，无空闲槽位返回 `503`，仅临时演示会话允许删除磁盘目录。
+- **Run 取消竞态、并发冲突与旧运行覆盖**（`src/executor.mjs`、`src/bus.mjs`）：贯穿启动前/Worktree 准备/验收全周期复查取消状态，收尾结束后再释放槽位，同节点重复启动返回 `409`，节点投影更新增加 `latest_run_id` 守卫。
+- **M2 人工网关状态机闭环**（`src/bus.mjs`、`src/autopilot.mjs`）：重复审批决策/提案或提案开关漂移统一返回 `409`；对象开关采用 JSON 序列化比对；Autopilot 自动合入成功后关联待办自动标为 `superseded`。
+- **`verify_cmd` 凭据隔离、快照 Artifact 对称性与匿名多租户隔离**（`src/executor.mjs`、`src/bus.mjs`、`src/server.mjs`）：验收命令统一传入脱敏环境变量；`getSnapshot().artifacts` 补齐所有可见节点的 `latest_artifact_id`；云端匿名请求禁止通过 `X-Workspace-Id` 串门命名会话。
+- **前端 SSE 刷新降噪与局部工作流操作**（`public/app.js`）：纯 `lease_expires_at` 续租事件不再触发全量快照刷新，高频更新合并为 100ms 窗口并串行防重叠；选中单节点时支持一键导出/保存所属工作流报告与模板。
+
 ## [1.1.0] - 2026-12-18
 
 ### Added

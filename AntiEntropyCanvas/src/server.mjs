@@ -27,6 +27,59 @@ const PKG_VERSION = (() => {
   }
 })();
 
+const PLAN_BODY = { goal: 'string (required)', cwd: 'string?', cli: 'auto|<provider_id>?', verify_cmd: 'string?', cross_review: 'boolean?' };
+const NODE_FIELDS = {
+  title: 'string?', cli_type: 'string?', cwd: 'string?', prompt: 'string?', command: 'string?',
+  verify_cmd: 'string?', isolate_worktree: 'boolean?', meta: 'object?', status: 'string?', archived: 'boolean?',
+  x: 'number?', y: 'number?', width: 'number?', height: 'number?', collapsed_into: 'string?',
+  latest_run_id: 'string?', latest_artifact_id: 'string?',
+};
+const RESOLUTION = { status: 'approved|rejected', reason: 'string?', pin_rule: 'boolean?' };
+const API_ENDPOINTS = [
+  { method: 'GET', path: '/api/health' },
+  { method: 'POST', path: '/api/auth/login', body: { token: 'string' } },
+  { method: 'GET', path: '/api/schema' },
+  { method: 'GET', path: '/api/boards', local_only: true, description: 'Select via X-Workspace-Id or ?board=' },
+  { method: 'POST', path: '/api/boards', local_only: true, body: { id: 'string', name: 'string' } },
+  { method: 'GET', path: '/api/blueprints' },
+  { method: 'POST', path: '/api/blueprints', body: { name: 'string?', workflow_id: 'string?' } },
+  { method: 'POST', path: '/api/blueprints/:id/apply', body: { goal: 'string', cwd: 'string?' } },
+  { method: 'GET', path: '/api/export/report', query: { workflow_id: 'string?' } },
+  { method: 'GET', path: '/api/snapshot', description: 'Full Bus G state projection' },
+  { method: 'GET', path: '/api/events', description: 'SSE stream (hello, bus, terminal)' },
+  { method: 'POST', path: '/api/plan', body: PLAN_BODY },
+  { method: 'POST', path: '/api/launch', body: { ...PLAN_BODY, command: 'string?' } },
+  { method: 'POST', path: '/api/nodes/rerun-stale' },
+  { method: 'POST', path: '/api/nodes', body: { ...NODE_FIELDS, id: 'string?', type: 'string?' } },
+  { method: 'PATCH', path: '/api/nodes/:id', body: NODE_FIELDS },
+  { method: 'DELETE', path: '/api/nodes/:id' },
+  { method: 'POST', path: '/api/nodes/:id/run' },
+  { method: 'POST', path: '/api/nodes/:id/retry', body: { mode: 'inplace|fork?', feedback: 'string?' } },
+  { method: 'POST', path: '/api/edges', body: { source_id: 'string', target_id: 'string', label: 'string?' } },
+  { method: 'DELETE', path: '/api/edges/:id' },
+  { method: 'POST', path: '/api/capsules/collapse', body: { node_ids: 'string[]', title: 'string?' } },
+  { method: 'POST', path: '/api/capsules/:id/expand' },
+  { method: 'GET', path: '/api/runs/:runId/log' },
+  { method: 'GET', path: '/api/runs/:runId/diff' },
+  { method: 'POST', path: '/api/runs/:runId/input', body: { text: 'string' } },
+  { method: 'POST', path: '/api/runs/:runId/cancel' },
+  { method: 'POST', path: '/api/runs/:runId/merge', body: { verify_cmd: 'string?' } },
+  { method: 'POST', path: '/api/decisions/:id/resolve', body: RESOLUTION },
+  { method: 'POST', path: '/api/proposals/:id/resolve', body: RESOLUTION },
+  { method: 'POST', path: '/api/memory', body: { tier: 'pinned|distilled?', rule_text: 'string' } },
+  { method: 'PATCH', path: '/api/memory/:id', body: { active: 'boolean' } },
+  { method: 'PATCH', path: '/api/switches', body: { key: 'string', value: 'any' } },
+  { method: 'GET', path: '/api/telemetry' },
+  { method: 'GET', path: '/api/verifications' },
+  { method: 'POST', path: '/api/outer/m1/analyze', body: { window_runs: 'integer 1..500?', stale_rule_age_days: 'number 0..3650?' } },
+  { method: 'POST', path: '/api/outer/m3/verify', body: { min_samples: 'integer 1..100?' } },
+  { method: 'POST', path: '/api/outer/m4/distill', body: { window_runs: 'integer 1..500?' } },
+  { method: 'POST', path: '/api/outer/demo-pulse' },
+  { method: 'POST', path: '/api/demo/simulate-rsi', demo_only: true },
+  { method: 'POST', path: '/api/demo/launch-pipeline', demo_only: true },
+  { method: 'POST', path: '/api/demo/reset', demo_only: true },
+];
+
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
@@ -67,7 +120,7 @@ function sendJson(res, status, data) {
   res.end(body);
 }
 
-function serveStatic(res, reqPath, extraHeaders = {}) {
+function serveStatic(res, reqPath) {
   const rel = reqPath === '/' ? 'index.html' : reqPath.replace(/^\/+/, '');
   const full = path.resolve(PUBLIC_DIR, rel);
   if (!full.startsWith(PUBLIC_DIR) || !fs.existsSync(full) || fs.statSync(full).isDirectory()) {
@@ -78,7 +131,6 @@ function serveStatic(res, reqPath, extraHeaders = {}) {
   res.writeHead(200, {
     'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
     'Cache-Control': 'no-store',
-    ...extraHeaders,
   });
   res.end(content);
   return true;
@@ -102,6 +154,7 @@ export function createApp({
 
   const defaultCtx = createWorkspaceContext({
     wsId: 'default',
+    sharedChains: new Map(),
     local: !enablePool,
     dataDir: resolvedDataDir,
     defaultCwd: resolvedDefaultCwd,
@@ -192,16 +245,24 @@ export function createApp({
 
       // Resolve isolated workspace context (signed aec_ws cookie prevents cross-visitor spoofing)
       const cookies = parseCookies(req.headers.cookie);
-      const signedWsId = verifySignedWsCookie(cookies.aec_ws);
+      let signedWsId = verifySignedWsCookie(cookies.aec_ws);
+      if (enablePool && !signedWsId && (pathname === '/' || (!resolvedAuthToken && pathname.startsWith('/api/')))) {
+        signedWsId = 'ws_' + crypto.randomBytes(10).toString('hex');
+        res.setHeader('Set-Cookie', 'aec_ws=' + signWsId(signedWsId) + '; Path=/; HttpOnly; SameSite=Lax');
+      }
+      if (!pathname.startsWith('/api/')) {
+        if (method === 'GET' && serveStatic(res, pathname)) return;
+        return sendJson(res, 404, { error: 'Not Found' });
+      }
       if (pathname === '/api/boards') {
         if (enablePool) return sendJson(res, 403, { error: 'Local boards only' });
         if (method === 'GET') return sendJson(res, 200, { boards: pool.listBoards() });
         if (method === 'POST') return sendJson(res, 201, pool.createBoard(await readJsonBody(req)));
       }
       const headerWsId = String(req.headers['x-workspace-id'] || '').trim();
-      // Reserve generated visitor IDs for signed cookies. Legacy named API sessions stay isolated.
+      // API authorization has already passed. Only token-protected sessions can use names.
       const reqWsId = enablePool
-        ? signedWsId || (/^ws_/i.test(headerWsId) ? '' : headerWsId) || 'default'
+        ? signedWsId || (resolvedAuthToken && !/^ws_/i.test(headerWsId) && headerWsId) || 'default'
         : headerWsId || url.searchParams.get('board') || 'default';
       const ctx = pool.get(reqWsId);
       const {
@@ -217,7 +278,7 @@ export function createApp({
       } = ctx;
 
       if (method === 'GET' && pathname === '/api/export/report') {
-        return sendJson(res, 200, exportReport(bus));
+        return sendJson(res, 200, exportReport(bus, { workflow_id: url.searchParams.get('workflow_id') }));
       }
       if (pathname === '/api/blueprints') {
         if (method === 'GET') return sendJson(res, 200, { blueprints: listBlueprints(bus) });
@@ -261,34 +322,11 @@ export function createApp({
         return sendJson(res, 200, {
           name: 'AntiEntropyCanvas',
           version: PKG_VERSION,
-          schema_version: '1.1',
+          schema_version: '1.2',
           providers_config: 'cli-providers.json (override: data/cli-providers.json)',
           providers_schema: 'cli-providers.schema.json',
           available_clis: availableClis,
-          endpoints: [
-            { method: 'GET', path: '/api/blueprints' },
-            { method: 'POST', path: '/api/blueprints', body: { name: 'string?' } },
-            { method: 'POST', path: '/api/blueprints/:id/apply', body: { goal: 'string', cwd: 'string?' } },
-            { method: 'GET', path: '/api/export/report' },
-            ...enablePool ? [] : [
-              { method: 'GET', path: '/api/boards', description: 'Select via X-Workspace-Id or ?board=' },
-              { method: 'POST', path: '/api/boards', body: { id: 'string', name: 'string' } },
-            ],
-            { method: 'POST', path: '/api/launch', body: { goal: 'string (required)', cwd: 'string?', cli: 'auto|<provider_id>?', verify_cmd: 'string?' }, description: 'One-line Autopilot goal launcher' },
-            { method: 'GET', path: '/api/snapshot', description: 'Full Bus G state projection (nodes, edges, runs, artifacts, decisions, proposals, verifications, memory_rules, switches, telemetry)' },
-            { method: 'GET', path: '/api/events', description: 'SSE real-time stream (bus events, rsi.pulse, terminal chunks)' },
-            { method: 'POST', path: '/api/nodes', body: { title: 'string', cli_type: 'string', cwd: 'string?', prompt: 'string?', command: 'string?', verify_cmd: 'string?', isolate_worktree: 'boolean?' } },
-            { method: 'POST', path: '/api/nodes/:id/run', description: 'Start an isolated CLI run for a node' },
-            { method: 'POST', path: '/api/edges', body: { source_id: 'string', target_id: 'string' }, description: 'Connect structured Artifact Envelope flow between nodes' },
-            { method: 'POST', path: '/api/runs/:runId/merge', description: 'Enqueue ReadyToMerge branch into SerialMergeQueue' },
-            { method: 'POST', path: '/api/decisions/:id/resolve', body: { status: 'approved|rejected', reason: 'string?', pin_rule: 'boolean?' } },
-            { method: 'POST', path: '/api/proposals/:id/resolve', body: { status: 'approved|rejected', reason: 'string?', pin_rule: 'boolean?' } },
-            { method: 'POST', path: '/api/memory', body: { tier: 'pinned|distilled', rule_text: 'string' } },
-            { method: 'GET', path: '/api/telemetry', description: 'Mature-window ground truth metrics (Loss Mask = 0)' },
-            { method: 'POST', path: '/api/outer/m1/analyze', description: 'Run M1 sidecar strategy advisor' },
-            { method: 'POST', path: '/api/outer/m3/verify', body: { min_samples: 'integer 1..100?' }, description: 'Run M3 denoised verifier & guardrail rollback' },
-            { method: 'POST', path: '/api/outer/m4/distill', description: 'Run M4 fixed-length cognition distiller' },
-          ],
+          endpoints: API_ENDPOINTS.filter((e) => !(enablePool && e.local_only) && (demoMode || !e.demo_only)),
           runtime_env_contract: [
             'AEC_RUN_ID',
             'AEC_NODE_ID',
@@ -593,16 +631,6 @@ export function createApp({
           pinRule: Boolean(body.pin_rule),
         });
         return out ? sendJson(res, 200, out) : sendJson(res, 404, { error: 'Proposal not found' });
-      }
-
-      // Static frontend (auto-assign signed isolated visitor workspace cookie in demo/multi-tenant mode)
-      const extraHeaders = {};
-      if (method === 'GET' && pathname === '/' && enablePool && !signedWsId) {
-        const newWs = `ws_${crypto.randomBytes(5).toString('hex')}`;
-        extraHeaders['Set-Cookie'] = `aec_ws=${signWsId(newWs)}; Path=/; HttpOnly; SameSite=Lax`;
-      }
-      if (method === 'GET' && serveStatic(res, pathname, extraHeaders)) {
-        return;
       }
 
       sendJson(res, 404, { error: 'Not Found' });

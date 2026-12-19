@@ -43,6 +43,8 @@ const canvasState = (boardId = '') => ({
   auroraFlashUntil: 0,
   hasAutoFitted: false,
   refreshTimer: null,
+  refreshing: false,
+  refreshPending: false,
 
   // Minimap & ⌘K & Incremental DOM Reconciliation state
   minimapBounds: null,
@@ -745,6 +747,10 @@ function renderNodes() {
     state.nodeDomMap.set(node.id, { el: card, sig: cardSig });
   }
 
+  const scope = selectedWorkflowId() ? '选中节点所属工作流' : '当前画布';
+  $('#btn-report').textContent = '导出' + scope + '复盘报告 (.md)';
+  $('#blueprint-save').previousElementSibling.textContent = '将' + scope + '保存为模板';
+
   const collapseBtn = $('#btn-collapse');
   collapseBtn.textContent = `收纳选中节点为胶囊 (${state.selectedIds.size})`;
   collapseBtn.disabled = state.selectedIds.size < 2;
@@ -1358,8 +1364,15 @@ async function loadBlueprints() {
   }
 }
 
+function selectedWorkflowId() {
+  if (state.selectedIds.size !== 1) return;
+  return state.nodeMap.get([...state.selectedIds][0])?.meta?.workflow_id;
+}
+
 async function exportReport() {
-  const { markdown, filename } = await api('/api/export/report');
+  const id = selectedWorkflowId();
+  const query = id ? '?workflow_id=' + encodeURIComponent(id) : '';
+  const { markdown, filename } = await api('/api/export/report' + query);
   const link = document.createElement('a');
   link.href = URL.createObjectURL(new Blob([markdown], { type: 'text/markdown;charset=utf-8' }));
   link.download = filename;
@@ -1402,9 +1415,10 @@ function bindEvents() {
     ev.preventDefault();
     const input = ev.target.elements.name;
     try {
-      await api('/api/blueprints', { method: 'POST', body: { name: input.value.trim() } });
+      const workflow_id = selectedWorkflowId();
+      await api('/api/blueprints', { method: 'POST', body: { name: input.value.trim(), workflow_id } });
       input.value = '';
-      showToast('当前画布已保存为模板');
+      showToast(workflow_id ? '所选工作流已保存为模板' : '当前画布已保存为模板');
       await loadBlueprints();
     } catch (err) { reportError(err); }
   };
@@ -1901,10 +1915,24 @@ function applySnapshot(snap) {
 
 function scheduleRefreshSnapshot() {
   if (state.refreshTimer) return;
-  state.refreshTimer = setTimeout(() => {
-    state.refreshTimer = null;
-    refreshSnapshot().catch(console.error);
-  }, 60);
+  if (state.refreshing) {
+    state.refreshPending = true;
+    return;
+  }
+  const board = state;
+  board.refreshTimer = setTimeout(async () => {
+    board.refreshTimer = null;
+    board.refreshing = true;
+    try { await refreshSnapshot(); }
+    catch (err) { if (board === state) console.error(err); }
+    finally {
+      board.refreshing = false;
+      if (board === state && board.refreshPending) {
+        board.refreshPending = false;
+        scheduleRefreshSnapshot();
+      }
+    }
+  }, 100);
 }
 
 function connectSse() {
@@ -1920,6 +1948,7 @@ function connectSse() {
     if (events !== es) return;
     try {
       const evt = JSON.parse(ev.data);
+      if (evt.type === 'run.updated' && evt.payload?.lease_only) return;
       if (evt.type === 'rsi.pulse' && evt.payload) {
         triggerIslandPulse(evt.payload);
         return;

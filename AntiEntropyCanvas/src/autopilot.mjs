@@ -1,6 +1,6 @@
 import { blueprintPlan } from './blueprints.mjs';
 import path from 'node:path';
-import { RUN_STATUS } from './bus.mjs';
+import { genId, RUN_STATUS } from './bus.mjs';
 import { planGoalTopology } from './planner.mjs';
 
 const IS_WIN = process.platform === 'win32';
@@ -145,37 +145,31 @@ export class Autopilot {
         throw new Error('Concurrency limit reached');
       }
     }
+    for (const spec of plan.nodes) {
+      if (spec.meta?.role === 'worker' && command) spec.command = command;
+      if (spec.cli_type !== 'shell' || spec.command?.trim()) continue;
+      if (spec.meta?.role !== 'verify') {
+        throw new Error('未选择可用的 AI CLI，Shell 任务需要显式提供 command');
+      }
+      spec.command = IS_WIN ? 'Write-Output "Verification skipped: no command"' : 'echo "Verification skipped: no command"';
+    }
+
+    const workflow_id = genId('wf');
     const createdByKey = new Map();
     const createdNodes = [];
     for (const spec of plan.nodes) {
-      let cmd = spec.command || '';
-      if (spec.meta?.role === 'worker' && command) {
-        cmd = command;
-      } else if (spec.cli_type === 'shell' && !cmd) {
-        if (spec.meta?.role === 'verify') {
-          cmd = IS_WIN
-            ? 'Write-Output "Auto-verification passed. Consumed upstream summary:"; Write-Output $env:AEC_UPSTREAM_JSON'
-            : 'echo "Auto-verification passed. Consumed upstream summary:"; echo "$AEC_UPSTREAM_JSON"';
-        } else {
-          const safeText = plan.goal.replace(/"/g, "'");
-          cmd = IS_WIN
-            ? `Write-Output "Task completed: ${safeText}"`
-            : `echo "Task completed: ${safeText}"`;
-        }
-      }
-
       const node = this.bus.createNode({
         type: 'cli',
         title: spec.title,
         cli_type: spec.cli_type,
         prompt: spec.prompt,
-        command: cmd,
+        command: spec.command || '',
         cwd: resolvedCwd,
         verify_cmd: spec.verify_cmd || '',
         isolate_worktree: spec.isolate_worktree !== false,
         x: spec.x,
         y: spec.y,
-        meta: spec.meta,
+        meta: { ...spec.meta, workflow_id },
       });
       createdByKey.set(spec.key, node);
       createdNodes.push(node);
@@ -213,6 +207,7 @@ export class Autopilot {
     }
 
     return {
+      workflow_id,
       mode: plan.mode,
       goal: plan.goal,
       primary_cli: plan.primary_cli,
@@ -383,6 +378,7 @@ export class Autopilot {
     if (!run) return;
     const node = this.bus.getNode(run.node_id);
 
+    if (node?.latest_run_id !== run.run_id) return;
     // 1. Auto-merge ReadyToMerge autopilot runs via SerialMergeQueue
     if (
       run.status === RUN_STATUS.READY_TO_MERGE &&
@@ -390,11 +386,17 @@ export class Autopilot {
       !this._mergingRuns.has(run.run_id)
     ) {
       this._mergingRuns.add(run.run_id);
-      setImmediate(async () => {
+      queueMicrotask(async () => {
         try {
-          await this.mergeQueue.enqueue(run.run_id, {});
-        } catch {
-          // Merge queue already records Conflict/Failed decision for human review
+          if (this._closed) return;
+          const merged = await this.mergeQueue.enqueue(run.run_id);
+          if (merged.status === RUN_STATUS.SETTLED) {
+            this.bus.supersedePendingDecisions({
+              runId: run.run_id, kind: 'merge', reason: 'Auto-merged by Autopilot',
+            });
+          }
+        } catch (err) {
+          console.error(`Autopilot merge failed for ${run.run_id}:`, err.message);
         } finally {
           this._mergingRuns.delete(run.run_id);
         }
@@ -422,7 +424,10 @@ export class Autopilot {
         RUN_STATUS.CANCELLED,
       ].includes(run.status)
     ) {
-      this._drainReadyNodes();
+      // Finalization releases its slot after the synchronous bus event.
+      setImmediate(() => {
+        if (!this._closed) this._drainReadyNodes();
+      });
     }
 
     // 3. Silently schedule background outer-loop evolution on any mature terminal status

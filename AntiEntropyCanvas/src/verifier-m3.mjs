@@ -1,4 +1,4 @@
-import { RUN_STATUS } from './bus.mjs';
+import { RUN_STATUS, SWITCH_REGISTRY } from './bus.mjs';
 
 /**
  * Outer-Loop Module 3 (M3): Denoised Verifier & Anti-Fragile Guardrail Rollback.
@@ -14,7 +14,9 @@ export class DenoisedVerifierM3 {
 
   verify({ minSamples = this.defaultMinSamples } = {}) {
     const safeMin = Math.max(1, Math.min(100, Math.trunc(Number(minSamples) || this.defaultMinSamples)));
-    const observing = this.bus.listSwitchHistory('observing', 30);
+    const observing = this.bus.listSwitchHistory('observing', -1)
+      .filter((h) => SWITCH_REGISTRY[h.switch_key]?.m3_verify !== false);
+    const overlap = new Set(observing.map((h) => h.switch_key)).size > 1;
 
     const results = [];
     let solidifiedCount = 0;
@@ -23,7 +25,16 @@ export class DenoisedVerifierM3 {
 
     for (const hist of observing) {
       // Use monotonic SQLite run rowid boundary to eliminate same-millisecond attribution bleed
-      const postRuns = this.bus.listMatureRunsAfterRowid(hist.after_run_rowid, 200);
+      let postRuns = this.bus.listMatureRunsAfterRowid(hist.after_run_rowid, 200);
+      const metric = SWITCH_REGISTRY[hist.switch_key]?.metric;
+      const attribution = overlap ? { attribution_confidence: 'low' } : {};
+      let note = overlap ? '多开关观察窗重叠，attribution_confidence: low。' : '';
+      if (metric === 'git_failure_rate') {
+        const gitRuns = postRuns.filter((r) => r.worktree_path || r.base_sha);
+        if (gitRuns.length) postRuns = gitRuns;
+        else note += '无 Git 上下文，回退到全部成熟样本。';
+        if (hist.baseline?.git_fallback) note += 'Git 基线回退到全部成熟样本。';
+      }
       const total = postRuns.length;
 
       let settled = 0;
@@ -36,7 +47,10 @@ export class DenoisedVerifierM3 {
       }
 
       const observed = {
+        ...attribution,
+        metric,
         total_mature: total,
+        ...(metric === 'git_failure_rate' && { git_failure_rate: total ? Number(((failed + conflict) / total).toFixed(3)) : 0 }),
         settled,
         failed,
         conflict,
@@ -47,12 +61,13 @@ export class DenoisedVerifierM3 {
       if (total < safeMin) {
         stillObservingCount++;
         results.push({
+          ...attribution,
           switch_history_id: hist.id,
           switch_key: hist.switch_key,
           verdict: 'observing',
           observed,
           needed_samples: safeMin,
-          rationale: `观测样本不足 (${total}/${safeMin})，继续静默观察，避免噪声误判。`,
+          rationale: note + `观测样本不足 (${total}/${safeMin})，继续静默观察，避免噪声误判。`,
         });
         continue;
       }
@@ -68,9 +83,9 @@ export class DenoisedVerifierM3 {
       const baseSettledPm = Math.round(baseSettled * 1000);
       const baseConflictPm = Math.round(baseConflict * 1000);
 
-      const conflictBreach = obsConflictPm >= 400 && obsConflictPm - baseConflictPm >= 150;
+      const conflictBreach = (!metric || metric === 'conflict_rate') && obsConflictPm >= 400 && obsConflictPm - baseConflictPm >= 150;
       const settledBreach =
-        obsSettledPm < 600 &&
+        metric !== 'conflict_rate' && obsSettledPm < 600 &&
         (hasBase ? baseSettledPm - obsSettledPm >= 250 : obsSettledPm <= 340);
 
       if (conflictBreach || settledBreach) {
@@ -82,14 +97,16 @@ export class DenoisedVerifierM3 {
             )}%`
           );
         }
-        if (settledBreach) {
+        if (settledBreach && metric === 'git_failure_rate') {
+          reasons.push(`Git 失败率由基线 ${100 - Math.round(baseSettled * 100)}% 升至 ${Math.round(observed.git_failure_rate * 100)}%`);
+        } else if (settledBreach) {
           reasons.push(
             `验真通过率由基线 ${Math.round(baseSettled * 100)}% 跌至 ${Math.round(
               observed.settled_rate * 100
             )}%`
           );
         }
-        const rationale = `🔴 命中硬护栏（${reasons.join('；')}，样本=${total}），自动回滚 ${
+        const rationale = note + `🔴 命中硬护栏（${reasons.join('；')}，样本=${total}），自动回滚 ${
           hist.switch_key
         }: ${JSON.stringify(hist.new_value)} -> ${JSON.stringify(hist.previous_value)}。`;
 
@@ -103,6 +120,7 @@ export class DenoisedVerifierM3 {
         });
         if (!applied.skipped) rolledBackCount++;
         results.push({
+          ...attribution,
           switch_history_id: hist.id,
           switch_key: hist.switch_key,
           verdict: 'rolled_back',
@@ -112,7 +130,7 @@ export class DenoisedVerifierM3 {
           rationale,
         });
       } else {
-        const rationale = `🟢 去噪验真通过（样本=${total}，Settled 率 ${Math.round(
+        const rationale = note + `🟢 去噪验真通过（样本=${total}，Settled 率 ${Math.round(
           observed.settled_rate * 100
         )}%，冲突率 ${Math.round(observed.conflict_rate * 100)}%），未触发护栏，坚决固化 ${
           hist.switch_key
@@ -128,6 +146,7 @@ export class DenoisedVerifierM3 {
         });
         if (!applied.skipped) solidifiedCount++;
         results.push({
+          ...attribution,
           switch_history_id: hist.id,
           switch_key: hist.switch_key,
           verdict: 'solidified',

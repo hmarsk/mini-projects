@@ -62,11 +62,13 @@ export async function runGitAsync(cwd, args) {
   return String(stdout || '').trim();
 }
 
-export async function runShellCommandAsync(cwd, cmd, timeoutMs = 60_000) {
+export async function runShellCommandAsync(cwd, cmd, timeoutMs = 60_000, env, signal) {
   const file = IS_WIN ? 'powershell.exe' : '/bin/sh';
   const args = IS_WIN ? ['-NoLogo', '-NoProfile', '-Command', cmd] : ['-lc', cmd];
   const { stdout, stderr } = await execFileAsync(file, args, {
     cwd,
+    env,
+    signal,
     encoding: 'utf8',
     timeout: timeoutMs,
     maxBuffer: 4 * 1024 * 1024,
@@ -83,7 +85,7 @@ export function buildSanitizedChildEnv({ cliType, dataDir, extra = {} }) {
   try {
     const providers = loadCliProviders({ dataDir });
     const active = providers.find((p) => p.id === cliType);
-    if (active?.api_key_env) allowedProviderKeys.add(active.api_key_env);
+    if (cliType !== 'shell' && active?.api_key_env) allowedProviderKeys.add(active.api_key_env);
   } catch {}
   // Allow native CLI auth env vars for the active CLI only
   if (cliType === 'codex') allowedProviderKeys.add('OPENAI_API_KEY');
@@ -153,7 +155,7 @@ export class RunExecutor extends EventEmitter {
     fs.mkdirSync(this.logsDir, { recursive: true });
 
     this.active = new Map(); // runId -> { proc, abortController, logStream, ring, cancelling, leaseTimer, ... }
-    this.pendingSlots = new Set(); // runIds reserved synchronously before setImmediate provision
+    this.pendingSlots = new Map(); // runId -> nodeId reserved before setImmediate
     this.ringArchive = new Map(); // runId -> last ring string (LRU bounded)
     this.nextPortOffset = 100;
     this.closed = false;
@@ -342,7 +344,8 @@ export class RunExecutor extends EventEmitter {
     if (!entry) {
       const run = this.bus.getRun(runId);
       if (run && [RUN_STATUS.QUEUED, RUN_STATUS.PROVISIONING].includes(run.status)) {
-        this.bus.updateRun(runId, { status: RUN_STATUS.CANCELLED, finished_at: nowIso() });
+        this.pendingSlots.delete(runId);
+        this.bus.updateRun(runId, { status: RUN_STATUS.CANCELLED, finished_at: nowIso(), lease_expires_at: null });
         return { ok: true };
       }
       return { ok: false, reason: 'Run is not active' };
@@ -364,6 +367,11 @@ export class RunExecutor extends EventEmitter {
   startNodeRun(nodeId) {
     const node = this.bus.getNode(nodeId);
     if (!node) throw new Error(`Node not found: ${nodeId}`);
+    if ([...this.pendingSlots.values()].includes(nodeId) ||
+        [...this.active.values()].some((entry) => entry.nodeId === nodeId) ||
+        node.status === RUN_STATUS.MERGING) {
+      throw Object.assign(new Error('Node already has an active run'), { statusCode: 409 });
+    }
     if (node.type === 'capsule') {
       throw new Error('Cannot execute an Artifact Capsule directly; expand it first');
     }
@@ -387,7 +395,7 @@ export class RunExecutor extends EventEmitter {
       this.allowedRoots
     );
 
-    this.pendingSlots.add(runId);
+    this.pendingSlots.set(runId, nodeId);
     let run;
     try {
       run = this.bus.createRun({
@@ -405,11 +413,20 @@ export class RunExecutor extends EventEmitter {
     }
 
     // Provision asynchronously so HTTP caller gets runId immediately
-    setImmediate(() => this._provisionAndExecute(node, run, targetCwd, logPath));
+    setImmediate(() => {
+      if (!this.pendingSlots.delete(runId) || this.closed) return;
+      const status = this.bus.getRun(runId)?.status;
+      if (status === RUN_STATUS.CANCELLING) {
+        this.bus.updateRun(runId, { status: RUN_STATUS.CANCELLED, finished_at: nowIso(), lease_expires_at: null });
+      } else if (status === RUN_STATUS.PROVISIONING) {
+        this._provisionAndExecute(node, run, targetCwd, logPath);
+      }
+    });
     return run;
   }
 
   _appendLog(entry, chunk) {
+    if (entry.logStream.writableEnded) return;
     const str = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
     entry.logStream.write(str);
     entry.ring += str;
@@ -425,6 +442,11 @@ export class RunExecutor extends EventEmitter {
       const oldest = this.ringArchive.keys().next().value;
       this.ringArchive.delete(oldest);
     }
+  }
+
+  _isCancelled(entry) {
+    return entry.cancelling || this.closed ||
+      [RUN_STATUS.CANCELLING, RUN_STATUS.CANCELLED].includes(this.bus.getRun(entry.runId)?.status);
   }
 
   async _provisionAndExecute(node, run, targetCwd, logPath) {
@@ -443,7 +465,6 @@ export class RunExecutor extends EventEmitter {
       baseSha: '',
       waitingDecisionCreated: false,
     };
-    this.pendingSlots.delete(run.run_id);
     this.active.set(run.run_id, entry);
 
     const switches = this.bus.getSwitches();
@@ -476,6 +497,7 @@ export class RunExecutor extends EventEmitter {
 
       if (repoRoot && wantsWorktree && hasGitHead(repoRoot)) {
         const baseSha = await runGitAsync(repoRoot, ['rev-parse', 'HEAD']);
+        if (this._isCancelled(entry)) return this._finalizeRun(entry, node, 130, execCwd, '');
         const branchName = `aec/${run.run_id}`;
         const wtBase = path.join(repoRoot, '.aec-worktrees');
         fs.mkdirSync(wtBase, { recursive: true });
@@ -489,6 +511,7 @@ export class RunExecutor extends EventEmitter {
         entry.branchName = branchName;
         entry.baseSha = baseSha;
         execCwd = wtPath;
+        if (this._isCancelled(entry)) return this._finalizeRun(entry, node, 130, execCwd, '');
 
         this.bus.updateRun(run.run_id, {
           base_sha: baseSha,
@@ -520,8 +543,10 @@ export class RunExecutor extends EventEmitter {
         dataDir: this.providerDir,
       });
 
+      if (this._isCancelled(entry)) return this._finalizeRun(entry, node, 130, execCwd, '');
       armTimeout();
       if (spec.mode === 'http_api') {
+        entry.started = true;
         await this._executeHttpApi(entry, node, run, spec, execCwd);
         return;
       }
@@ -553,6 +578,7 @@ export class RunExecutor extends EventEmitter {
         },
       });
 
+      if (this._isCancelled(entry)) return this._finalizeRun(entry, node, 130, execCwd, '');
       const proc = spawn(spec.file, spec.args, {
         cwd: execCwd,
         env,
@@ -561,6 +587,7 @@ export class RunExecutor extends EventEmitter {
         stdio: ['pipe', 'pipe', 'pipe'],
       });
 
+      entry.started = true;
       entry.proc = proc;
       this.bus.updateRun(run.run_id, {
         status: RUN_STATUS.RUNNING,
@@ -613,37 +640,37 @@ export class RunExecutor extends EventEmitter {
     }
   }
 
+  async _finishCancelled(entry, exitCode) {
+    if (!entry.started && entry.worktreePath) {
+      try {
+        await runGitAsync(entry.repoRoot, ['worktree', 'remove', '--force', entry.worktreePath]);
+        await runGitAsync(entry.repoRoot, ['branch', '-D', entry.branchName]);
+      } catch (err) {
+        if (!this.closed) this._appendLog(entry, `[bus-G] Worktree cleanup failed: ${err.message}\n`);
+      }
+    }
+    if (this.closed) return;
+    this._appendLog(entry, '\n[bus-G] Run cancelled.\n');
+    this.bus.updateRun(entry.runId, {
+      status: RUN_STATUS.CANCELLED,
+      error_message: entry.timeoutError || '',
+      exit_code: exitCode,
+      finished_at: nowIso(),
+      lease_expires_at: null,
+    });
+  }
+
   async _finalizeRun(entry, node, exitCode, execCwd, errMsg) {
-    if (entry.finalized || this.closed) return;
+    if (entry.finalized) return;
     entry.finalized = true;
+    entry.proc = null;
     clearTimeout(entry.timeoutTimer);
+    clearInterval(entry.leaseTimer);
 
     try {
-      if (entry.leaseTimer) clearInterval(entry.leaseTimer);
-      this.active.delete(entry.runId);
-      this._storeRingArchive(entry.runId, entry.ring);
-      if (this.closed) {
-        try {
-          entry.logStream.end();
-        } catch {}
-        return;
-      }
-
-    if (entry.cancelling) {
-      this._appendLog(entry, '\n[bus-G] Run cancelled.\n');
-      entry.logStream.end();
-      this.bus.updateRun(entry.runId, {
-        status: RUN_STATUS.CANCELLED,
-        error_message: entry.timeoutError || '',
-        exit_code: exitCode,
-        finished_at: nowIso(),
-        lease_expires_at: null,
-      });
-      return;
-    }
+      if (this._isCancelled(entry)) return await this._finishCancelled(entry, exitCode);
 
     if (exitCode !== 0 || errMsg) {
-      entry.logStream.end();
       const summary = summarizeOutput(entry.ring, exitCode);
       this.bus.saveArtifact({
         run_id: entry.runId,
@@ -677,10 +704,14 @@ export class RunExecutor extends EventEmitter {
         this.bus.updateRun(entry.runId, { status: RUN_STATUS.VERIFYING });
         this._appendLog(entry, `\n[bus-G] Running node verify gate: ${node.verify_cmd}\n`);
         try {
-          const vOut = await runShellCommandAsync(execCwd, node.verify_cmd, 60_000);
+          if (this._isCancelled(entry)) return await this._finishCancelled(entry, exitCode);
+          entry.abortController = new AbortController();
+          const env = buildSanitizedChildEnv({ cliType: 'shell', dataDir: this.providerDir });
+          const vOut = await runShellCommandAsync(execCwd, node.verify_cmd, 60_000, env, entry.abortController.signal);
           this._appendLog(entry, `${vOut}\n[bus-G] Verify gate PASSED.\n`);
           verifyNote = 'pass';
         } catch (vErr) {
+          if (this._isCancelled(entry)) return await this._finishCancelled(entry, exitCode);
           verifyPassed = false;
           verifyNote = `fail: ${vErr.message}`;
           this._appendLog(entry, `[bus-G] Verify gate FAILED: ${vErr.message}\n`);
@@ -688,6 +719,7 @@ export class RunExecutor extends EventEmitter {
       }
     }
 
+    if (this._isCancelled(entry)) return await this._finishCancelled(entry, exitCode);
     // Snapshot Git worktree changes (detects BOTH uncommitted diffs AND self-committed CLI commits!)
     let headSha = entry.baseSha;
     let changedFiles = [];
@@ -735,8 +767,7 @@ export class RunExecutor extends EventEmitter {
       }
     }
 
-    entry.logStream.end();
-    if (this.closed) return;
+    if (this._isCancelled(entry)) return await this._finishCancelled(entry, exitCode);
 
     const summary = summarizeOutput(entry.ring, exitCode);
     const nextStatus =
@@ -764,7 +795,7 @@ export class RunExecutor extends EventEmitter {
         ...(snapshotFailed ? [snapshotError] : []),
       ],
       raw_log_ref: path.join(this.logsDir, `${entry.runId}.log`),
-      verified: nextStatus === RUN_STATUS.SETTLED,
+      verified: nextStatus === RUN_STATUS.SETTLED && verifyNote === 'pass',
     });
 
     this.bus.updateRun(entry.runId, {
@@ -787,9 +818,10 @@ export class RunExecutor extends EventEmitter {
     }
     } catch {
       // Suppress post-shutdown async finalize errors when workspace session is evicted
-      try {
-        entry.logStream.end();
-      } catch {}
+    } finally {
+      this.active.delete(entry.runId);
+      this._storeRingArchive(entry.runId, entry.ring);
+      entry.logStream.end();
     }
   }
 

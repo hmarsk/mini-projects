@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { RUN_STATUS, nowIso } from './bus.mjs';
-import { getGitRoot, runGitAsync, runShellCommandAsync } from './executor.mjs';
+import { buildSanitizedChildEnv, getGitRoot, runGitAsync, runShellCommandAsync } from './executor.mjs';
 
 /**
  * Serialized Per-Repository Merge Queue with Isolated Staging Worktree Verification.
@@ -11,25 +11,38 @@ import { getGitRoot, runGitAsync, runShellCommandAsync } from './executor.mjs';
  * - Maintains independent serial queues per repository root.
  */
 export class SerialMergeQueue {
-  constructor({ bus, defaultCwd, disableShell = false }) {
+  constructor({ bus, defaultCwd, disableShell = false, providerDir, sharedChains = new Map() }) {
     this.bus = bus;
     this.defaultCwd = defaultCwd || process.cwd();
     this.disableShell = Boolean(disableShell);
-    this.chainsByRepo = new Map(); // repoRoot -> Promise chain
+    this.providerDir = providerDir;
+    this.localPendingCount = 0;
+    this.chainsByRepo = sharedChains; // repoRoot -> Promise chain
+  }
+
+  isBusy() {
+    return this.localPendingCount > 0;
   }
 
   enqueue(runId, { verifyCmd = '' } = {}) {
     const run = this.bus.getRun(runId);
     const node = run ? this.bus.getNode(run.node_id) : null;
     const baseCwd = node?.cwd ? path.resolve(node.cwd) : this.defaultCwd;
-    const repoKey = getGitRoot(baseCwd) || baseCwd;
+    const repo = getGitRoot(baseCwd) || baseCwd;
+    let root;
+    try { root = fs.realpathSync(repo); }
+    catch { root = path.resolve(repo); }
+    const repoKey = process.platform === 'win32' ? root.toLowerCase() : root;
+    this.localPendingCount++;
 
     const prev = this.chainsByRepo.get(repoKey) || Promise.resolve();
     const task = prev.then(() => this._processMerge(runId, verifyCmd));
-    this.chainsByRepo.set(
-      repoKey,
-      task.catch(() => {})
-    );
+    const release = () => {
+      this.localPendingCount--;
+      if (this.chainsByRepo.get(repoKey) === chain) this.chainsByRepo.delete(repoKey);
+    };
+    const chain = task.then(release, release);
+    this.chainsByRepo.set(repoKey, chain);
     return task;
   }
 
@@ -78,18 +91,20 @@ export class SerialMergeQueue {
 
     this.bus.updateRun(runId, { status: RUN_STATUS.MERGING });
 
-    const preMergeSha = await runGitAsync(repoRoot, ['rev-parse', 'HEAD']);
-    const switches = this.bus.getSwitches();
-    const autoVerify = Boolean(switches.auto_verify_on_merge?.value ?? true);
-    const verifyCmd = String(overrideVerifyCmd || node.verify_cmd || '').trim();
-
-    // 1. Provision isolated staging worktree at preMergeSha (detached HEAD)
-    const wtBase = path.join(repoRoot, '.aec-worktrees');
-    fs.mkdirSync(wtBase, { recursive: true });
-    const stagingPath = path.join(wtBase, `staging-${runId}`);
-
+    let stagingPath;
     try {
-      await runGitAsync(repoRoot, ['worktree', 'add', '--detach', stagingPath, preMergeSha]);
+      const preMergeSha = await runGitAsync(repoRoot, ['rev-parse', 'HEAD']);
+      const switches = this.bus.getSwitches();
+      const autoVerify = Boolean(switches.auto_verify_on_merge?.value ?? true);
+      const verifyCmd = String(overrideVerifyCmd || node.verify_cmd || '').trim();
+
+      // 1. Provision isolated staging worktree at preMergeSha (detached HEAD)
+      const wtBase = path.join(repoRoot, '.aec-worktrees');
+      fs.mkdirSync(wtBase, { recursive: true });
+      const targetPath = path.join(wtBase, `staging-${runId}`);
+
+      await runGitAsync(repoRoot, ['worktree', 'add', '--detach', targetPath, preMergeSha]);
+      stagingPath = targetPath;
 
       // 2. Attempt no-ff merge inside staging worktree (never touches main working tree)
       try {
@@ -122,10 +137,24 @@ export class SerialMergeQueue {
       }
 
       // 3. Post-Merge Combination Verification inside staging worktree
+      let postMergeVerify = autoVerify && verifyCmd && this.disableShell ? 'blocked' : 'skipped';
+      const recordVerification = (headSha) => {
+        const art = this.bus.getArtifactByRunId(runId);
+        if (art) this.bus.saveArtifact({
+          ...art,
+          head_sha: headSha ?? art.head_sha,
+          assertions: { ...art.assertions, post_merge_verify: postMergeVerify },
+          verified: postMergeVerify === 'passed',
+        });
+      };
       if (autoVerify && verifyCmd && !this.disableShell) {
         try {
-          await runShellCommandAsync(stagingPath, verifyCmd, 90_000);
+          const env = buildSanitizedChildEnv({ cliType: 'shell', dataDir: this.providerDir });
+          await runShellCommandAsync(stagingPath, verifyCmd, 90_000, env);
+          postMergeVerify = 'passed';
         } catch (vErr) {
+          postMergeVerify = 'failed';
+          recordVerification();
           const msg = `Post-merge combination verify failed in staging worktree (main untouched at ${preMergeSha.slice(0, 7)}): ${vErr.message}`;
           this.bus.updateRun(runId, {
             status: RUN_STATUS.FAILED,
@@ -167,7 +196,7 @@ export class SerialMergeQueue {
         return { ok: false, status: RUN_STATUS.READY_TO_MERGE, error: msg };
       }
 
-      // Atomic fast-forward main to the already-verified merge commit
+      // Atomic fast-forward main to the staged merge commit
       await runGitAsync(repoRoot, ['merge', '--ff-only', stagedSha]);
 
       // 5. Clean up isolated worktree & temporary branch
@@ -182,16 +211,7 @@ export class SerialMergeQueue {
         } catch {}
       }
 
-      // 6. Mark THIS run's artifact as truly verified (enters Ground Truth R)
-      const art = this.bus.getArtifactByRunId(runId);
-      if (art) {
-        this.bus.saveArtifact({
-          ...art,
-          head_sha: stagedSha,
-          assertions: { ...art.assertions, post_merge_verify: verifyCmd ? 'pass' : 'skipped' },
-          verified: true,
-        });
-      }
+      recordVerification(stagedSha);
 
       this.bus.updateRun(runId, {
         status: RUN_STATUS.SETTLED,
@@ -201,8 +221,17 @@ export class SerialMergeQueue {
       });
 
       return { ok: true, status: RUN_STATUS.SETTLED, merged_sha: stagedSha };
+    } catch (err) {
+      if (this.bus.getRun(runId)?.status === RUN_STATUS.MERGING) {
+        const msg = `Merge failed for ${runId}: ${err.message}`;
+        this.bus.updateRun(runId, { status: RUN_STATUS.READY_TO_MERGE, error_message: msg });
+        this.bus.createDecision({
+          kind: 'merge', node_id: node.id, run_id: runId, title: `[合入异常，可重试] ${node.title}`, detail: msg,
+        });
+      }
+      throw err;
     } finally {
-      if (fs.existsSync(stagingPath)) {
+      if (stagingPath && fs.existsSync(stagingPath)) {
         try {
           await runGitAsync(repoRoot, ['worktree', 'remove', '--force', stagingPath]);
         } catch {

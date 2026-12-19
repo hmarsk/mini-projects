@@ -1,3 +1,4 @@
+import { isSafeWebhookUrl } from './notifier.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -8,6 +9,16 @@ import { detectOwnershipConflicts } from './planner.mjs';
 export const SCHEMA_VERSION = '1.0';
 export const MAX_ARTIFACT_SUMMARY_CHARS = 3200; // ~1k tokens hard cap
 export const MAX_DISTILLED_MEMORY_CHARS = 4800; // ~1.5k tokens hard cap
+
+export const SWITCH_REGISTRY = Object.freeze({
+  max_concurrent_runs: { category: 'execution', m3_verify: true, metric: 'conflict_rate' },
+  enforce_worktree_isolation: { category: 'isolation', m3_verify: true, metric: 'git_failure_rate' },
+  auto_verify_on_merge: { category: 'verification', m3_verify: true, metric: 'settled_rate' },
+  run_timeout_seconds: { category: 'execution', m3_verify: false },
+  lru_terminal_budget: { category: 'ui', m3_verify: false },
+  stale_node_hours: { category: 'ui', m3_verify: false },
+  webhook_url: { category: 'notification', m3_verify: false },
+});
 
 export const RUN_STATUS = Object.freeze({
   QUEUED: 'Queued',
@@ -172,6 +183,8 @@ export class StrategyBusG extends EventEmitter {
         created_at TEXT NOT NULL
       );
 
+      CREATE INDEX IF NOT EXISTS artifacts_by_run ON artifacts(run_id, created_at DESC);
+
       CREATE TABLE IF NOT EXISTS decisions (
         id TEXT PRIMARY KEY,
         kind TEXT NOT NULL,            -- merge | interrupt | policy | plan
@@ -298,6 +311,9 @@ export class StrategyBusG extends EventEmitter {
   setSwitch(key, value, { source = 'manual', proposalId = null, recordHistory = true } = {}) {
     const k = String(key || '').trim();
     if (!k) throw new Error('Switch key is required');
+    if (k === 'webhook_url' && value !== '' && !isSafeWebhookUrl(value)) {
+      throw new Error('webhook_url 必须是安全的 HTTP(S) 地址，默认禁止私网和本机地址，可用空字符串清空');
+    }
     if (k === 'run_timeout_seconds') {
       if (!Number.isFinite(value) || value < 0 || value * 1000 > 2147483647) {
         throw new Error('Invalid run_timeout_seconds');
@@ -326,7 +342,7 @@ export class StrategyBusG extends EventEmitter {
       )
       .run(k, newJson, k, ts);
 
-    if (recordHistory && prevJson !== newJson) {
+    if (recordHistory && prevJson !== newJson && SWITCH_REGISTRY[k]?.m3_verify !== false) {
       // Mark any older still-observing change on the same switch_key as superseded
       this.db
         .prepare(
@@ -334,7 +350,7 @@ export class StrategyBusG extends EventEmitter {
         )
         .run(ts, k);
 
-      const baseline = this.getMatureTelemetry({ windowRuns: 50 });
+      const baseline = this.getMatureTelemetry({ gitOnly: SWITCH_REGISTRY[k]?.metric === 'git_failure_rate' });
       const maxRunRow = this.db.prepare('SELECT COALESCE(MAX(rowid), 0) AS max_id FROM runs').get();
       const afterRunRowid = Number(maxRunRow?.max_id || 0);
       const histStatus = source === 'rollback' ? 'solidified' : 'observing';
@@ -358,6 +374,7 @@ export class StrategyBusG extends EventEmitter {
             settled_rate: baseline.settled_rate,
             conflict_rate: baseline.conflict_rate,
             failed: baseline.failed,
+            git_fallback: baseline.git_fallback,
             conflict: baseline.conflict,
           }),
           afterRunRowid,
@@ -756,13 +773,14 @@ export class StrategyBusG extends EventEmitter {
   listActiveRuns() {
     return this.db
       .prepare(
-        `SELECT * FROM runs WHERE status IN (?, ?, ?, ?, ?, ?)`
+        `SELECT * FROM runs WHERE status IN (?, ?, ?, ?, ?, ?, ?)`
       )
       .all(
         RUN_STATUS.QUEUED,
         RUN_STATUS.PROVISIONING,
         RUN_STATUS.RUNNING,
         RUN_STATUS.WAITING_INPUT,
+        RUN_STATUS.VERIFYING,
         RUN_STATUS.CANCELLING,
         RUN_STATUS.MERGING
       );
@@ -797,10 +815,11 @@ export class StrategyBusG extends EventEmitter {
     params.push(runId);
     this.db.prepare(`UPDATE runs SET ${sets.join(', ')} WHERE run_id = ?`).run(...params);
     const updated = this.getRun(runId);
-    if (patch.status !== undefined) {
+    if (patch.status !== undefined && this.getNode(existing.node_id)?.latest_run_id === runId) {
       this.updateNode(existing.node_id, { status: patch.status });
     }
-    this._emitChange('run.updated', updated);
+    const leaseOnly = sets.length === 1 && patch.lease_expires_at !== undefined;
+    this._emitChange('run.updated', leaseOnly ? { ...updated, lease_only: true } : updated);
     return updated;
   }
 
@@ -831,7 +850,8 @@ export class StrategyBusG extends EventEmitter {
         env.created_at
       );
 
-    if (env.node_id) {
+    const node = env.node_id && this.getNode(env.node_id);
+    if (node && (!node.latest_run_id || node.latest_run_id === env.run_id)) {
       this.updateNode(env.node_id, { latest_artifact_id: env.artifact_id });
       this.db
         .prepare('UPDATE edges SET artifact_id = ? WHERE source_id = ?')
@@ -868,7 +888,7 @@ export class StrategyBusG extends EventEmitter {
 
   getArtifactByRunId(runId) {
     const row = this.db
-      .prepare('SELECT * FROM artifacts WHERE run_id = ? ORDER BY created_at DESC LIMIT 1')
+      .prepare('SELECT * FROM artifacts WHERE run_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1')
       .get(runId);
     return this._hydrateArtifact(row);
   }
@@ -916,25 +936,35 @@ export class StrategyBusG extends EventEmitter {
     if (!['approved', 'rejected'].includes(status)) {
       throw new Error('Decision status must be approved or rejected');
     }
-    const existing = this.db.prepare('SELECT * FROM decisions WHERE id = ?').get(id);
-    if (!existing) return null;
-    const ts = nowIso();
-    this.db
-      .prepare('UPDATE decisions SET status = ?, reason = ?, resolved_at = ? WHERE id = ?')
-      .run(status, String(reason || ''), ts, id);
-
     let pinnedRule = null;
-    if (status === 'rejected' && reason.trim() && pinRule) {
-      pinnedRule = this.addMemoryRule({
-        tier: 'pinned',
-        rule_text: reason.trim(),
-        source_decision_id: id,
-      });
+    let updated;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      updated = this.db.prepare(
+        "UPDATE decisions SET status = ?, reason = ?, resolved_at = ? WHERE id = ? AND status = 'pending' RETURNING *"
+      ).get(status, String(reason || ''), nowIso(), id);
+      if (!updated && this.db.prepare('SELECT 1 FROM decisions WHERE id = ?').get(id)) {
+        throw Object.assign(new Error('Decision already resolved'), { statusCode: 409 });
+      }
+      if (updated && status === 'rejected' && reason.trim() && pinRule) {
+        pinnedRule = this.addMemoryRule({ tier: 'pinned', rule_text: reason.trim(), source_decision_id: id });
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
     }
-
-    const updated = this.db.prepare('SELECT * FROM decisions WHERE id = ?').get(id);
+    if (!updated) return null;
     this._emitChange('decision.resolved', { decision: updated, pinned_rule: pinnedRule });
     return { decision: updated, pinned_rule: pinnedRule };
+  }
+
+  supersedePendingDecisions({ runId, kind, reason }) {
+    const rows = this.db.prepare(
+      "UPDATE decisions SET status = 'superseded', reason = ?, resolved_at = ? WHERE run_id = ? AND kind = ? AND status = 'pending' RETURNING *"
+    ).all(reason, nowIso(), runId, kind);
+    for (const decision of rows) this._emitChange('decision.resolved', { decision, pinned_rule: null });
+    return rows.length;
   }
 
   // ---------- G-4 Tiered Fixed-Length Memory ----------
@@ -989,7 +1019,21 @@ export class StrategyBusG extends EventEmitter {
   }
 
   toggleMemoryRule(id, active) {
-    this.db.prepare('UPDATE memory_rules SET active = ? WHERE id = ?').run(active ? 1 : 0, id);
+    if (active) this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('UPDATE memory_rules SET active = ? WHERE id = ?').run(active ? 1 : 0, id);
+      if (active) {
+        const used = this.db.prepare("SELECT rule_text FROM memory_rules WHERE tier = 'distilled' AND active = 1")
+          .all().reduce((sum, row) => sum + row.rule_text.length, 0);
+        if (used > MAX_DISTILLED_MEMORY_CHARS) {
+          throw Object.assign(new Error('Distilled memory budget exceeded'), { statusCode: 400 });
+        }
+        this.db.exec('COMMIT');
+      }
+    } catch (err) {
+      if (active) this.db.exec('ROLLBACK');
+      throw err;
+    }
     this._emitChange('memory.updated', this.listMemoryRules());
     return this.listMemoryRules();
   }
@@ -1008,25 +1052,46 @@ export class StrategyBusG extends EventEmitter {
    * Enforces MAX_DISTILLED_MEMORY_CHARS hard budget inside a single SQLite transaction.
    */
   replaceDistilledRules(ruleTexts) {
-    const cleanList = [...new Set((ruleTexts || []).map((t) => String(t || '').trim()).filter(Boolean))];
+    const fingerprint = (text) => text.trim().replace(/\s+/g, ' ').toLowerCase();
+    const wanted = new Map();
+    for (const raw of ruleTexts || []) {
+      const text = String(raw || '').trim();
+      const key = fingerprint(text);
+      if (key && !wanted.has(key)) wanted.set(key, text);
+    }
     const ts = nowIso();
     const inserted = [];
     let usedChars = 0;
 
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      this.db.prepare("UPDATE memory_rules SET active = 0 WHERE tier = 'distilled' AND active = 1").run();
+      const rows = this.db.prepare(
+        "SELECT id, rule_text, active FROM memory_rules WHERE tier = 'distilled' ORDER BY active, rowid"
+      ).all();
+      const existing = new Map(rows.map((row) => [fingerprint(row.rule_text), row]));
+      const retained = new Set();
+      const toggle = this.db.prepare('UPDATE memory_rules SET active = ? WHERE id = ?');
       const insertStmt = this.db.prepare(
         `INSERT INTO memory_rules (id, tier, rule_text, source_decision_id, hit_count, active, created_at)
          VALUES (?, 'distilled', ?, NULL, 0, 1, ?)`
       );
 
-      for (const text of cleanList) {
-        if (usedChars + text.length > MAX_DISTILLED_MEMORY_CHARS) break;
+      for (const [key, candidate] of wanted) {
+        const row = existing.get(key);
+        const text = row?.rule_text ?? candidate;
+        if (usedChars + text.length > MAX_DISTILLED_MEMORY_CHARS) continue;
+        usedChars += text.length;
+        if (row) {
+          retained.add(row.id);
+          if (!row.active) toggle.run(1, row.id);
+          continue;
+        }
         const id = genId('mem');
         insertStmt.run(id, text, ts);
-        usedChars += text.length;
         inserted.push({ id, tier: 'distilled', rule_text: text, active: true, created_at: ts });
+      }
+      for (const row of rows) {
+        if (row.active && !retained.has(row.id)) toggle.run(0, row.id);
       }
       this.db.exec('COMMIT');
     } catch (err) {
@@ -1116,14 +1181,6 @@ export class StrategyBusG extends EventEmitter {
       throw new Error('Proposal status must be approved or rejected');
     }
     const reasonStr = String(reason ?? '');
-    const existing = this._hydrateProposal(
-      this.db.prepare('SELECT * FROM proposals WHERE id = ?').get(id)
-    );
-    if (!existing) return null;
-    if (existing.status !== 'pending') {
-      throw new Error(`Proposal ${id} is already ${existing.status}`);
-    }
-
     const ts = nowIso();
     let appliedSwitch = null;
     let prunedRuleId = null;
@@ -1131,6 +1188,18 @@ export class StrategyBusG extends EventEmitter {
 
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      const existing = this._hydrateProposal(this.db.prepare('SELECT * FROM proposals WHERE id = ?').get(id));
+      if (!existing) {
+        this.db.exec('COMMIT');
+        return null;
+      }
+      if (existing.status !== 'pending') {
+        throw Object.assign(new Error('Proposal already resolved'), { statusCode: 409 });
+      }
+      if (status === 'approved' && existing.switch_key && existing.evidence?.current_value !== undefined &&
+          JSON.stringify(this.getSwitches()[existing.switch_key]?.value) !== JSON.stringify(existing.evidence.current_value)) {
+        throw Object.assign(new Error('开关已变更，请重新运行 M1 分析'), { statusCode: 409 });
+      }
       this.db
         .prepare('UPDATE proposals SET status = ?, reason = ?, resolved_at = ? WHERE id = ?')
         .run(status, reasonStr, ts, id);
@@ -1177,19 +1246,27 @@ export class StrategyBusG extends EventEmitter {
   }
 
   // ---------- Mature-Window Telemetry (Truth Hygiene: Loss Mask = 0 for unverified) ----------
-  getMatureTelemetry({ windowRuns = 50 } = {}) {
+  getMatureTelemetry({ windowRuns = 50, gitOnly = false } = {}) {
     const parsedWindow = Number(windowRuns);
     const safeWindow = Number.isFinite(parsedWindow)
       ? Math.max(1, Math.min(500, Math.trunc(parsedWindow)))
       : 50;
-    const matureRows = this.db
+    let matureRows = this.db
       .prepare(
-        `SELECT * FROM runs
+        `SELECT runs.*, (SELECT verified FROM artifacts WHERE artifacts.run_id = runs.run_id
+                         ORDER BY created_at DESC, rowid DESC LIMIT 1) AS verified FROM runs
          WHERE status IN (?, ?, ?)
          ORDER BY started_at DESC
          LIMIT ?`
       )
       .all(RUN_STATUS.SETTLED, RUN_STATUS.FAILED, RUN_STATUS.CONFLICT, safeWindow);
+
+    let gitFallback;
+    if (gitOnly) {
+      const gitRows = matureRows.filter((r) => r.worktree_path || r.base_sha);
+      if (gitRows.length) matureRows = gitRows;
+      else gitFallback = true;
+    }
 
     const average = (rows) => {
       const times = rows.map((r) => Date.parse(r.finished_at) - Date.parse(r.started_at))
@@ -1198,6 +1275,7 @@ export class StrategyBusG extends EventEmitter {
     };
     const byCli = Object.create(null);
     let settled = 0;
+    let verifiedSettled = 0;
     let failed = 0;
     let conflict = 0;
 
@@ -1209,6 +1287,7 @@ export class StrategyBusG extends EventEmitter {
       bucket.total++;
       if (r.status === RUN_STATUS.SETTLED) {
         settled++;
+        if (r.verified) verifiedSettled++;
         bucket.settled++;
       } else if (r.status === RUN_STATUS.CONFLICT) {
         conflict++;
@@ -1234,8 +1313,11 @@ export class StrategyBusG extends EventEmitter {
 
     return {
       window_runs: safeWindow,
+      ...(gitFallback && { git_fallback: true }),
       total_mature: total,
       settled,
+      verified_settled: verifiedSettled,
+      unverified_settled: settled - verifiedSettled,
       failed,
       conflict,
       settled_rate: total > 0 ? Number((settled / total).toFixed(3)) : 0,
@@ -1443,7 +1525,12 @@ export class StrategyBusG extends EventEmitter {
           UNION SELECT latest_run_id FROM nodes WHERE archived = 0 AND latest_run_id IS NOT NULL
         ) ORDER BY started_at DESC
       `).all(),
-      artifacts: this.listArtifacts(60),
+      artifacts: this.db.prepare(`
+        SELECT * FROM artifacts WHERE artifact_id IN (
+          SELECT artifact_id FROM (SELECT artifact_id FROM artifacts ORDER BY created_at DESC LIMIT 60)
+          UNION SELECT latest_artifact_id FROM nodes WHERE archived = 0 AND latest_artifact_id IS NOT NULL
+        ) ORDER BY created_at DESC
+      `).all().map((row) => this._hydrateArtifact(row)),
       decisions: this.listDecisions(),
       proposals: this.listProposals(),
       switch_history: this.listSwitchHistory(null, 30),

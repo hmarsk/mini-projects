@@ -1,8 +1,8 @@
-export function exportReport(bus) {
+export function exportReport(bus, { workflow_id } = {}) {
   const time = new Date().toISOString();
-  const nodes = bus.listNodes({ includeArchived: true });
+  const nodes = bus.listNodes({ includeArchived: true }).filter((n) => !workflow_id || n.meta.workflow_id === workflow_id);
   const ids = new Map(nodes.map((n, i) => [n.id, 'n' + i]));
-  const artifacts = bus.listArtifacts(-1);
+  const artifacts = bus.listArtifacts(-1).filter((a) => !workflow_id || ids.has(a.node_id));
   const files = new Set(artifacts.flatMap((a) => a.changed_files));
   const lines = ['# 研发复盘报告', '', time, '', '## 工作流拓扑', '', '```mermaid', 'flowchart LR'];
   for (const n of nodes) {
@@ -22,12 +22,14 @@ export function exportReport(bus) {
     lines.push('', `### ${n.title}`, '', `${n.status} · 耗时 ${run ? ms + ' ms' : '—'}`, '',
       (artifact?.summary || run?.error_message || '暂无摘要').replace(/^/gm, '> '));
   }
-  lines.push('', '## 变更文件', '', ...[...files].sort().map((file) => '- ' + file),
-    '', '## G-3 验真记录', '');
-  for (const v of bus.listVerifications(-1)) {
-    lines.push(`- ${v.created_at} · ${v.switch_key} · ${v.verdict} · ${v.rationale}`);
+  lines.push('', '## 变更文件', '', ...[...files].sort().map((file) => '- ' + file));
+  if (!workflow_id) {
+    lines.push('', '## G-3 验真记录', '');
+    for (const v of bus.listVerifications(-1)) {
+      lines.push(`- ${v.created_at} · ${v.switch_key} · ${v.verdict} · ${v.rationale}`);
+    }
+    lines.push('', '## G-4 团队规矩', '');
+    for (const rule of bus.listMemoryRules()) lines.push(`- [${rule.tier}] ${rule.rule_text}`);
   }
-  lines.push('', '## G-4 团队规矩', '');
-  for (const rule of bus.listMemoryRules()) lines.push(`- [${rule.tier}] ${rule.rule_text}`);
   return { markdown: lines.join('\n') + '\n', filename: 'AEC-report-' + time.slice(0, 10) + '.md' };
 }

@@ -39,17 +39,19 @@ export function listBlueprints(bus) {
     .map((row) => JSON.parse(row.definition)));
 }
 
-export function saveBlueprint(bus, { name }) {
-  const nodes = bus.listNodes().filter((n) => n.type !== 'capsule').map((n) => {
+export function saveBlueprint(bus, { name, workflow_id }) {
+  const tasks = bus.listNodes().filter((n) => n.type !== 'capsule' && (!workflow_id || n.meta.workflow_id === workflow_id));
+  const keys = new Set(tasks.map((n) => n.id));
+  const nodes = tasks.map((n) => {
     const { role, owned_paths, target_worker_ids } = n.meta;
     return {
       key: n.id, title: n.title, prompt: n.prompt, command: n.command, cli_type: n.cli_type,
       verify_cmd: n.verify_cmd, isolate_worktree: n.isolate_worktree, x: n.x, y: n.y,
-      meta: { role, owned_paths, target_worker_keys: target_worker_ids },
+      meta: { role, owned_paths, target_worker_keys: workflow_id && Array.isArray(target_worker_ids)
+        ? target_worker_ids.filter((id) => keys.has(id)) : target_worker_ids },
     };
   });
   if (!nodes.length) throw new Error('画布没有可保存的任务');
-  const keys = new Set(nodes.map((n) => n.key));
   const edges = bus.listEdges().filter((e) => keys.has(e.source_id) && keys.has(e.target_id))
     .map((e) => [e.source_id, e.target_id, e.label]);
   const bp = { id: genId('bp'), name: String(name || '').trim() || '自定义模板', builtin: false, nodes, edges };
