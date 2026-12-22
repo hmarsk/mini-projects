@@ -2,6 +2,24 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [语义化版本](https://semver.org/lang/zh-CN/) 规范。
 
+## [1.4.0] - 2026-12-22
+
+### Added
+- **完整反熵增闭环演示剧本**（`src/demo-scenarios.mjs`、`POST /api/demo/launch-closed-loop`）：零外部子进程一键串联展示需求拆分、双方案平行宇宙竞速、MDL 预算超限拦截、假设证伪污染扩散与连线上下文裁剪样本；演示栏新增对应按钮，复盘报告补齐「平行宇宙竞速结果」与「预算与证伪决策」章节。
+- **真实连线上下文组装预览与 Token 占比**（`src/bus.mjs`、`src/adapters.mjs`、`public/app.js`）：复用 `buildCompactContext()` 展示本边裁剪前后 Token、下游总上下文 Token 与占比、超限提醒与折叠完整输入预览，并在抽屉内新增「删除此连线」按钮。
+- **统一上下文指纹与下游 `Stale` 传播**（`src/bus.mjs`、`src/executor.mjs`、`src/merge-queue.mjs`）：`runs` 表平滑迁移新增 `context_fingerprint`（SHA-256）；修改连线裁剪规则导致实际输入变化时自动将下游 `Settled`/`ReadyToMerge` 标为 `Stale`，合入前二次核验。
+- **诚实竞速计分卡与安全资源回收**（`src/arena.mjs`、`src/autopilot.mjs`、`src/executor.mjs`）：拆出 `node_verified` / `merge_verified` / `has_changes` 口径，零变更方案胜出增加二次确认；淘汰方案安全校验后回收 Worktree 与临时分支，发现意外用户文件时保留现场并创建 `M2` 提示决策。
+- **轻度纯模块拆分与 `memory` API 补全**（`src/complexity.mjs`、`src/arena.mjs`、`src/server.mjs`）：拆出复杂度计算与竞速计分卡模块并保留原路径兼容重导出；补齐 `DELETE /api/memory/:id` 及 `PATCH/DELETE` 的 `404` 校验；计分卡改为 SQL 定向批量查询与前端签名去重刷新；API Schema 升至 `1.4`。
+
+### Security
+- **演示模式彻底隔离真实命令执行**（`src/executor.mjs`、`src/merge-queue.mjs`、`src/workspace-pool.mjs`）：新增独立 `_finalizeDemoRun()` 与模拟合入路径，即使 `demoMode=true && disableShell=false` 也保证外部 Shell/Git 子进程调用严格为 `0`。
+- **HTTP 节点编辑严格白名单**（`src/server.mjs`）：`POST /api/nodes` 与 `PATCH /api/nodes/:id` 拒绝篡改 `status`、`latest_run_id`、`latest_artifact_id` 及 `meta` 内受保护编排键（返回 `400`）；合入前二次校验 Run、Node 与 Artifact 归属关系。
+- **MDL 复杂度预算 Fail-Closed 与 Monorepo 依赖检测**（`src/complexity.mjs`、`src/merge-queue.mjs`）：检查全部子包 `package.json` 的四类依赖（`dependencies` / `devDependencies` / `optionalDependencies` / `peerDependencies`）；返回 `complete / partial / failed` 状态并在无法确认时阻断自动合入转交 `M2`。
+- **假设证伪真正阻断自动合入**（`src/bus.mjs`、`src/autopilot.mjs`、`src/merge-queue.mjs`）：受污染节点暂停自动合入（需显式 `ignore_taint: true` 人工放行）；建删边/删节点自动重算污染范围，恢复证实或删除假设后自动关闭对应待办决策。
+
+### Fixed
+- **需求守恒完整性与证据有效性一致**（`src/autopilot.mjs`、`src/bus.mjs`）：移除自动拆解 6 条截断（前端超过 6 条可滚动）；区分节点级与工作流级聚合语义，取消、`Stale` 或文案变更自动撤销旧 `verified` 并留痕；删除节点时级联清理需求与假设悬空引用。
+
 ## [1.3.0] - 2026-12-19
 
 ### Added

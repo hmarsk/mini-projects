@@ -36,7 +36,7 @@ export function createWorkspaceContext({
     disableShell,
     demoMode,
   });
-  const mergeQueue = new SerialMergeQueue({ bus, defaultCwd, disableShell, providerDir, sharedChains });
+  const mergeQueue = new SerialMergeQueue({ bus, defaultCwd, disableShell, demoMode, providerDir, sharedChains });
   const advisor = new SidecarAdvisorM1({ bus });
   const verifier = new DenoisedVerifierM3({ bus });
   const distiller = new CognitionDistillerM4({ bus, dataDir });

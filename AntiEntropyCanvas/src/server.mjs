@@ -6,9 +6,9 @@ import path from 'node:path';
 import http from 'node:http';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { detectAvailableClis } from './adapters.mjs';
+import { detectAvailableClis, loadCliProviders } from './adapters.mjs';
 import { planGoalTopology } from './planner.mjs';
-import { resetDemoWorkspace, simulateDemoRsi } from './demo-scenarios.mjs';
+import { resetDemoWorkspace, seedClosedLoopShowcase, simulateDemoRsi } from './demo-scenarios.mjs';
 import { createWorkspaceContext, WorkspacePool } from './workspace-pool.mjs';
 import {
   timingSafeTokenEqual,
@@ -31,10 +31,20 @@ const PKG_VERSION = (() => {
 const PLAN_BODY = { goal: 'string (required)', cwd: 'string?', cli: 'auto|<provider_id>?', verify_cmd: 'string?', cross_review: 'boolean?' };
 const NODE_FIELDS = {
   title: 'string?', cli_type: 'string?', cwd: 'string?', prompt: 'string?', command: 'string?',
-  verify_cmd: 'string?', isolate_worktree: 'boolean?', meta: 'object?', status: 'string?', archived: 'boolean?',
-  x: 'number?', y: 'number?', width: 'number?', height: 'number?', collapsed_into: 'string?',
-  latest_run_id: 'string?', latest_artifact_id: 'string?',
+  verify_cmd: 'string?', isolate_worktree: 'boolean?',
+  meta: { owned_paths: 'string[]?', budget: 'object?', role: 'string?', track: 'string?' },
+  x: 'number?', y: 'number?', width: 'number?', height: 'number?',
 };
+const NODE_INPUT = { ...NODE_FIELDS, id: 'string?', type: 'string?' };
+
+function pickNodeInput(body, fields = NODE_INPUT, prefix = '') {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('Expected node input object');
+  for (const key of Object.keys(body)) {
+    if (!Object.hasOwn(fields, key)) throw new Error(`Node field is not editable: ${prefix}${key}`);
+    if (key === 'meta') pickNodeInput(body.meta, fields.meta, 'meta.');
+  }
+  return body;
+}
 const RESOLUTION = { status: 'approved|rejected', reason: 'string?', pin_rule: 'boolean?' };
 const REQUIREMENT_FIELDS = { workflow_id: 'string?', node_id: 'string?' };
 const ASSUMPTION_FIELDS = { workflow_id: 'string?', source_node_id: 'string?', dependent_node_ids: 'string[]?',
@@ -69,7 +79,7 @@ const API_ENDPOINTS = [
   { method: 'POST', path: '/api/plan', body: PLAN_BODY },
   { method: 'POST', path: '/api/launch', body: { ...PLAN_BODY, command: 'string?' } },
   { method: 'POST', path: '/api/nodes/rerun-stale' },
-  { method: 'POST', path: '/api/nodes', body: { ...NODE_FIELDS, id: 'string?', type: 'string?' } },
+  { method: 'POST', path: '/api/nodes', body: NODE_INPUT },
   { method: 'PATCH', path: '/api/nodes/:id', body: NODE_FIELDS },
   { method: 'DELETE', path: '/api/nodes/:id' },
   { method: 'POST', path: '/api/nodes/:id/run' },
@@ -82,11 +92,12 @@ const API_ENDPOINTS = [
   { method: 'GET', path: '/api/runs/:runId/diff' },
   { method: 'POST', path: '/api/runs/:runId/input', body: { text: 'string' } },
   { method: 'POST', path: '/api/runs/:runId/cancel' },
-  { method: 'POST', path: '/api/runs/:runId/merge', body: { verify_cmd: 'string?', ignore_budget: 'boolean?' } },
+  { method: 'POST', path: '/api/runs/:runId/merge', body: { verify_cmd: 'string?', ignore_budget: 'boolean?', ignore_taint: 'boolean?' } },
   { method: 'POST', path: '/api/decisions/:id/resolve', body: RESOLUTION },
   { method: 'POST', path: '/api/proposals/:id/resolve', body: RESOLUTION },
   { method: 'POST', path: '/api/memory', body: { tier: 'pinned|distilled?', rule_text: 'string' } },
-  { method: 'PATCH', path: '/api/memory/:id', body: { active: 'boolean' } },
+  { method: 'PATCH', path: '/api/memory/:id', body: { active: 'boolean' }, description: '启用或停用记忆规则，不存在时返回 404' },
+  { method: 'DELETE', path: '/api/memory/:id', description: '删除记忆规则，不存在时返回 404' },
   { method: 'PATCH', path: '/api/switches', body: { key: 'string', value: 'any' } },
   { method: 'GET', path: '/api/telemetry' },
   { method: 'GET', path: '/api/verifications' },
@@ -95,6 +106,7 @@ const API_ENDPOINTS = [
   { method: 'POST', path: '/api/outer/m4/distill', body: { window_runs: 'integer 1..500?' } },
   { method: 'POST', path: '/api/outer/demo-pulse' },
   { method: 'POST', path: '/api/demo/simulate-rsi', demo_only: true },
+  { method: 'POST', path: '/api/demo/launch-closed-loop', demo_only: true },
   { method: 'POST', path: '/api/demo/launch-pipeline', demo_only: true },
   { method: 'POST', path: '/api/demo/reset', demo_only: true },
 ];
@@ -170,7 +182,10 @@ export function createApp({
   const resolvedRoots = Array.isArray(allowedRoots) ? allowedRoots : parseAllowedRoots(allowedRoots);
   const resolvedAuthToken = String(authToken || '').trim();
   const enablePool = Boolean(multiTenant || demoMode);
-  const availableClis = detectAvailableClis({ dataDir: resolvedDataDir, disableShell });
+  const availableClis = demoMode
+    ? Object.fromEntries(loadCliProviders({ dataDir: resolvedDataDir }).map(({ id, label, priority, type }) =>
+      [id, { id, label, priority, type, available: true }]))
+    : detectAvailableClis({ dataDir: resolvedDataDir, disableShell });
 
   const defaultCtx = createWorkspaceContext({
     wsId: 'default',
@@ -342,7 +357,7 @@ export function createApp({
         return sendJson(res, 200, {
           name: 'AntiEntropyCanvas',
           version: PKG_VERSION,
-          schema_version: '1.3',
+          schema_version: '1.4',
           providers_config: 'cli-providers.json (override: data/cli-providers.json)',
           providers_schema: 'cli-providers.schema.json',
           available_clis: availableClis,
@@ -433,7 +448,7 @@ export function createApp({
         return sendJson(res, 202, out);
       }
       if (method === 'POST' && pathname === '/api/nodes') {
-        const body = await readJsonBody(req);
+        const body = pickNodeInput(await readJsonBody(req));
         const safeCwd = assertAllowedPath(body.cwd || resolvedDefaultCwd, resolvedRoots);
         const node = bus.createNode({ ...body, cwd: safeCwd });
         return sendJson(res, 201, node);
@@ -441,7 +456,7 @@ export function createApp({
 
       const nodeMatch = pathname.match(/^\/api\/nodes\/([^/]+)$/);
       if (nodeMatch && method === 'PATCH') {
-        const body = await readJsonBody(req);
+        const body = pickNodeInput(await readJsonBody(req), NODE_FIELDS);
         if (body.cwd !== undefined) {
           body.cwd = assertAllowedPath(body.cwd, resolvedRoots);
         }
@@ -529,7 +544,8 @@ export function createApp({
       const runMergeMatch = pathname.match(/^\/api\/runs\/([^/]+)\/merge$/);
       if (runMergeMatch && method === 'POST') {
         const body = await readJsonBody(req);
-        const out = await mergeQueue.enqueue(runMergeMatch[1], { verifyCmd: body.verify_cmd || '', ignoreBudget: body.ignore_budget === true });
+        const out = await mergeQueue.enqueue(runMergeMatch[1], { verifyCmd: body.verify_cmd || '',
+          ignoreBudget: body.ignore_budget === true, ignoreTaint: body.ignore_taint === true });
         return sendJson(res, out.ok ? 200 : 409, out);
       }
 
@@ -558,7 +574,11 @@ export function createApp({
       if (memMatch && method === 'PATCH') {
         const body = await readJsonBody(req);
         const list = bus.toggleMemoryRule(memMatch[1], Boolean(body.active));
-        return sendJson(res, 200, list);
+        return list ? sendJson(res, 200, list) : sendJson(res, 404, { error: 'Memory rule not found' });
+      }
+      if (memMatch && method === 'DELETE') {
+        return bus.deleteMemoryRule(memMatch[1]) ? sendJson(res, 200, { ok: true })
+          : sendJson(res, 404, { error: 'Memory rule not found' });
       }
 
       // Outer-loop Switches
@@ -630,6 +650,11 @@ export function createApp({
       if (demoMode && method === 'POST' && pathname === '/api/demo/simulate-rsi') {
         const out = simulateDemoRsi({ bus, advisor, verifier, distiller, cwd: resolvedDefaultCwd });
         return sendJson(res, 200, out);
+      }
+
+      if (demoMode && method === 'POST' && pathname === '/api/demo/launch-closed-loop') {
+        executor.shutdownAll();
+        return sendJson(res, 201, seedClosedLoopShowcase({ bus, cwd: resolvedDefaultCwd }));
       }
 
       if (demoMode && method === 'POST' && pathname === '/api/demo/launch-pipeline') {

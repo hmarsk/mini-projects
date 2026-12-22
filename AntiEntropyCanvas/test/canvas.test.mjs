@@ -5,8 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import dns from 'node:dns/promises';
-import { execFileSync } from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+import childProcess, { execFileSync } from 'node:child_process';
 import {
+  computeContextFingerprint,
   StrategyBusG,
   RUN_STATUS,
   MAX_ARTIFACT_SUMMARY_CHARS,
@@ -16,7 +18,7 @@ import { RunExecutor } from '../src/executor.mjs';
 import { SerialMergeQueue } from '../src/merge-queue.mjs';
 import { isSafeWebhookUrl } from '../src/notifier.mjs';
 import { createApp } from '../src/server.mjs';
-import { buildSpawnSpec, loadCliProviders, validateProvidersFile } from '../src/adapters.mjs';
+import { buildCompactContext, buildSpawnSpec, loadCliProviders, validateProvidersFile } from '../src/adapters.mjs';
 
 const IS_WIN = process.platform === 'win32';
 
@@ -1497,8 +1499,8 @@ test('Batch 3: schema matches local and demo routes', async (t) => {
   for (const demoMode of [false, true]) {
     const url = await listenApi(batch2App(t, { demoMode }).server);
     const { version, schema_version, endpoints } = await (await fetch(url + 'schema')).json();
-    assert.equal(version, '1.3.0');
-    assert.equal(schema_version, '1.3');
+    assert.equal(version, '1.4.0');
+    assert.equal(schema_version, '1.4');
     const routes = endpoints.map((e) => e.method + ' ' + e.path.slice(5));
     assert.deepEqual(routes.sort(), [
       'GET requirements', 'POST requirements', 'PATCH requirements/:id', 'DELETE requirements/:id',
@@ -1510,9 +1512,9 @@ test('Batch 3: schema matches local and demo routes', async (t) => {
       'POST nodes/rerun-stale', 'POST edges', 'DELETE edges/:id', 'POST capsules/collapse',
       'POST capsules/:id/expand', 'GET runs/:runId/log', 'GET runs/:runId/diff', 'POST runs/:runId/input',
       'POST runs/:runId/cancel', 'POST runs/:runId/merge', 'POST decisions/:id/resolve', 'POST proposals/:id/resolve',
-      'POST memory', 'PATCH memory/:id', 'PATCH switches', 'GET telemetry', 'GET verifications',
+      'POST memory', 'PATCH memory/:id', 'DELETE memory/:id', 'PATCH switches', 'GET telemetry', 'GET verifications',
       'POST outer/m1/analyze', 'POST outer/m3/verify', 'POST outer/m4/distill', 'POST outer/demo-pulse',
-      ...demoMode ? ['POST demo/reset', 'POST demo/launch-pipeline', 'POST demo/simulate-rsi'] : ['GET boards', 'POST boards'],
+      ...demoMode ? ['POST demo/reset', 'POST demo/launch-closed-loop', 'POST demo/launch-pipeline', 'POST demo/simulate-rsi'] : ['GET boards', 'POST boards'],
     ].sort());
     for (const path of ['/api/plan', '/api/launch']) {
       const { body } = endpoints.find((e) => e.path === path);
@@ -1617,21 +1619,30 @@ test('1.3 Batch 1: requirement splitting, per-run evidence and workflow filterin
   const { run_id, node_id } = launch.initial_run;
   const list = () => bus.listRequirements({ workflowId: launch.workflow_id });
   const extra = await api('requirements', 'POST', { text: '其他', workflow_id: 'other' });
-  assert.deepEqual(list().map((r) => r.text), [...'甲乙丙丁戊己']);
+  assert.deepEqual(list().map((r) => r.text), [...'甲乙丙丁戊己庚']);
+  assert.ok(list().every((r) => r.node_id === null));
   assert.ok(list().every((r) => r.status === 'in_progress'));
   bus.updateRun(run_id, { status: 'Settled' });
-  assert.equal(list()[0].status, 'unverified');
+  assert.equal(list()[0].status, 'in_progress');
   const next = bus.createRun({ node_id, status: 'Running' });
   bus.saveArtifact({ run_id: next.run_id, node_id, verified: true });
   bus.updateRun(next.run_id, { status: 'Settled' });
   bus.updateRun(run_id, { status: 'Failed' });
-  assert.ok(list().every((r) => r.status === 'verified' && r.evidence_run_id === next.run_id));
+  assert.equal(list()[0].status, 'in_progress');
+  const verify = launch.nodes.find((n) => n.meta.role === 'verify');
+  const gate = bus.createRun({ node_id: verify.id, status: 'Running' });
+  bus.updateRun(gate.run_id, { status: 'Settled' });
+  assert.equal(list()[0].status, 'unverified');
+  const retry = bus.createRun({ node_id: verify.id, status: 'Running' });
+  bus.saveArtifact({ run_id: retry.run_id, node_id: verify.id, verified: true });
+  bus.updateRun(retry.run_id, { status: 'Settled' });
+  assert.ok(list().every((r) => r.status === 'verified' && r.evidence_run_id === retry.run_id));
   bus.updateRun(next.run_id, { status: 'Conflict' });
   assert.equal(list()[0].status, 'drifted');
   await api('requirements/' + extra.id, 'PATCH', { evidence_note: '记录' });
   assert.equal((await api('requirements?workflow_id=other')).requirements[0].evidence_note, '记录');
   await api('requirements/' + extra.id, 'DELETE');
-  assert.equal(bus.getSnapshot().requirements.length, 6);
+  assert.equal(bus.getSnapshot().requirements.length, 7);
   assert.match((await api('export/report')).markdown, /需求守恒清单/);
 });
 
@@ -1692,6 +1703,9 @@ test('1.3 Batch 1: edge pruning matches real AEC_UPSTREAM_JSON and AEC_CONTEXT_F
   assert.equal(up.summary, 'keep');
   assert.doesNotMatch(JSON.stringify(up) + read('context.md'), /HIDDEN|changed_files|open_risks|assertions/);
   assert.match(read('context.md'), /保留备注/);
+  assert.equal(result.context_fingerprint, computeContextFingerprint(bus.getUpstreamArtifacts(dst.id)));
+  await api(route, 'PATCH', { context_config: { ...preview.context_config, pinned_note: '变更备注' } });
+  assert.equal(bus.getNode(dst.id).status, 'Stale');
 });
 
 test('1.3 Batch 1: arena holds isolated runs, merges winner and archives loser', async (t) => {
@@ -1716,6 +1730,7 @@ test('1.3 Batch 1: arena holds isolated runs, merges winner and archives loser',
   const { scorecard } = await api(route);
   assert.equal(scorecard.length, 2);
   assert.ok(scorecard.every((s) => s.status === 'ReadyToMerge' && s.added_lines === 2));
+  assert.ok(scorecard.every((s) => s.node_verified && !s.merge_verified && s.has_changes && !s.verified));
   assert.ok(!fs.existsSync(path.join(repo, 'winner.txt')));
   const winner_node_id = scorecard[1].node_id;
   bus.setSwitch('max_changed_files', 1);
@@ -1725,8 +1740,12 @@ test('1.3 Batch 1: arena holds isolated runs, merges winner and archives loser',
   const result = await api(route + '/select', 'POST', { winner_node_id, ignore_budget: true }, 200);
   assert.ok(!bus.listDecisions('pending').some((d) => d.kind === 'budget'));
   assert.equal(fs.readFileSync(path.join(repo, 'winner.txt'), 'utf8').trim(), winner_node_id);
-  assert.ok(result.scorecard.some((s) => s.verified && s.arena_outcome === 'winner'));
+  assert.ok(result.scorecard.some((s) => s.verified && s.merge_verified && s.arena_outcome === 'winner'));
   const loser = bus.getNode(scorecard[0].node_id);
+  const eliminated = bus.getRun(loser.latest_run_id);
+  assert.ok(!fs.existsSync(eliminated.worktree_path));
+  assert.equal(execFileSync('git', ['branch', '--list', eliminated.branch_name], { cwd: repo, encoding: 'utf8' }), '');
+  assert.equal(bus.getArtifactByRunId(eliminated.run_id).assertions.complexity.added_lines, 2);
   assert.ok(loser.archived && loser.meta.arena_outcome === 'eliminated');
   assert.equal((await api(route)).scorecard.length, 2);
 });
@@ -1753,7 +1772,370 @@ test('1.3 Batch 1: refuted assumptions propagate through DAG and clean up indepe
   bus.updateNode(d, { archived: true });
   await api('assumptions/' + second.id, 'DELETE');
   assert.deepEqual(ids(d), []);
+  assert.equal(bus.listDecisions('pending').filter((d) => d.kind === 'interrupt').length, 0);
   assert.equal(bus.getSnapshot().assumptions.length, 1);
   assert.deepEqual((await api('assumptions?workflow_id=other')).assumptions, []);
   assert.match((await api('export/report?workflow_id=wf')).markdown, /假设与证伪追踪.*接口稳定/s);
+});
+
+test('Batch 1 safety: demo startup, verification, merge, diff and cancellation spawn nothing', async (t) => {
+  const sync = t.mock.method(childProcess, 'execFileSync', () => { throw new Error('Unexpected sync process'); });
+  syncBuiltinESMExports();
+  t.after(() => { sync.mock.restore(); syncBuiltinESMExports(); });
+  const spawn = t.mock.method(childProcess.ChildProcess.prototype, 'spawn', () => { throw new Error('Unexpected process'); });
+  const { bus, executor, mergeQueue } = batch2App(t, { demoMode: true, disableShell: false });
+  const node = bus.createNode({ cli_type: 'shell', command: 'exit 1', verify_cmd: 'exit 1' });
+  const { run_id } = executor.startNodeRun(node.id);
+  assert.equal((await waitForRunTerminalStatus(bus, run_id)).status, 'ReadyToMerge');
+  assert.equal(bus.getRun(run_id).context_fingerprint, computeContextFingerprint([]));
+  assert.equal(bus.getArtifactByRunId(run_id).assertions.complexity.status, 'complete');
+  assert.equal((await mergeQueue.enqueue(run_id)).status, 'Settled');
+  assert.match(executor.getRunDiff(run_id).diff, /diff --git/);
+  executor.once('terminal:chunk', ({ run_id }) => executor.cancelRun(run_id));
+  const next = executor.startNodeRun(node.id);
+  assert.equal((await waitForRunTerminalStatus(bus, next.run_id)).status, 'Cancelled');
+  assert.equal(sync.mock.callCount() + spawn.mock.callCount(), 0);
+});
+
+test('Batch 1 safety: HTTP node edits respect field ownership and merge rejects mismatched artifacts', async (t) => {
+  const { bus, server, mergeQueue } = batch2App(t);
+  const api = await batch1Api(server);
+  const meta = { track: 'a', role: 'worker', owned_paths: ['src/**'], budget: { max_diff_lines: 4 } };
+  const node = await api('nodes', 'POST', { type: 'cli', meta });
+  const route = 'nodes/' + node.id;
+  bus.updateNode(node.id, { meta: { arena_hold_merge: true } });
+  for (const body of [{ status: 'Settled' }, { latest_run_id: 'other' }, { latest_artifact_id: 'fake' },
+    { archived: true }, { collapsed_into: 'x' }, { meta: { arena_hold_merge: false } },
+    { meta: { tainted_by_assumptions: [] } }, { meta: { workflow_id: 'x' } }]) {
+    await api('nodes', 'POST', body, 400);
+    await api(route, 'PATCH', body, 400);
+  }
+  const edited = await api(route, 'PATCH', { x: 22, meta });
+  assert.deepEqual(edited.meta, { ...meta, arena_hold_merge: true });
+  assert.equal(edited.status, 'Idle');
+  assert.equal(edited.latest_run_id, null);
+  const other = bus.createNode({});
+  const { run_id } = bus.createRun({ node_id: other.id, status: 'ReadyToMerge' });
+  bus.saveArtifact({ run_id, node_id: node.id, summary: 'wrong owner' });
+  await assert.rejects(mergeQueue.enqueue(run_id), /ownership mismatch/);
+});
+
+test('Batch 1 safety: nested dependencies, partial manifests and unavailable numstat gate the correct budgets', async (t) => {
+  const repo = initTempGitRepo();
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const { bus, executor, mergeQueue } = batch2App(t, { defaultCwd: repo });
+  const pkg = '{"optionalDependencies":{"foo":"1"},"peerDependencies":{"bar":"2"}}';
+  const command = IS_WIN ? `mkdir sub; Set-Content sub/package.json '${pkg}' -Encoding ascii; Set-Content package.json bad -Encoding ascii`
+    : `mkdir sub; echo '${pkg}' > sub/package.json; echo bad > package.json`;
+  const node = bus.createNode({ cli_type: 'shell', command });
+  const { run_id } = executor.startNodeRun(node.id);
+  await waitForRunTerminalStatus(bus, run_id);
+  const complexity = () => bus.getArtifactByRunId(run_id).assertions.complexity;
+  assert.deepEqual(complexity().new_deps, ['sub/package.json:foo', 'sub/package.json:bar']);
+  assert.equal(complexity().status, 'partial');
+  bus.setSwitch('forbid_new_deps', true);
+  assert.match((await mergeQueue.enqueue(run_id)).error, /partial.*package.json/);
+  bus.setSwitch('forbid_new_deps', false);
+  bus.setSwitch('max_changed_files', 10);
+  const proto = childProcess.ChildProcess.prototype;
+  const spawn = proto.spawn;
+  const fault = t.mock.method(proto, 'spawn', function (options) {
+    if (options.args.includes('--numstat')) throw new Error('numstat unavailable');
+    return spawn.call(this, options);
+  });
+  assert.match((await mergeQueue.enqueue(run_id)).error, /failed.*numstat/);
+  fault.mock.restore();
+  assert.equal(complexity().status, 'failed');
+  assert.equal(bus.getRun(run_id).status, 'ReadyToMerge');
+  assert.ok(bus.listDecisions('pending').some((d) => d.kind === 'budget' && d.detail.includes('failed')));
+  assert.ok(!fs.existsSync(path.join(repo, 'sub')));
+  assert.equal((await mergeQueue.enqueue(run_id)).status, 'Settled');
+});
+
+test('Batch 1 safety: late edges propagate refutations, block autopilot and require explicit override', async (t) => {
+  const repo = initTempGitRepo();
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const { bus, server, executor, mergeQueue } = batch2App(t, { defaultCwd: repo });
+  const api = await batch1Api(server);
+  const source = bus.createNode({});
+  const node = bus.createNode({ cli_type: 'shell', command: 'echo ok > taint.txt', meta: { autopilot: true } });
+  const card = bus.createAssumption({ source_node_id: source.id, statement: '待复核', status: 'refuted' });
+  const edge = bus.createEdge(source.id, node.id);
+  const ids = () => bus.getNode(node.id).meta.tainted_by_assumptions;
+  assert.deepEqual(ids(), [card.id]);
+  bus.deleteEdge(edge.id);
+  assert.deepEqual(ids(), []);
+  bus.createEdge(source.id, node.id);
+  const unrelated = bus.createDecision({ node_id: source.id, kind: 'interrupt', detail: '其他问题' });
+  const pending = () => bus.listDecisions('pending').filter((d) => d.kind === 'interrupt');
+  assert.equal(pending().length, 2);
+  const enqueue = t.mock.method(mergeQueue, 'enqueue');
+  const { run_id } = executor.startNodeRun(node.id);
+  assert.equal((await waitForRunTerminalStatus(bus, run_id)).status, 'ReadyToMerge');
+  assert.equal(enqueue.mock.callCount(), 0);
+  const route = 'runs/' + run_id + '/merge';
+  await api(route, 'POST', {}, 409);
+  await api(route, 'POST', { ignore_taint: 'true' }, 409);
+  assert.equal(pending().length, 3);
+  assert.ok(!fs.existsSync(path.join(repo, 'taint.txt')));
+  assert.equal((await api(route, 'POST', { ignore_taint: true }, 200)).status, 'Settled');
+  bus.updateAssumption(card.id, { status: 'confirmed' });
+  assert.deepEqual(ids(), []);
+  assert.deepEqual(pending().map((d) => d.id), [unrelated.id]);
+  assert.equal(bus.listDecisions('superseded').filter((d) => d.kind === 'interrupt').length, 2);
+});
+
+test('Batch 1 safety: arena preserves unexpected loser files and alerts M2 without blocking winner', async (t) => {
+  const repo = initTempGitRepo();
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const { bus, autopilot } = batch2App(t, { defaultCwd: repo });
+  const { arena_id, initial_runs } = autopilot.launchArena({
+    goal: '保护用户文件', clis: ['shell', 'shell'], command: 'echo ok > result.txt',
+  });
+  const [winner, loser] = await Promise.all(initial_runs.map((r) => waitForRunTerminalStatus(bus, r.run_id)));
+  const extra = path.join(loser.worktree_path, 'user.txt');
+  fs.writeFileSync(extra, '保留', 'utf8');
+  const selected = await autopilot.selectArenaWinner({ arenaId: arena_id, winnerNodeId: winner.node_id });
+  assert.equal(selected.ok, true);
+  assert.equal(bus.getRun(winner.run_id).status, 'Settled');
+  assert.equal(fs.readFileSync(extra, 'utf8'), '保留');
+  assert.ok(bus.listDecisions('pending').some((d) => d.run_id === loser.run_id && d.kind === 'interrupt'));
+});
+
+test('1.3 Batch 2: invalidate node evidence, preserve history and detach deleted references', async (t) => {
+  const { bus, server } = batch2App(t);
+  const api = await batch1Api(server);
+  const source = bus.createNode({});
+  const { id: node_id } = bus.createNode({});
+  bus.createEdge(source.id, node_id);
+  const { id } = bus.createRequirement({ node_id, text: '原文' });
+  const row = () => bus.listRequirements()[0];
+  const settle = () => {
+    const { run_id } = bus.createRun({ node_id, status: 'Running' });
+    bus.saveArtifact({ node_id, run_id, verified: true });
+    bus.updateRun(run_id, { status: 'Settled' });
+    assert.equal(row().status, 'verified');
+    return run_id;
+  };
+  const first = settle();
+  bus.updateRun(bus.createRun({ node_id }).run_id, { status: 'Cancelled' });
+  assert.equal(row().status, 'unverified');
+  assert.equal(row().evidence_run_id, first);
+  assert.match(row().evidence_note, /取消/);
+  const second = settle();
+  bus.markDownstreamStale(source.id);
+  assert.equal(row().status, 'unverified');
+  assert.equal(row().evidence_run_id, second);
+  assert.match((await api('export/report')).markdown, /上游已过期/);
+  settle();
+  await api('requirements/' + id, 'PATCH', { evidence_note: 42 }, 400);
+  bus.updateRequirement(id, { text: ' 原文 ', evidence_note: null });
+  assert.equal(row().status, 'verified');
+  bus.updateRequirement(id, { text: '新文案' });
+  assert.equal(row().status, 'pending');
+  assert.equal(row().evidence_run_id, null);
+  assert.match(row().evidence_note, /文案已变更/);
+  bus.createAssumption({ statement: '依赖', source_node_id: node_id, dependent_node_ids: [node_id, source.id] });
+  bus.deleteNode(node_id);
+  assert.equal(row().node_id, null);
+  const [card] = bus.listAssumptions();
+  assert.equal(card.source_node_id, null);
+  assert.deepEqual(card.dependent_node_ids, [source.id]);
+});
+
+test('1.3 Batch 2: context changes invalidate ready and settled descendants and block stale merges', async (t) => {
+  const { bus, mergeQueue } = batch2App(t);
+  const a = bus.createNode({});
+  const b = bus.createNode({});
+  const c = bus.createNode({});
+  const edge = bus.createEdge(a.id, b.id);
+  bus.createEdge(b.id, c.id);
+  const fingerprint = () => computeContextFingerprint(bus.getUpstreamArtifacts(b.id));
+  const ready = bus.createRun({ node_id: b.id, status: 'ReadyToMerge', context_fingerprint: fingerprint() });
+  bus.createRun({ node_id: c.id, status: 'Settled' });
+  bus.updateEdgeContext(edge.id, { max_summary_chars: 200 });
+  assert.equal(bus.getNode(b.id).status, 'ReadyToMerge');
+  bus.updateEdgeContext(edge.id, { pinned_note: '新约束' });
+  assert.equal(bus.getNode(b.id).meta.stale_reason, '连线上下文裁剪规则变更');
+  assert.equal(bus.getRun(ready.run_id).status, 'Stale');
+  assert.equal(bus.getNode(c.id).status, 'Stale');
+  await assert.rejects(mergeQueue.enqueue(ready.run_id), /Stale/);
+  const active = bus.createRun({ node_id: b.id, status: 'Running', context_fingerprint: fingerprint() });
+  bus.updateEdgeContext(edge.id, { pinned_note: '再次修改' });
+  bus.updateRun(active.run_id, { status: 'ReadyToMerge' });
+  assert.equal((await mergeQueue.enqueue(active.run_id)).status, 'Stale');
+  assert.match(bus.getRun(active.run_id).error_message, /上下文已变化/);
+});
+
+test('1.3 Batch 2: simulated zero-change candidate has no verified gates', async (t) => {
+  const { bus, server } = batch2App(t);
+  const api = await batch1Api(server);
+  const { id: node_id } = bus.createNode({ meta: { arena_id: 'empty' } });
+  const { run_id } = bus.createRun({ node_id, status: 'Settled' });
+  bus.saveArtifact({ node_id, run_id, assertions: { verify_gate: 'simulated' } });
+  const { scorecard: [score] } = await api('arena/empty');
+  assert.deepEqual([score.node_verified, score.merge_verified, score.has_changes], [false, false, false]);
+});
+
+test('1.3 Batch 2: memory toggle, deletion and missing IDs', async (t) => {
+  const { server, bus } = batch2App(t);
+  const api = await batch1Api(server);
+  const original = bus.listMemoryRules();
+  const rule = await api('memory', 'POST', { rule_text: '保留证据' });
+  const route = 'memory/' + rule.id;
+  await api(route, 'PATCH', { active: false });
+  assert.deepEqual(await api(route, 'DELETE'), { ok: true });
+  assert.deepEqual(bus.listMemoryRules(), original);
+  await api(route, 'PATCH', { active: true }, 404);
+  await api(route, 'DELETE', undefined, 404);
+});
+
+test('1.3 Batch 2: workflow failure takes precedence and repeated sync emits no duplicate events', (t) => {
+  const { bus } = batch2App(t);
+  const workflow_id = 'aggregate';
+  const meta = { workflow_id, role: 'worker' };
+  const worker = bus.createNode({ meta });
+  const review = bus.createNode({ meta: { workflow_id, role: 'review' } });
+  bus.createNode({ meta, type: 'capsule' });
+  bus.createNode({ meta, archived: true, status: 'Failed' });
+  bus.createRequirement({ workflow_id, text: '工作流验收' });
+  const status = () => bus.listRequirements()[0].status;
+  const run = bus.createRun({ node_id: worker.id, status: 'Running' });
+  bus.saveArtifact({ node_id: worker.id, run_id: run.run_id, verified: true });
+  bus.updateRun(run.run_id, { status: 'Settled' });
+  assert.equal(status(), 'in_progress');
+  const gate = bus.createRun({ node_id: review.id, status: 'Settled' });
+  assert.equal(status(), 'verified');
+  let updates = 0;
+  bus.on('bus:event', (e) => { if (e.type === 'requirement.updated') updates++; });
+  bus.syncRequirementsForRun(gate);
+  assert.equal(updates, 0);
+  bus.updateNode(worker.id, { status: 'Stale' });
+  assert.equal(status(), 'unverified');
+  assert.match(bus.listRequirements()[0].evidence_note, /过期/);
+  bus.updateRun(gate.run_id, { status: 'Failed' });
+  assert.equal(status(), 'drifted');
+  assert.equal(updates, 2);
+});
+
+test('1.3 Batch 2: recheck real context after staging before fast-forward', async (t) => {
+  const repo = initTempGitRepo();
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const { bus, executor, mergeQueue } = batch2App(t, { defaultCwd: repo });
+  const source = bus.createNode({});
+  const node = bus.createNode({ cli_type: 'shell', command: 'echo ok > staged.txt' });
+  const edge = bus.createEdge(source.id, node.id);
+  const { run_id } = executor.startNodeRun(node.id);
+  const run = await waitForRunTerminalStatus(bus, run_id);
+  assert.equal(run.status, 'ReadyToMerge');
+  assert.equal(bus.getRun(run_id).context_fingerprint, computeContextFingerprint([]));
+  const check = mergeQueue._isMainTreeDirty.bind(mergeQueue);
+  let checks = 0;
+  mergeQueue._isMainTreeDirty = async (root) => {
+    if (++checks === 2) bus.updateEdgeContext(edge.id, { pinned_note: '复验期间新增' });
+    return check(root);
+  };
+  assert.equal((await mergeQueue.enqueue(run_id)).status, 'Stale');
+  assert.equal(checks, 2);
+  assert.equal(fs.existsSync(path.join(repo, 'staged.txt')), false);
+});
+
+test('1.3 Batch 2: fingerprint ignores display fields and normalizes assertion keys', () => {
+  const hash = (artifact) => computeContextFingerprint([{ source_node_id: 'a', artifact }]);
+  const original = hash({ assertions: { a: 1, b: 2 }, estimated_tokens: 10 });
+  assert.match(original, /^[a-f0-9]{64}$/);
+  assert.equal(original, hash({ assertions: { b: 2, a: 1 }, created_at: 'later' }));
+  assert.notEqual(original, hash({ assertions: { a: 1, b: 2 }, verified: true }));
+});
+
+test('1.4 Batch 3: edge cost and warning use full execution context before display truncation', (t) => {
+  const { bus } = batch2App(t);
+  const node = bus.createNode({ prompt: '下游任务', meta: { rework_feedback: '重试' } });
+  bus.addMemoryRule({ rule_text: '保留原文' });
+  const edges = ['甲', '乙'].map((title) => {
+    const { id: node_id } = bus.createNode({ title });
+    const { run_id } = bus.createRun({ node_id });
+    bus.saveArtifact({ node_id, run_id, summary: title.repeat(300), raw_log_ref: 'secret' });
+    return bus.createEdge(node_id, node.id);
+  });
+  const id = edges[0].id;
+  bus.updateEdgeContext(id, { max_summary_chars: 10, pinned_note: '核对' });
+  const preview = bus.getEdgeContextPreview(id);
+  const context = buildCompactContext({ node, upstreamArtifacts: bus.getUpstreamArtifacts(node.id), memoryRules: bus.listMemoryRules() });
+  assert.equal(preview.compact_context_preview, context);
+  assert.match(context, /保留原文.*核对.*乙.*下游任务.*重试/s);
+  assert.doesNotMatch(context, /secret/);
+  assert.equal(preview.target_total_tokens, Math.ceil(context.length / 3.2));
+  assert.equal(preview.unfiltered_tokens, Math.ceil(preview.unfiltered_chars / 3.2));
+  assert.ok(preview.unfiltered_tokens > preview.estimated_tokens);
+  assert.ok(preview.source_share_pct > 0 && preview.source_share_pct < 50);
+  assert.equal(preview.budget_warning, '');
+  bus.updateNode(node.id, { prompt: '长'.repeat(10000) });
+  const large = bus.getEdgeContextPreview(id);
+  assert.equal(large.source_share_pct, preview.source_share_pct);
+  assert.equal(large.compact_context_preview.length, 6000);
+  assert.ok(large.target_total_tokens > 3000);
+  assert.match(large.budget_warning, /3000/);
+  bus.deleteEdge(edges[1].id);
+  for (const rule of bus.listMemoryRules()) bus.toggleMemoryRule(rule.id, false);
+  assert.equal(bus.getEdgeContextPreview(id).source_share_pct, 100);
+});
+
+test('1.4 Batch 3: demo closed loop and report never start external processes', async (t) => {
+  const fail = () => { throw new Error('Unexpected process'); };
+  const sync = t.mock.method(childProcess, 'execFileSync', fail);
+  syncBuiltinESMExports();
+  t.after(() => { sync.mock.restore(); syncBuiltinESMExports(); });
+  const spawn = t.mock.method(childProcess.ChildProcess.prototype, 'spawn', fail);
+  const app = batch2App(t, { demoMode: true });
+  const url = await listenApi(app.server);
+  const res = await fetch(url + 'demo/launch-closed-loop', { method: 'POST' });
+  assert.equal(res.status, 201);
+  const { workflow_id, arena_id, edge_id } = await res.json();
+  const cookie = res.headers.get('set-cookie').split(';')[0];
+  const { bus } = app.pool.get(cookie.split('=')[1].split('.')[0]);
+  assert.deepEqual(bus.listRequirements({ workflowId: workflow_id }).map((r) => r.status), ['verified', 'unverified', 'drifted']);
+  const [a, b] = bus.listNodesByArena(arena_id);
+  assert.equal(a.meta.arena_outcome, 'winner');
+  assert.equal(b.meta.arena_outcome, 'eliminated');
+  assert.ok(b.archived);
+  for (const n of bus.listNodes({ includeArchived: true })) {
+    assert.ok(bus.getArtifact(n.latest_artifact_id).assertions.complexity.changed_files_count);
+  }
+  const [card] = bus.listAssumptions();
+  assert.equal(card.status, 'refuted');
+  const p = bus.getEdgeContextPreview(edge_id);
+  assert.ok(bus.getNode(p.edge.target_id).meta.tainted_by_assumptions.includes(card.id));
+  assert.ok(p.filtered_artifact.pinned_note);
+  assert.equal(p.filtered_artifact.changed_files, undefined);
+  const { markdown } = await (await fetch(url + 'export/report?workflow_id=' + workflow_id, { headers: { cookie } })).json();
+  assert.match(markdown, /平行宇宙竞速结果.*胜出.*淘汰.*csv-stringify.*预算与证伪决策/s);
+  for (const kind of ['budget', 'arena', 'interrupt']) assert.ok(markdown.includes('[' + kind + ' ·'));
+  assert.equal(sync.mock.callCount() + spawn.mock.callCount(), 0);
+});
+
+test('1.4 Batch 3: arena selects only its members and batches latest run evidence', async (t) => {
+  const { bus } = batch2App(t);
+  const { getArenaScorecard } = await import('../src/arena.mjs');
+  const members = ['one', 'one', 'two'].map((arena_id, i) => {
+    const { id: node_id } = bus.createNode({ meta: { arena_id }, archived: i === 1 });
+    const { run_id } = bus.createRun({ node_id });
+    for (const added_lines of [99, i + 1]) {
+      bus.saveArtifact({ node_id, run_id, assertions: { complexity: { added_lines } }, created_at: '2026-01-01' });
+    }
+    return node_id;
+  });
+  assert.deepEqual(bus.listNodesByArena('one').map((n) => n.id), members.slice(0, 2));
+  for (const name of ['listNodes', 'getRun', 'getArtifact', 'getArtifactByRunId']) {
+    t.mock.method(bus, name, () => assert.fail(name));
+  }
+  const scores = getArenaScorecard(bus, 'one');
+  assert.deepEqual(scores.map((s) => s.node_id), members.slice(0, 2));
+  assert.deepEqual(scores.map((s) => s.added_lines), [1, 2]);
+  assert.throws(() => getArenaScorecard(bus, 'absent'), { statusCode: 404 });
+});
+
+test('1.4 Batch 3: original module exports retain function identity', async () => {
+  assert.equal((await import('../src/executor.mjs')).computeGitComplexity, (await import('../src/complexity.mjs')).computeGitComplexity);
+  assert.equal((await import('../src/autopilot.mjs')).getArenaScorecard, (await import('../src/arena.mjs')).getArenaScorecard);
 });

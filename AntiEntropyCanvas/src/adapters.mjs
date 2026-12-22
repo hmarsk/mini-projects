@@ -202,6 +202,27 @@ export function detectAvailableClis({ dataDir = null, disableShell = false } = {
   return result;
 }
 
+export function formatUpstreamArtifact({ source_title, artifact }) {
+  const files =
+    artifact.changed_files?.length > 0
+      ? `Changed files: ${artifact.changed_files.join(', ')}`
+      : artifact.changed_files ? 'Changed files: (none)' : '';
+  const risks =
+    artifact.open_risks?.length > 0
+      ? `Open risks: ${artifact.open_risks.join('; ')}`
+      : '';
+  return [
+    `### Upstream [${source_title}]` + (artifact.artifact_id ? ` (${artifact.artifact_id}, verified=${artifact.verified})` : ''),
+    artifact.pinned_note && `Pinned note: ${artifact.pinned_note}`,
+    artifact.assertions && `Assertions: ${JSON.stringify(artifact.assertions)}`,
+    artifact.summary,
+    files,
+    risks,
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
 /**
  * Build compact, anti-entropy context envelope injected into CLI runs.
  * Strictly forbids raw upstream PTY logs — only structured Artifacts + G-4 Memory Rules.
@@ -225,26 +246,7 @@ export function buildCompactContext({ node, upstreamArtifacts, memoryRules }) {
     );
   }
   if (upstreamArtifacts.length > 0) {
-    const blocks = upstreamArtifacts.map(({ source_title, artifact }) => {
-      const files =
-        artifact.changed_files?.length > 0
-          ? `Changed files: ${artifact.changed_files.join(', ')}`
-          : artifact.changed_files ? 'Changed files: (none)' : '';
-      const risks =
-        artifact.open_risks?.length > 0
-          ? `Open risks: ${artifact.open_risks.join('; ')}`
-          : '';
-      return [
-        `### Upstream [${source_title}]` + (artifact.artifact_id ? ` (${artifact.artifact_id}, verified=${artifact.verified})` : ''),
-        artifact.pinned_note && `Pinned note: ${artifact.pinned_note}`,
-        artifact.assertions && `Assertions: ${JSON.stringify(artifact.assertions)}`,
-        artifact.summary,
-        files,
-        risks,
-      ]
-        .filter(Boolean)
-        .join('\n');
-    });
+    const blocks = upstreamArtifacts.map(formatUpstreamArtifact);
     sections.push('## Upstream Structured Artifacts (No Raw Logs)\n' + blocks.join('\n\n'));
   }
 

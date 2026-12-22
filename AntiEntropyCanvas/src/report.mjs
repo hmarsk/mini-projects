@@ -4,6 +4,7 @@ export function exportReport(bus, { workflow_id } = {}) {
   const ids = new Map(nodes.map((n, i) => [n.id, 'n' + i]));
   const artifacts = bus.listArtifacts(-1).filter((a) => !workflow_id || ids.has(a.node_id));
   const files = new Set(artifacts.flatMap((a) => a.changed_files));
+  const races = [];
   const lines = ['# 研发复盘报告', '', time, '', '## 工作流拓扑', '', '```mermaid', 'flowchart LR'];
   for (const n of nodes) {
     const title = n.title.replace(/["<>#`\r\n]/g, ' ');
@@ -18,7 +19,13 @@ export function exportReport(bus, { workflow_id } = {}) {
   for (const n of nodes) {
     const run = n.latest_run_id && bus.getRun(n.latest_run_id);
     const ms = run && Date.parse(run.finished_at || time) - Date.parse(run.started_at);
-    const artifact = n.latest_artifact_id && bus.getArtifact(n.latest_artifact_id);
+    const artifact = run ? bus.getArtifactByRunId(run.run_id) : n.latest_artifact_id && bus.getArtifact(n.latest_artifact_id);
+    if (n.meta.arena_id) {
+      const outcome = { winner: '胜出', eliminated: '淘汰' }[n.meta.arena_outcome] || '待裁决';
+      const c = artifact?.assertions?.complexity;
+      const diff = c ? `+${c.added_lines} / -${c.deleted_lines} · ${c.changed_files_count} 个文件 · 新增依赖 ${c.new_deps?.join('、') || '无'}` : '暂无统计';
+      races.push(`- ${n.meta.arena_id} · [${outcome}] ${n.title} · ${diff}`);
+    }
     lines.push('', `### ${n.title}`, '', `${n.status} · 耗时 ${run ? ms + ' ms' : '—'}`, '',
       (artifact?.summary || run?.error_message || '暂无摘要').replace(/^/gm, '> '));
   }
@@ -30,6 +37,11 @@ export function exportReport(bus, { workflow_id } = {}) {
   lines.push('', '## 假设与证伪追踪', '');
   for (const a of bus.listAssumptions({ workflowId: workflow_id })) {
     lines.push(`- [${a.status}] ${a.statement} · ${a.id} ${a.evidence_note}`.trim());
+  }
+  lines.push('', '## 平行宇宙竞速结果', '', ...races, '', '## 预算与证伪决策', '');
+  for (const d of bus.listDecisions(null, -1)) {
+    if (!['budget', 'arena', 'interrupt'].includes(d.kind) || (workflow_id && !ids.has(d.node_id))) continue;
+    lines.push(`- [${d.kind} · ${d.status}] ${d.title} · ${d.detail.replace(/\r?\n/g, ' · ')} ${d.reason}`.trim());
   }
   if (!workflow_id) {
     lines.push('', '## G-3 验真记录', '');

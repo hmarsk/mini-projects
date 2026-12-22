@@ -1,3 +1,4 @@
+import { buildCompactContext, formatUpstreamArtifact } from './adapters.mjs';
 import { isSafeWebhookUrl } from './notifier.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -9,6 +10,18 @@ import { detectOwnershipConflicts } from './planner.mjs';
 export const SCHEMA_VERSION = '1.0';
 export const MAX_ARTIFACT_SUMMARY_CHARS = 3200; // ~1k tokens hard cap
 export const MAX_DISTILLED_MEMORY_CHARS = 4800; // ~1.5k tokens hard cap
+
+export function computeContextFingerprint(upstreamArtifacts) {
+  const inputs = upstreamArtifacts.map(({ source_node_id, artifact }) => {
+    const { summary, changed_files, assertions, open_risks, pinned_note, artifact_id, verified } = artifact;
+    return { source_node_id, artifact: { summary, changed_files, assertions, open_risks, pinned_note, artifact_id, verified } };
+  });
+  const json = JSON.stringify(inputs, (_, value) =>
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, value[key]]))
+      : value);
+  return crypto.createHash('sha256').update(json).digest('hex');
+}
 
 export const SWITCH_REGISTRY = Object.freeze({
   max_diff_lines: { category: 'complexity', m3_verify: false },
@@ -188,6 +201,7 @@ export class StrategyBusG extends EventEmitter {
         exit_code INTEGER,
         raw_log_ref TEXT NOT NULL DEFAULT '',
         error_message TEXT NOT NULL DEFAULT '',
+        context_fingerprint TEXT,
         lease_expires_at TEXT,
         started_at TEXT NOT NULL,
         finished_at TEXT,
@@ -290,6 +304,7 @@ export class StrategyBusG extends EventEmitter {
       );
     `);
 
+    try { this.db.exec('ALTER TABLE runs ADD COLUMN context_fingerprint TEXT'); } catch {}
     try { this.db.exec("ALTER TABLE edges ADD COLUMN context_config_json TEXT NOT NULL DEFAULT '{}'"); } catch {}
 
     const setMeta = this.db.prepare(
@@ -512,6 +527,29 @@ export class StrategyBusG extends EventEmitter {
     return rows.map((r) => this._hydrateNode(r));
   }
 
+  listNodesByArena(arenaId) {
+    if (!arenaId) return [];
+    return this.db.prepare("SELECT * FROM nodes WHERE json_extract(meta_json, '$.arena_id') = ? ORDER BY created_at, rowid")
+      .all(arenaId).map((row) => this._hydrateNode(row));
+  }
+
+  getArenaRunData(ids) {
+    const runs = new Map();
+    const artifacts = new Map();
+    if (ids.length) {
+      const params = ids.map(() => '?').join(',');
+      for (const row of this.db.prepare('SELECT * FROM runs WHERE run_id IN (' + params + ')').all(...ids)) {
+        runs.set(row.run_id, row);
+      }
+      const rows = this.db.prepare(`SELECT * FROM (
+        SELECT *, row_number() OVER (PARTITION BY run_id ORDER BY created_at DESC, rowid DESC) AS rank
+        FROM artifacts WHERE run_id IN (${params})
+      ) WHERE rank = 1`).all(...ids);
+      for (const row of rows) artifacts.set(row.run_id, this._hydrateArtifact(row));
+    }
+    return { runs, artifacts };
+  }
+
   updateNode(id, patch) {
     const existing = this.getNode(id);
     if (!existing) return null;
@@ -561,6 +599,9 @@ export class StrategyBusG extends EventEmitter {
 
     this.db.prepare(`UPDATE nodes SET ${sets.join(', ')} WHERE id = ?`).run(...params);
     const updated = this.getNode(id);
+    if (updated.status !== existing.status || updated.latest_run_id !== existing.latest_run_id || updated.archived !== existing.archived) {
+      this.syncRequirementsForRun({ node_id: id }, updated);
+    }
     this._emitChange('node.updated', updated);
     return updated;
   }
@@ -569,6 +610,16 @@ export class StrategyBusG extends EventEmitter {
     const existing = this.getNode(id);
     if (!existing) return false;
     this.db.prepare('DELETE FROM nodes WHERE id = ?').run(id);
+    this.db.prepare(`UPDATE requirements SET node_id=NULL, updated_at=?,
+      status=CASE WHEN status='pending' THEN status ELSE 'unverified' END,
+      evidence_note=CASE WHEN status='pending' THEN evidence_note ELSE '节点已删除，原证据失效' END
+      WHERE node_id=? OR (node_id IS NULL AND evidence_run_id=?)`).run(nowIso(), id, existing.latest_run_id);
+    for (const a of this.listAssumptions()) {
+      if (a.source_node_id !== id && !a.dependent_node_ids.includes(id)) continue;
+      this.db.prepare('UPDATE assumptions SET source_node_id=?, dependent_node_ids_json=?, updated_at=? WHERE id=?')
+        .run(a.source_node_id === id ? null : a.source_node_id, JSON.stringify(a.dependent_node_ids.filter((v) => v !== id)), nowIso(), a.id);
+    }
+    this.resyncRefutedAssumptions();
     this._emitChange('node.deleted', { id });
     return true;
   }
@@ -617,6 +668,7 @@ export class StrategyBusG extends EventEmitter {
       )
       .run(id, sourceId, targetId, artifactId, label, ts);
     const edge = this._getEdge(id);
+    this.resyncRefutedAssumptions();
     this._emitChange('edge.created', edge);
     return edge;
   }
@@ -625,6 +677,11 @@ export class StrategyBusG extends EventEmitter {
    * Incremental Stale Propagation: when an upstream node settles with a newer artifact,
    * mark already-settled downstream nodes as Stale so users know which branches need recomputation.
    */
+  _markStale(id, reason) {
+    this.db.prepare("UPDATE runs SET status='Stale' WHERE node_id=? AND status='ReadyToMerge'").run(id);
+    this.updateNode(id, { status: RUN_STATUS.STALE, meta: { stale_reason: reason } });
+  }
+
   markDownstreamStale(sourceNodeId) {
     const srcNode = this.getNode(sourceNodeId);
     const edges = this.listEdges();
@@ -645,13 +702,7 @@ export class StrategyBusG extends EventEmitter {
       const n = this.getNode(id);
       if (!n || n.type === 'capsule') continue;
       if ([RUN_STATUS.SETTLED, RUN_STATUS.READY_TO_MERGE].includes(n.status)) {
-        this.updateNode(id, {
-          status: RUN_STATUS.STALE,
-          meta: { stale_reason: `上游「${srcNode?.title || sourceNodeId}」已更新产出` },
-        });
-        this.db
-          .prepare('UPDATE runs SET status = ? WHERE node_id = ? AND status = ?')
-          .run(RUN_STATUS.STALE, id, RUN_STATUS.READY_TO_MERGE);
+        this._markStale(id, `上游「${srcNode?.title || sourceNodeId}」已更新产出`);
         marked.push(id);
       }
       for (const next of adj.get(id) || []) {
@@ -683,6 +734,13 @@ export class StrategyBusG extends EventEmitter {
     const json = JSON.stringify({ excluded_fields, pinned_note, max_summary_chars });
     if (!this.db.prepare('UPDATE edges SET context_config_json=? WHERE id=?').run(json, id).changes) return null;
     const edge = this._getEdge(id);
+    const target = this.getNode(edge.target_id);
+    const run = target?.latest_run_id && this.getRun(target.latest_run_id);
+    if (run?.context_fingerprint && [RUN_STATUS.SETTLED, RUN_STATUS.READY_TO_MERGE].includes(target.status) &&
+        run.context_fingerprint !== computeContextFingerprint(this.getUpstreamArtifacts(target.id))) {
+      this._markStale(target.id, '连线上下文裁剪规则变更');
+      this.markDownstreamStale(target.id);
+    }
     this._emitChange('edge.updated', edge);
     return edge;
   }
@@ -702,18 +760,36 @@ export class StrategyBusG extends EventEmitter {
     const edge = this._getEdge(id);
     if (!edge) return null;
     const src = this.getNode(edge.source_id);
+    const node = this.getNode(edge.target_id);
+    const memoryRules = this.listMemoryRules();
+    const upstreamArtifacts = this.getUpstreamArtifacts(node.id);
     const filtered = this._filteredArtifact(src, edge.context_config);
+    const original = this._filteredArtifact(src, {});
+    const block = (artifact) => artifact ? formatUpstreamArtifact({ source_title: src.title, artifact }) : '';
+    const before = block(original);
+    const after = block(filtered);
+    const context = buildCompactContext({ node, upstreamArtifacts, memoryRules });
+    const rules = buildCompactContext({ node: {}, upstreamArtifacts: [], memoryRules });
+    const inputChars = upstreamArtifacts.reduce((sum, item) => sum + formatUpstreamArtifact(item).length, rules.length);
+    const tokens = (text) => Math.ceil(text.length / 3.2);
+    const target_total_tokens = tokens(context);
     return {
-      edge, source_title: src?.title, target_title: this.getNode(edge.target_id)?.title,
+      edge, source_title: src?.title, target_title: node.title,
       context_config: edge.context_config, filtered_artifact: filtered,
-      estimated_tokens: filtered ? Math.ceil(JSON.stringify(filtered).length / 3.2) : 0,
-      g4_rules: this.listMemoryRules(),
+      unfiltered_chars: before.length, filtered_chars: after.length,
+      unfiltered_tokens: tokens(before), estimated_tokens: tokens(after),
+      target_total_tokens, target_total_chars: context.length,
+      source_share_pct: inputChars ? Math.round(1000 * after.length / inputChars) / 10 : 0,
+      compact_context_preview: context.slice(0, 6000),
+      budget_warning: target_total_tokens > 3000 ? '下游输入超过 3000 Token，建议裁剪摘要或排除无关字段。' : '',
+      g4_rules: memoryRules,
     };
   }
 
   deleteEdge(id) {
     const res = this.db.prepare('DELETE FROM edges WHERE id = ?').run(id);
     if (res.changes > 0) {
+      this.resyncRefutedAssumptions();
       this._emitChange('edge.deleted', { id });
       return true;
     }
@@ -816,8 +892,8 @@ export class StrategyBusG extends EventEmitter {
         `INSERT INTO runs (
           run_id, node_id, cli_type, status, base_sha, head_sha, branch_name,
           worktree_path, port_offset, pid, exit_code, raw_log_ref, error_message,
-          lease_expires_at, started_at, finished_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          context_fingerprint, lease_expires_at, started_at, finished_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         runId,
@@ -833,13 +909,13 @@ export class StrategyBusG extends EventEmitter {
         input.exit_code ?? null,
         input.raw_log_ref || '',
         input.error_message || '',
+        input.context_fingerprint ?? null,
         input.lease_expires_at || null,
         ts,
         null
       );
     const run = this.getRun(runId);
     this.updateNode(input.node_id, { latest_run_id: runId, status: run.status });
-    this.syncRequirementsForRun(run);
     this._emitChange('run.created', run);
     return run;
   }
@@ -882,6 +958,7 @@ export class StrategyBusG extends EventEmitter {
       'exit_code',
       'raw_log_ref',
       'error_message',
+      'context_fingerprint',
       'lease_expires_at',
       'finished_at',
     ];
@@ -899,7 +976,6 @@ export class StrategyBusG extends EventEmitter {
     const updated = this.getRun(runId);
     if (patch.status !== undefined && this.getNode(existing.node_id)?.latest_run_id === runId) {
       this.updateNode(existing.node_id, { status: patch.status });
-      this.syncRequirementsForRun(updated);
     }
     const leaseOnly = sets.length === 1 && patch.lease_expires_at !== undefined;
     this._emitChange('run.updated', leaseOnly ? { ...updated, lease_only: true } : updated);
@@ -925,6 +1001,13 @@ export class StrategyBusG extends EventEmitter {
     if (!old) return null;
     const r = { ...old, ...patch };
     if (typeof r.text !== 'string' || !r.text.trim()) throw new Error('Requirement text required');
+    r.evidence_note ??= '';
+    if (typeof r.evidence_note !== 'string') throw Object.assign(new Error('Invalid evidence_note'), { statusCode: 400 });
+    if (r.text.trim() !== old.text && patch.status === undefined) {
+      r.status = 'pending';
+      r.evidence_run_id = null;
+      r.evidence_note = '需求文案已变更，原证据失效';
+    }
     const row = this.db.prepare(`UPDATE requirements SET workflow_id=?, text=?, status=?, node_id=?,
       evidence_run_id=?, evidence_note=?, updated_at=? WHERE id=? RETURNING *`)
       .get(r.workflow_id, r.text.trim(), r.status, r.node_id, r.evidence_run_id, r.evidence_note, nowIso(), id);
@@ -938,18 +1021,47 @@ export class StrategyBusG extends EventEmitter {
     return true;
   }
 
-  syncRequirementsForRun(run) {
-    let status;
-    if (['Provisioning', 'Running', 'Verifying', 'Merging'].includes(run.status)) status = 'in_progress';
-    else if (run.status === RUN_STATUS.SETTLED) {
-      status = this.getArtifactByRunId(run.run_id)?.verified === true ? 'verified' : 'unverified';
-    } else if (['Failed', 'Conflict'].includes(run.status)) status = 'drifted';
-    else return;
-    const workflow = this.getNode(run.node_id)?.meta.workflow_id;
-    const rows = this.db.prepare(`UPDATE requirements SET status=?, evidence_run_id=?, updated_at=?
-      WHERE node_id=? OR (node_id IS NULL AND workflow_id=?) RETURNING *`)
-      .all(status, run.run_id, nowIso(), run.node_id, typeof workflow === 'string' ? workflow : null);
-    for (const row of rows) this._emitChange('requirement.updated', row);
+  syncRequirementsForRun(run, node = this.getNode(run.node_id)) {
+    if (!node) return;
+    const workflow = node.meta.workflow_id;
+    const rows = this.db.prepare('SELECT * FROM requirements WHERE node_id=? OR (node_id IS NULL AND workflow_id=?)')
+      .all(node.id, typeof workflow === 'string' ? workflow : null);
+    let local, overall;
+    for (const row of rows) {
+      if (row.node_id) local ??= this._requirementEvidence([node], false);
+      else if (!overall) {
+        const members = this.listNodes().filter((n) => n.type !== 'capsule' && n.meta.workflow_id === workflow);
+        overall = this._requirementEvidence(members, true);
+      }
+      const { status, reason, id } = row.node_id ? local : overall;
+      const evidence_run_id = reason || status === 'in_progress' ? row.evidence_run_id || id : id;
+      const evidence_note = reason ? reason + (evidence_run_id ? `，原证据 ${evidence_run_id} 失效` : '')
+        : row.status === status && row.evidence_run_id === evidence_run_id ? row.evidence_note : '';
+      if (row.status !== status || row.evidence_run_id !== evidence_run_id || row.evidence_note !== evidence_note) {
+        this.updateRequirement(row.id, { status, evidence_run_id, evidence_note });
+      }
+    }
+  }
+
+  _requirementEvidence(nodes, workflow) {
+    const failed = nodes.find((n) => ['Failed', 'Conflict'].includes(n.status));
+    if (failed) return { status: 'drifted', id: failed.latest_run_id };
+    const invalid = nodes.find((n) => ['Stale', 'Cancelled', 'Interrupted'].includes(n.status));
+    if (invalid) return { status: 'unverified', id: invalid.latest_run_id,
+      reason: invalid.status === 'Stale' ? '上游已过期' : '运行已取消或中断' };
+    if (!nodes.length || nodes.every((n) => n.status === 'Idle' && !n.latest_run_id)) return { status: 'pending', id: null };
+    const active = nodes.find((n) => n.status !== 'Settled');
+    if (active) return { status: 'in_progress', id: active.latest_run_id };
+    let evidence;
+    for (const n of nodes) {
+      const role = n.meta.role;
+      if (workflow && ['plan', 'review'].includes(role)) continue;
+      const id = n.latest_run_id;
+      if (id && this.getArtifactByRunId(id)?.verified === true) {
+        if (!evidence || role === 'verify') evidence = id;
+      } else if (role === 'verify') return { status: 'unverified', id };
+    }
+    return { status: evidence ? 'verified' : 'unverified', id: evidence || nodes[0].latest_run_id };
   }
 
   _hydrateAssumption({ dependent_node_ids_json, ...row }) {
@@ -998,6 +1110,12 @@ export class StrategyBusG extends EventEmitter {
     return true;
   }
 
+  resyncRefutedAssumptions() {
+    for (const card of this.listAssumptions()) {
+      if (card.status === 'refuted') this._syncTaint(card.id, card, false);
+    }
+  }
+
   _syncTaint(id, card, notify) {
     const affected = new Set();
     if (card) {
@@ -1020,6 +1138,11 @@ export class StrategyBusG extends EventEmitter {
       if (ids.includes(id) === active) continue;
       this.updateNode(node.id, { meta: { tainted_by_assumptions: active ? [...ids, id] : ids.filter((v) => v !== id) } });
     }
+    const resolved = this.db.prepare(`UPDATE decisions SET status='superseded', reason=?, resolved_at=?
+      WHERE kind='interrupt' AND status='pending' AND instr(detail, ?) = 1
+      AND (? OR (run_id IS NOT NULL AND node_id NOT IN (SELECT value FROM json_each(?)))) RETURNING *`)
+      .all('证伪影响已解除', nowIso(), id + ' · ', Number(!card), JSON.stringify([...affected]));
+    for (const decision of resolved) this._emitChange('decision.resolved', { decision, pinned_rule: null });
     if (card && notify) this.createDecision({
       kind: 'interrupt', node_id: card.source_node_id, title: `假设已证伪，影响 ${titles.length} 个节点`,
       detail: `${id} · ${card.statement}\n${titles.join('、')}`,
@@ -1126,13 +1249,13 @@ export class StrategyBusG extends EventEmitter {
     return dec;
   }
 
-  listDecisions(status = null) {
+  listDecisions(status = null, limit = 100) {
     if (status) {
       return this.db
         .prepare('SELECT * FROM decisions WHERE status = ? ORDER BY created_at DESC')
         .all(status);
     }
-    return this.db.prepare('SELECT * FROM decisions ORDER BY created_at DESC LIMIT 100').all();
+    return this.db.prepare('SELECT * FROM decisions ORDER BY created_at DESC LIMIT ?').all(limit);
   }
 
   resolveDecision(id, { status, reason = '', pinRule = false }) {
@@ -1222,6 +1345,7 @@ export class StrategyBusG extends EventEmitter {
   }
 
   toggleMemoryRule(id, active) {
+    if (!this.db.prepare('SELECT 1 FROM memory_rules WHERE id=?').get(id)) return null;
     if (active) this.db.exec('BEGIN IMMEDIATE');
     try {
       this.db.prepare('UPDATE memory_rules SET active = ? WHERE id = ?').run(active ? 1 : 0, id);
@@ -1239,6 +1363,12 @@ export class StrategyBusG extends EventEmitter {
     }
     this._emitChange('memory.updated', this.listMemoryRules());
     return this.listMemoryRules();
+  }
+
+  deleteMemoryRule(id) {
+    if (!this.db.prepare('DELETE FROM memory_rules WHERE id=?').run(id).changes) return false;
+    this._emitChange('memory.updated', this.listMemoryRules());
+    return true;
   }
 
   recordMemoryHits(ruleIds) {

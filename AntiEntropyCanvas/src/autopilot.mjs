@@ -5,22 +5,8 @@ import { planGoalTopology } from './planner.mjs';
 import { assertAllowedPath } from './security.mjs';
 import { getGitRoot, hasGitHead } from './executor.mjs';
 
-export function getArenaScorecard(bus, arenaId) {
-  const nodes = bus.listNodes({ includeArchived: true }).filter((n) => n.meta.arena_id === arenaId);
-  if (!arenaId || !nodes.length) throw Object.assign(new Error('Arena not found'), { statusCode: 404 });
-  return nodes.map((n) => {
-    const run = n.latest_run_id && bus.getRun(n.latest_run_id);
-    const art = run && bus.getArtifactByRunId(run.run_id);
-    const stats = art?.assertions.complexity;
-    return {
-      node_id: n.id, title: n.title, cli_type: n.cli_type, status: n.status,
-      duration_ms: run ? Date.parse(run.finished_at || new Date().toISOString()) - Date.parse(run.started_at) : 0,
-      verified: art?.verified === true, added_lines: stats?.added_lines ?? 0, deleted_lines: stats?.deleted_lines ?? 0,
-      changed_files_count: stats?.changed_files_count ?? 0, new_deps: stats?.new_deps ?? [],
-      arena_outcome: n.meta.arena_outcome || 'pending', latest_run_id: n.latest_run_id,
-    };
-  });
-}
+import { getArenaScorecard } from './arena.mjs';
+export { getArenaScorecard } from './arena.mjs';
 
 const IS_WIN = process.platform === 'win32';
 const REVIEW_BLOCK_LINE_REGEX = /(^|[\s\[【])(P0|P1|BLOCK|REJECT)([\s\]】]|[:：]|$)|需要修复|阻塞问题/i;
@@ -177,12 +163,16 @@ export class Autopilot {
       }
       for (const s of scores) {
         const won = s === winner;
-        if (!won && s.latest_run_id) this.executor.cancelRun(s.latest_run_id);
+        const loserRun = !won && s.latest_run_id && this.bus.getRun(s.latest_run_id);
+        const active = loserRun && this.executor.cancelRun(loserRun.run_id).ok;
         this.bus.updateNode(s.node_id, { archived: !won, meta: {
           arena_hold_merge: !won, arena_outcome: won ? 'winner' : 'eliminated',
         } });
         this.bus.supersedePendingDecisions({ runId: s.latest_run_id, kind: 'merge', reason: '竞速已择优' });
-        if (!won) this.bus.supersedePendingDecisions({ runId: s.latest_run_id, kind: 'budget', reason: '竞速已淘汰' });
+        if (!won) {
+          this.bus.supersedePendingDecisions({ runId: s.latest_run_id, kind: 'budget', reason: '竞速已淘汰' });
+          if (loserRun && !active) await this.executor.cleanupArenaRun(loserRun);
+        }
       }
       const decision = this.bus.createDecision({ kind: 'arena', node_id: winnerNodeId,
         run_id: winner.latest_run_id, title: `竞速胜出 · ${winner.title}`, detail: arenaId });
@@ -285,9 +275,9 @@ export class Autopilot {
     const targets = new Set(createdEdges.map((e) => e.target_id));
     const worker = createdNodes.find((n) => n.meta.role === 'worker') || createdNodes[0];
     const items = String(goal || plan.goal || worker.title).split(/[\r\n;；，、]|并且|同时|以及/)
-      .map((s) => s.trim()).filter(Boolean).slice(0, 6);
+      .map((s) => s.trim()).filter(Boolean);
     for (const text of items.length ? items : [worker.title]) {
-      this.bus.createRequirement({ workflow_id, node_id: worker.id, text });
+      this.bus.createRequirement({ workflow_id, node_id: createdNodes.length === 1 ? worker.id : null, text });
     }
     const roots = createdNodes.filter((n) => !targets.has(n.id));
     const initialRuns = [];
@@ -480,7 +470,7 @@ export class Autopilot {
       this._mergingRuns.add(run.run_id);
       queueMicrotask(async () => {
         try {
-          if (this._closed) return;
+          if (this._closed || this.bus.getNode(node.id)?.meta.tainted_by_assumptions?.length) return;
           const merged = await this.mergeQueue.enqueue(run.run_id);
           if (merged.status === RUN_STATUS.SETTLED) {
             this.bus.supersedePendingDecisions({

@@ -1,3 +1,5 @@
+import { genId } from './bus.mjs';
+
 /**
  * Self-contained 18-node, 7-stage enterprise demo pipeline & RSI self-healing scenarios.
  * Only active when AEC_DEMO_MODE=true; keeps server.mjs clean and focused on HTTP routing.
@@ -261,6 +263,11 @@ export function buildDemoPipeline({ bus, cwd, liveRun = false }) {
 
 export function resetDemoWorkspace({ bus, executor, cwd, liveRun = false }) {
   executor.shutdownAll();
+  clearDemoWorkspace(bus);
+  return buildDemoPipeline({ bus, cwd, liveRun });
+}
+
+function clearDemoWorkspace(bus) {
   bus.db.exec(`
     DELETE FROM requirements;
     DELETE FROM assumptions;
@@ -275,7 +282,57 @@ export function resetDemoWorkspace({ bus, executor, cwd, liveRun = false }) {
     DELETE FROM memory_rules WHERE tier = 'distilled';
   `);
   bus.setSwitch('max_concurrent_runs', 6, { source: 'manual', recordHistory: false });
-  return buildDemoPipeline({ bus, cwd, liveRun });
+}
+
+export function seedClosedLoopShowcase({ bus, cwd }) {
+  clearDemoWorkspace(bus);
+  const workflow_id = genId('wf');
+  const arena_id = genId('arena');
+  const budget = { max_diff_lines: 80, forbid_new_deps: true };
+  const goal = '订单导出为 CSV，保留备注原文';
+  const make = (title, x, cli_type, meta = {}) => bus.createNode({
+    title, x, y: 160, cwd, cli_type, prompt: goal, meta: { workflow_id, ...meta },
+    archived: meta.arena_outcome === 'eliminated',
+  });
+  const plan = make('需求拆分 · 导出订单', 80, 'codex');
+  const a = make('方案 A · 原生转义', 490, 'codex', { arena_id, budget, arena_outcome: 'winner' });
+  const b = make('方案 B · 引入解析库', 490, 'claude', { arena_id, budget, arena_outcome: 'eliminated', arena_hold_merge: true });
+  const qa = make('回归 · 多行备注', 900, 'claude');
+  bus.createEdge(plan.id, a.id);
+  bus.createEdge(plan.id, b.id);
+  const edge = bus.createEdge(a.id, qa.id);
+  bus.updateEdgeContext(edge.id, { pinned_note: '重点复查换行和双引号。', excluded_fields: ['changed_files'], max_summary_chars: 18 });
+
+  function record(node, status, summary, files, added_lines, deleted_lines, new_deps = []) {
+    const run = bus.createRun({ node_id: node.id, cli_type: node.cli_type, status });
+    bus.updateRun(run.run_id, { finished_at: run.started_at });
+    const verified = status === 'Settled';
+    bus.saveArtifact({ node_id: node.id, run_id: run.run_id, verified, summary, changed_files: files,
+      assertions: { verify_gate: status === 'Failed' ? 'fail' : 'pass', post_merge_verify: verified ? 'passed' : 'skipped',
+        complexity: { status: 'complete', added_lines, deleted_lines, changed_files_count: files.length, new_deps } } });
+    return run.run_id;
+  }
+  record(plan, 'Settled', '拆分字段导出、大文件性能和备注保真三项需求。', ['spec.md'], 12, 0);
+  const winner = record(a, 'Settled', '订单字段已导出，逗号与引号测试通过。尚未覆盖多行备注。', ['csv.js', 'csv.test.js'], 36, 8);
+  const loser = record(b, 'ReadyToMerge', '功能通过，复杂度超限，未合入。', ['csv.js', 'package.json', 'csv.test.js'], 132, 14, ['csv-stringify']);
+  const failed = record(qa, 'Failed', '发现多行备注被拆成两条订单。', ['fixtures.csv'], 3, 1);
+
+  for (const [text, status, evidence_run_id, evidence_note] of [
+    ['导出订单字段并转义双引号', 'verified', winner, '字段回读一致'],
+    ['十万条订单导出耗时达标', 'unverified', null, '缺少压测样本'],
+    ['完整保留多行备注', 'drifted', failed, '回读行数与订单数不符'],
+  ]) {
+    const req = bus.createRequirement({ workflow_id, text, node_id: status === 'verified' ? a.id : qa.id });
+    bus.updateRequirement(req.id, { status, evidence_run_id, evidence_note });
+  }
+  const blocked = bus.createDecision({ kind: 'budget', node_id: b.id, run_id: loser,
+    title: 'MDL 复杂度预算超限', detail: '146 行超过 80 行上限，新增依赖 csv-stringify' });
+  bus.resolveDecision(blocked.id, { status: 'rejected', reason: '拦截方案 B 并归档' });
+  const chosen = bus.createDecision({ kind: 'arena', node_id: a.id, run_id: winner, title: '方案 A 胜出', detail: arena_id });
+  bus.resolveDecision(chosen.id, { status: 'approved', reason: '44 行改动，无新增依赖' });
+  bus.createAssumption({ workflow_id, source_node_id: a.id, statement: '订单备注不含换行',
+    status: 'refuted', evidence_note: '回归样本包含多行备注，需重新验证导出逻辑。' });
+  return { ok: true, workflow_id, arena_id, edge_id: edge.id, winner_node_id: a.id };
 }
 
 export function simulateDemoRsi({ bus, advisor, verifier, distiller, cwd }) {

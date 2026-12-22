@@ -13,6 +13,7 @@ const canvasState = (boardId = '') => ({
   assumptions: [],
   edgeId: null,
   scoreSeq: 0,
+  arenaSig: null,
   proposals: [],
   switch_history: [],
   verifications: [],
@@ -1316,7 +1317,7 @@ function renderPulseOverlay() {
 }
 
 function renderAll() {
-  if (state.activeDrawer === 'arena') renderArena().catch(reportError);
+  if (state.activeDrawer === 'arena') refreshArenaHistory();
   renderCliPills();
   renderNodes();
   renderEdges();
@@ -1477,6 +1478,7 @@ async function updateLedger(path, method, body, form) {
 function renderLedger() {
   const workflow = selectedWorkflowId();
   const rows = state.requirements.filter((r) => !workflow || r.workflow_id === workflow);
+  $('#requirements').classList.toggle('scrollable', rows.length > 6);
   const count = rows.filter((r) => r.status === 'verified').length;
   const progress = $('#ledger-progress');
   progress.textContent = (workflow || '全画布') + ' · 已验证 ' + count + '/' + rows.length;
@@ -1537,11 +1539,15 @@ async function showEdge(id) {
   const form = $('#edge-form');
   form.hidden = true;
   $('#edge-title').textContent = '读取连线上下文…';
+  $('#edge-input').textContent = $('#edge-warning').textContent = '';
   $('#edge-stats').textContent = $('#edge-preview').textContent = '';
   const data = await api('/api/edges/' + encodeURIComponent(id) + '/context');
   if (state.edgeId !== id || state.activeDrawer !== 'edge') return;
   $('#edge-title').textContent = data.source_title + ' → ' + data.target_title;
-  $('#edge-stats').textContent = '约 ' + data.estimated_tokens + ' tokens · G-4 规矩 ' + data.g4_rules.length + ' 条';
+  $('#edge-stats').textContent = `本边裁剪前后约 ${data.unfiltered_tokens} → ${data.estimated_tokens} Token · 下游共约 ${data.target_total_tokens} Token · 本边占上游与 G-4 的 ${data.source_share_pct}%（规矩 ${data.g4_rules.length} 条）`;
+  $('#edge-warning').textContent = data.budget_warning;
+  $('#edge-input').textContent = data.compact_context_preview +
+    (data.target_total_chars > data.compact_context_preview.length ? '\n…（仅展示前 6000 字符）' : '');
   $('#edge-preview').textContent = JSON.stringify(data.filtered_artifact, null, 2) ?? '暂无产出';
   const config = data.context_config;
   for (const box of form.elements.exclude) box.checked = !!config.excluded_fields?.includes(box.value);
@@ -1577,22 +1583,34 @@ function openArena(id) {
     list.append(label);
   }
   updateArenaInputs();
-  renderArena(id).catch(reportError);
+  refreshArenaHistory(id, true);
 }
 
-async function renderArena(id = $('#arena-history').value) {
+function refreshArenaHistory(id = $('#arena-history').value, force = false) {
   const history = $('#arena-history');
-  const scores = $('#arena-scores');
   const arenas = new Map();
   for (const node of state.nodes) {
     if (node.meta?.arena_id) arenas.set(node.meta.arena_id, node.prompt);
   }
-  history.replaceChildren();
-  for (const [key, goal] of arenas) history.add(new Option(goal + ' · ' + key, key));
+  const options = JSON.stringify([...arenas]);
+  if (history.dataset.options !== options) {
+    history.dataset.options = options;
+    history.replaceChildren();
+    for (const [key, goal] of arenas) history.add(new Option(goal + ' · ' + key, key));
+  }
   if (arenas.has(id)) history.value = id;
   else history.selectedIndex = arenas.size - 1;
   id = history.value;
   history.disabled = !id;
+  const sig = JSON.stringify([id, ...state.nodes.filter((n) => id && n.meta?.arena_id === id)
+    .map((n) => [n.id, n.status, n.latest_run_id, n.meta.arena_outcome, n.latest_artifact_id])]);
+  if (!force && state.arenaSig === sig) return;
+  state.arenaSig = sig;
+  renderArena(id).catch(reportError);
+}
+
+async function renderArena(id) {
+  const scores = $('#arena-scores');
   const seq = ++state.scoreSeq;
   if (scores.dataset.id !== id) {
     scores.dataset.id = id;
@@ -1608,10 +1626,15 @@ async function renderArena(id = $('#arena-history').value) {
     card.className = 'card-item';
     const outcome = { winner: '胜出 · ', eliminated: '淘汰 · ' }[s.arena_outcome] || '';
     card.innerHTML = `<strong>${escapeHtml(s.cli_type)}</strong>
-      <div class="card-item-body">${escapeHtml(outcome + (STATUS_LABELS[s.status] || s.status))}<br>${escapeHtml(duration(s.duration_ms))} · ${s.verified ? '已真验' : '未真验'}
-      <br>${escapeHtml(diffLabel(s))}<br>新增依赖 · ${escapeHtml(s.new_deps.join('、') || '无')}</div>`;
+      <div class="card-item-body">${escapeHtml(outcome + (STATUS_LABELS[s.status] || s.status))}<br>${escapeHtml(duration(s.duration_ms))}
+      <br>节点验真 · ${s.node_verified ? '通过' : '未确认'}　合入复验 · ${s.merge_verified ? '通过' : '未确认'}
+      <br>实际变更 · ${s.has_changes ? escapeHtml(diffLabel(s)) : '<strong>⚠ 零变更</strong>'}<br>新增依赖 · ${escapeHtml(s.new_deps.join('、') || '无')}</div>`;
     if (!decided && ['ReadyToMerge', 'Settled'].includes(s.status)) {
-      card.append(makeBtn('择优合入', 'btn sm primary', () => selectWinner(id, s.node_id).catch(reportError)));
+      card.append(makeBtn('择优合入', 'btn sm primary', () => {
+        if (!s.has_changes && scorecard.some((other) => other.has_changes) &&
+            !confirm('该方案为零变更，其他候选有实际变更。仍要让该方案胜出并淘汰其他候选吗？')) return;
+        selectWinner(id, s.node_id).catch(reportError);
+      }));
     }
     scores.append(card);
   }
@@ -1666,6 +1689,15 @@ function bindEvents() {
       dependent_node_ids: f.link.checked ? [...state.selectedIds] : [],
     }, ev.target).catch(reportError);
   };
+  $('#edge-delete').onclick = async () => {
+    const id = state.edgeId;
+    try {
+      await api('/api/edges/' + encodeURIComponent(id), { method: 'DELETE' });
+      if (state.activeDrawer === 'edge' && state.edgeId === id) closeDrawer();
+      await refreshSnapshot();
+      showToast('连线已删除');
+    } catch (err) { reportError(err); }
+  };
   $('#edge-form').onsubmit = async (ev) => {
     ev.preventDefault();
     const id = state.edgeId;
@@ -1682,7 +1714,7 @@ function bindEvents() {
     } catch (err) { reportError(err); }
   };
   $('#arena-clis').onchange = updateArenaInputs;
-  $('#arena-history').onchange = () => renderArena().catch(reportError);
+  $('#arena-history').onchange = () => refreshArenaHistory();
   $('#arena-form').onsubmit = async (ev) => {
     ev.preventDefault();
     const form = ev.target;
@@ -1700,7 +1732,7 @@ function bindEvents() {
       const { arena_id } = await api('/api/arena', { method: 'POST', body });
       form.reset();
       await refreshSnapshot();
-      if (state.activeDrawer === 'arena') await renderArena(arena_id);
+      if (state.activeDrawer === 'arena') refreshArenaHistory(arena_id);
       showToast('竞速已开始');
     } catch (err) { reportError(err); }
     finally { updateArenaInputs(); }
@@ -1853,6 +1885,16 @@ function bindEvents() {
   );
 
   // Demo Scenario Bar buttons (only visible in AEC_DEMO_MODE)
+  $('#btn-demo-loop').onclick = async () => {
+    try {
+      const { arena_id } = await api('/api/demo/launch-closed-loop', { method: 'POST', body: {} });
+      await refreshSnapshot();
+      fitToContent();
+      openArena(arena_id);
+      showToast('方案 A 胜出。打开守恒查看证伪影响，点击回归连线查看裁剪。');
+    } catch (err) { reportError(err); }
+  };
+
   $('#btn-demo-launch')?.addEventListener('click', async () => {
     try {
       await api('/api/demo/launch-pipeline', { method: 'POST', body: {} });
@@ -2143,7 +2185,9 @@ async function switchBoard(id) {
     $('#node-budget').open = false;
     delete $('#node-budget').dataset.saved;
     delete $('#inspector-form').elements.owned_paths.dataset.node;
-    for (const el of document.querySelectorAll('#requirements, #assumptions, #ledger-progress, #edge-preview, #edge-title, #edge-stats, #arena-history, #arena-scores, #arena-clis')) el.replaceChildren();
+    for (const el of document.querySelectorAll('#requirements, #assumptions, #ledger-progress, #edge-preview, #edge-input, #edge-warning, #edge-title, #edge-stats, #arena-history, #arena-scores, #arena-clis')) el.replaceChildren();
+    delete $('#arena-history').dataset.options;
+    state.arenaSig = null;
     delete $('#arena-scores').dataset.id;
     $('#more-menu').classList.add('hidden');
     $('#bus-dot').classList.remove('live');

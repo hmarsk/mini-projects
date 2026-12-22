@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { RUN_STATUS, nowIso } from './bus.mjs';
+import { computeContextFingerprint, RUN_STATUS, nowIso } from './bus.mjs';
 import { buildSanitizedChildEnv, computeGitComplexity, getGitRoot, runGitAsync, runShellCommandAsync } from './executor.mjs';
 
 /**
@@ -11,8 +11,9 @@ import { buildSanitizedChildEnv, computeGitComplexity, getGitRoot, runGitAsync, 
  * - Maintains independent serial queues per repository root.
  */
 export class SerialMergeQueue {
-  constructor({ bus, defaultCwd, disableShell = false, providerDir, sharedChains = new Map() }) {
+  constructor({ bus, defaultCwd, disableShell = false, demoMode = false, providerDir, sharedChains = new Map() }) {
     this.bus = bus;
+    this.demoMode = demoMode;
     this.defaultCwd = defaultCwd || process.cwd();
     this.disableShell = Boolean(disableShell);
     this.providerDir = providerDir;
@@ -24,11 +25,11 @@ export class SerialMergeQueue {
     return this.localPendingCount > 0;
   }
 
-  enqueue(runId, { verifyCmd = '', ignoreBudget = false, arenaId } = {}) {
+  enqueue(runId, { verifyCmd = '', ignoreBudget = false, arenaId, ignoreTaint = false } = {}) {
     const run = this.bus.getRun(runId);
     const node = run ? this.bus.getNode(run.node_id) : null;
     const baseCwd = node?.cwd ? path.resolve(node.cwd) : this.defaultCwd;
-    const repo = getGitRoot(baseCwd) || baseCwd;
+    const repo = this.demoMode ? baseCwd : getGitRoot(baseCwd) || baseCwd;
     let root;
     try { root = fs.realpathSync(repo); }
     catch { root = path.resolve(repo); }
@@ -36,7 +37,7 @@ export class SerialMergeQueue {
     this.localPendingCount++;
 
     const prev = this.chainsByRepo.get(repoKey) || Promise.resolve();
-    const task = prev.then(() => this._processMerge(runId, verifyCmd, ignoreBudget, arenaId));
+    const task = prev.then(() => this._processMerge(runId, verifyCmd, ignoreBudget, arenaId, ignoreTaint));
     const release = () => {
       this.localPendingCount--;
       if (this.chainsByRepo.get(repoKey) === chain) this.chainsByRepo.delete(repoKey);
@@ -55,7 +56,7 @@ export class SerialMergeQueue {
     return dirtyLines;
   }
 
-  async _processMerge(runId, overrideVerifyCmd, ignoreBudget, arenaId) {
+  async _processMerge(runId, overrideVerifyCmd, ignoreBudget, arenaId, ignoreTaint = false) {
     const run = this.bus.getRun(runId);
     if (!run) throw new Error(`Run not found: ${runId}`);
     if (run.status !== RUN_STATUS.READY_TO_MERGE) {
@@ -65,11 +66,44 @@ export class SerialMergeQueue {
     }
     const node = this.bus.getNode(run.node_id);
     if (!node) throw new Error(`Node not found for run ${runId}`);
+    const art = this.bus.getArtifactByRunId(runId);
+    if (run.node_id !== node.id || (art && (art.run_id !== runId || art.node_id !== node.id))) {
+      throw new Error('Run, node and artifact ownership mismatch');
+    }
     if ((node.meta.arena_hold_merge && (!arenaId || arenaId !== node.meta.arena_id)) || node.meta.arena_outcome === 'eliminated') {
       throw new Error('Choose the arena winner before merging');
     }
     if (node.status === RUN_STATUS.STALE) {
       throw new Error(`Node "${node.title}" is Stale due to upstream changes; rerun before merging.`);
+    }
+
+    const checkTaint = (current) => {
+      const ids = current.meta.tainted_by_assumptions;
+      if (ignoreTaint === true || !ids?.length) return;
+      const error = '受证伪假设污染，需人工确认风险后放行';
+      const pending = this.bus.listDecisions('pending');
+      for (const id of ids) {
+        const detail = id + ' · ' + error;
+        if (!pending.some((d) => d.kind === 'interrupt' && d.run_id === runId && d.detail === detail)) {
+          this.bus.createDecision({ kind: 'interrupt', node_id: node.id, run_id: runId, title: error, detail });
+        }
+      }
+      this.bus.updateRun(runId, { status: RUN_STATUS.READY_TO_MERGE, error_message: error });
+      return { ok: false, status: RUN_STATUS.READY_TO_MERGE, error };
+    };
+    const checkContext = () => {
+      if (this.demoMode || !run.context_fingerprint ||
+          run.context_fingerprint === computeContextFingerprint(this.bus.getUpstreamArtifacts(node.id))) return;
+      const error = '上游上下文已变化，请重跑下游';
+      this.bus.updateRun(runId, { status: RUN_STATUS.STALE, error_message: error });
+      if (this.bus.getNode(node.id)?.latest_run_id === runId) this.bus.markDownstreamStale(node.id);
+      return { ok: false, status: RUN_STATUS.STALE, error };
+    };
+    const blocked = checkContext() || checkTaint(node);
+    if (blocked) return blocked;
+    if (this.demoMode) {
+      this.bus.updateRun(runId, { status: RUN_STATUS.SETTLED, error_message: '', finished_at: nowIso() });
+      return { ok: true, status: RUN_STATUS.SETTLED };
     }
 
     const baseCwd = node.cwd ? path.resolve(node.cwd) : this.defaultCwd;
@@ -143,7 +177,6 @@ export class SerialMergeQueue {
       let postMergeVerify = autoVerify && verifyCmd && this.disableShell ? 'blocked' : 'skipped';
       let complexity;
       const recordVerification = (headSha) => {
-        const art = this.bus.getArtifactByRunId(runId);
         if (art) this.bus.saveArtifact({
           ...art,
           head_sha: headSha ?? art.head_sha,
@@ -201,10 +234,16 @@ export class SerialMergeQueue {
         return { ok: false, status: RUN_STATUS.READY_TO_MERGE, error: msg };
       }
 
-      const budget = this.bus.getNode(node.id)?.meta.budget || {};
+      const current = this.bus.getNode(node.id);
+      const tainted = checkContext() || checkTaint(current);
+      if (tainted) return tainted;
+      const budget = current.meta.budget || {};
       const globals = this.bus.getSwitches();
       const limit = (key) => budget[key] ?? globals[key].value;
       const violations = [];
+      const unknown = (complexity.status === 'failed' && (limit('max_diff_lines') > 0 || limit('max_changed_files') > 0)) ||
+        (complexity.status !== 'complete' && limit('forbid_new_deps') === true);
+      if (unknown) violations.push(complexity.status + ': ' + complexity.error);
       for (const [key, count] of [
         ['max_diff_lines', complexity.added_lines + complexity.deleted_lines],
         ['max_changed_files', complexity.changed_files_count],
@@ -215,13 +254,13 @@ export class SerialMergeQueue {
         violations.push('forbid_new_deps: ' + complexity.new_deps.join(', '));
       }
       if (violations.length && ignoreBudget !== true) {
-        const msg = '复杂度超额 · ' + violations.join('；');
-        const art = this.bus.getArtifactByRunId(runId);
+        const reason = unknown ? '无法确认复杂度' : '复杂度超额';
+        const msg = reason + ' · ' + violations.join('；');
         if (art) this.bus.saveArtifact({ ...art, assertions: { ...art.assertions, complexity } });
         this.bus.updateRun(runId, { status: RUN_STATUS.READY_TO_MERGE, error_message: msg });
         this.bus.supersedePendingDecisions({ runId, kind: 'budget', reason: '重新评估预算' });
         this.bus.createDecision({ kind: 'budget', node_id: node.id, run_id: runId,
-          title: `[复杂度超额] ${node.title}`, detail: msg + '\n请精简重做或允许超额合入。' });
+          title: `[${reason}] ${node.title}`, detail: msg + '\n请精简重做或允许超额合入。' });
         return { ok: false, status: RUN_STATUS.READY_TO_MERGE, error: msg };
       }
 

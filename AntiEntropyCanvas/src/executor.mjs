@@ -1,9 +1,11 @@
+import { computeGitComplexity, runGitAsync } from './complexity.mjs';
+export { computeGitComplexity, runGitAsync } from './complexity.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { EventEmitter } from 'node:events';
-import { RUN_STATUS, genId, nowIso } from './bus.mjs';
+import { computeContextFingerprint, RUN_STATUS, genId, nowIso } from './bus.mjs';
 import { buildCompactContext, buildSpawnSpec, loadCliProviders } from './adapters.mjs';
 import { assertAllowedPath } from './security.mjs';
 
@@ -50,42 +52,6 @@ export function runGit(cwd, args) {
     stdio: ['ignore', 'pipe', 'pipe'],
     timeout: 20_000,
   }).trim();
-}
-
-export async function runGitAsync(cwd, args) {
-  const { stdout } = await execFileAsync('git', args, {
-    cwd,
-    encoding: 'utf8',
-    timeout: 30_000,
-    maxBuffer: 8 * 1024 * 1024,
-  });
-  return String(stdout || '').trim();
-}
-
-export async function computeGitComplexity(repoRoot, baseSha, targetRef) {
-  const result = { added_lines: 0, deleted_lines: 0, changed_files_count: 0, new_deps: [] };
-  if (!repoRoot || baseSha === targetRef || ![baseSha, targetRef].every((ref) => typeof ref === 'string' && ref && !ref.startsWith('-'))) return result;
-  try {
-    const stats = await runGitAsync(repoRoot, ['diff', '--numstat', baseSha, targetRef, '--']);
-    for (const line of stats.split('\n').filter(Boolean)) {
-      const [added, deleted] = line.split('\t');
-      result.added_lines += Number(added) || 0;
-      result.deleted_lines += Number(deleted) || 0;
-      result.changed_files_count++;
-    }
-    if (!stats.includes('package.json')) return result;
-    const change = await runGitAsync(repoRoot, ['diff', '--name-status', '--no-renames', baseSha, targetRef, '--', 'package.json']);
-    if (!change || change.startsWith('D')) return result;
-    const packages = async (ref) => {
-      const pkg = JSON.parse(await runGitAsync(repoRoot, ['show', ref + ':package.json']));
-      return new Set(Object.keys({ ...pkg.dependencies, ...pkg.devDependencies }));
-    };
-    const before = change.startsWith('A') ? new Set() : await packages(baseSha);
-    result.new_deps = [...await packages(targetRef)].filter((name) => !before.has(name));
-  } catch {
-    // Preserve line and file counts even when the manifest is invalid.
-  }
-  return result;
 }
 
 export async function runShellCommandAsync(cwd, cmd, timeoutMs = 60_000, env, signal) {
@@ -235,7 +201,7 @@ export class RunExecutor extends EventEmitter {
     const stale = this.bus.listActiveRuns();
     let recovered = 0;
     for (const run of stale) {
-      if (run.pid && this._isOwnedProcess(run.pid, run.started_at)) {
+      if (!this.demoMode && run.pid && this._isOwnedProcess(run.pid, run.started_at)) {
         killProcessTree(run.pid);
       }
       this.bus.updateRun(run.run_id, {
@@ -280,7 +246,7 @@ export class RunExecutor extends EventEmitter {
     const art = this.bus.getArtifactByRunId(runId);
     const MAX_DIFF_CHARS = 64 * 1024;
 
-    if (run.base_sha && run.head_sha && run.base_sha !== run.head_sha) {
+    if (!this.demoMode && run.base_sha && run.head_sha && run.base_sha !== run.head_sha) {
       const candidateCwd =
         (run.worktree_path && fs.existsSync(run.worktree_path) && run.worktree_path) ||
         (node?.cwd && fs.existsSync(node.cwd) && node.cwd) ||
@@ -510,7 +476,7 @@ export class RunExecutor extends EventEmitter {
 
     if (this.demoMode) {
       armTimeout();
-      this._executeDemoRun(entry, node, run, targetCwd);
+      this._executeDemoRun(entry, node, run);
       return;
     }
 
@@ -553,6 +519,7 @@ export class RunExecutor extends EventEmitter {
 
       // Assemble strictly structured context (Upstream Artifacts + G-4 Memory Rules)
       const upstreamArtifacts = this.bus.getUpstreamArtifacts(node.id);
+      this.bus.updateRun(run.run_id, { context_fingerprint: computeContextFingerprint(upstreamArtifacts) });
       const memoryRules = this.bus.listMemoryRules({ activeOnly: true });
       this.bus.recordMemoryHits(memoryRules.map((r) => r.id));
 
@@ -669,8 +636,44 @@ export class RunExecutor extends EventEmitter {
     }
   }
 
+  async cleanupArenaRun(run) {
+    if (this.demoMode || !run || (!run.worktree_path && !run.branch_name)) return;
+    const { run_id, node_id, worktree_path, branch_name } = run;
+    const node = this.bus.getNode(node_id);
+    try {
+      if (node.meta.arena_outcome !== 'eliminated') throw new Error('节点未被淘汰');
+      const root = getGitRoot(node.cwd || this.defaultCwd);
+      const branch = branch_name || 'aec/' + run_id;
+      if (!root || !/^aec\/[a-z0-9_-]+$/i.test(branch) || branch !== 'aec/' + run_id) {
+        throw new Error('无法确认临时分支归属');
+      }
+      const expected = path.join(fs.realpathSync(root), '.aec-worktrees', run_id);
+      const wt = worktree_path || expected;
+      if (path.relative(expected, wt) || (fs.existsSync(wt) && path.relative(expected, fs.realpathSync(wt)))) {
+        throw new Error('工作树路径不安全');
+      }
+      const head = await runGitAsync(root, ['rev-parse', '--verify', 'refs/heads/' + branch]);
+      if (head !== (run.head_sha || run.base_sha)) throw new Error('分支已变动');
+      if (fs.existsSync(wt)) {
+        if (path.relative(expected, getGitRoot(wt) || root) ||
+            await runGitAsync(wt, ['symbolic-ref', 'HEAD']) !== 'refs/heads/' + branch ||
+            await runGitAsync(wt, ['status', '--porcelain', '--ignored', '-uall', '--ignore-submodules=none'])) {
+          throw new Error('工作树分支不符或存在未保存的数据');
+        }
+        await runGitAsync(root, ['worktree', 'remove', '--force', wt]);
+      }
+      await runGitAsync(root, ['branch', '-D', branch]);
+    } catch (err) {
+      if (!this.closed) this.bus.createDecision({ kind: 'interrupt', node_id, run_id,
+        title: '竞速淘汰资源未清理，请人工检查', detail: err.message });
+    }
+  }
+
   async _finishCancelled(entry, exitCode) {
-    if (!entry.started && entry.worktreePath) {
+    if (!this.closed && this.bus.getNode(entry.nodeId)?.meta.arena_outcome === 'eliminated') {
+      await this.cleanupArenaRun({ ...this.bus.getRun(entry.runId), worktree_path: entry.worktreePath,
+        branch_name: entry.branchName, base_sha: entry.baseSha });
+    } else if (!entry.started && entry.worktreePath) {
       try {
         await runGitAsync(entry.repoRoot, ['worktree', 'remove', '--force', entry.worktreePath]);
         await runGitAsync(entry.repoRoot, ['branch', '-D', entry.branchName]);
@@ -858,13 +861,38 @@ export class RunExecutor extends EventEmitter {
     }
   }
 
-  _executeDemoRun(entry, node, run, execCwd) {
+  _finalizeDemoRun(entry, node) {
+    clearTimeout(entry.timeoutTimer);
+    try {
+      if (this.closed) return;
+      const cancelled = this._isCancelled(entry);
+      const status = cancelled ? RUN_STATUS.CANCELLED :
+        node.isolate_worktree ? RUN_STATUS.READY_TO_MERGE : RUN_STATUS.SETTLED;
+      if (!cancelled) {
+        const complexity = { status: 'complete', added_lines: 12, deleted_lines: 2, changed_files_count: 1, new_deps: [] };
+        this.bus.saveArtifact({
+          run_id: entry.runId, node_id: node.id, summary: summarizeOutput(entry.ring, 0),
+          changed_files: ['demo/example.js'], assertions: { simulated: true, exit_code: 0, verify_gate: 'simulated', complexity },
+          raw_log_ref: path.join(this.logsDir, entry.runId + '.log'), verified: false,
+        });
+      }
+      this.bus.updateRun(entry.runId, { status, exit_code: cancelled ? 130 : 0,
+        error_message: entry.timeoutError || '', finished_at: nowIso(), lease_expires_at: null });
+    } finally {
+      this.active.delete(entry.runId);
+      this._storeRingArchive(entry.runId, entry.ring);
+      entry.logStream.end();
+    }
+  }
+
+  _executeDemoRun(entry, node, run) {
+    const upstream = this.bus.getUpstreamArtifacts(node.id);
     this.bus.updateRun(run.run_id, {
+      context_fingerprint: computeContextFingerprint(upstream),
       status: RUN_STATUS.RUNNING,
       branch_name: `aec/${run.run_id}`,
       lease_expires_at: new Date(Date.now() + LEASE_TTL_MS).toISOString(),
     });
-    const upstream = this.bus.getUpstreamArtifacts(node.id);
     const rules = this.bus.listMemoryRules({ activeOnly: true });
     const chunks = [
       `[Demo Sandbox] Engine: ${node.cli_type.toUpperCase()} | Branch: aec/${run.run_id} | PortOffset: +${run.port_offset}\n`,
@@ -877,16 +905,11 @@ export class RunExecutor extends EventEmitter {
     let idx = 0;
     const stepMs = 110 + Math.floor(Math.random() * 90); // brisk organic wave for 18-node pipeline
     const timer = setInterval(() => {
-      if (entry.cancelling) {
-        clearInterval(timer);
-        this._finalizeRun(entry, node, 130, execCwd, '');
-        return;
-      }
-      if (idx < chunks.length) {
+      if (!entry.cancelling && idx < chunks.length) {
         this._appendLog(entry, chunks[idx++]);
       } else {
         clearInterval(timer);
-        this._finalizeRun(entry, node, 0, execCwd, '');
+        this._finalizeDemoRun(entry, node);
       }
     }, stepMs);
   }
