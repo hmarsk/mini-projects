@@ -8,7 +8,7 @@
 
 ```bash
 npm start                 # 启动本地 Daemon 与无限画布 (http://127.0.0.1:4310)
-npm test                  # 运行全部 7 组端到端集成测试 (~10s，零外网依赖)
+npm test                  # 运行全部集成测试（零外网依赖）
 npm run check:providers   # 校验 cli-providers.json 与 data/cli-providers.json 格式与探测状态
 ```
 
@@ -29,6 +29,15 @@ AntiEntropyCanvas/
 │   ├── verifier-m3.mjs         # 外循环 M3: 去噪验证器（千分位硬护栏 + CAS 事务自动回滚）
 │   ├── distiller-m4.mjs        # 外循环 M4: 分层定长记忆蒸馏 + .canvas-memory.md 原子导出
 │   ├── autopilot.mjs           # 第一性原理全自动编排（/api/launch、自动合入、DAG 接力、静默 RSI）
+│   ├── workspace-pool.mjs      # 本地多画布、会话与 SSE 生命周期
+│   ├── blueprints.mjs          # 工作流模板保存与套用
+│   ├── arena.mjs               # 竞速评分与证据汇总
+│   ├── complexity.mjs          # Git 复杂度与依赖变更统计
+│   ├── planner.mjs             # 工作流规划
+│   ├── security.mjs            # 认证与路径限制
+│   ├── notifier.mjs            # Webhook 通知
+│   ├── report.mjs              # 运行报告
+│   ├── demo-scenarios.mjs      # 演示场景
 │   └── server.mjs              # 本地 HTTP/SSE Daemon（含 GET /api/schema 自描述接口）
 ├── public/                     # 零构建原生 macOS HIG 无限画布（index.html / styles.css / app.js）
 └── test/canvas.test.mjs        # 全链路端到端集成测试
@@ -51,6 +60,8 @@ AntiEntropyCanvas/
   3. 运行 `npm run check:providers` 验证格式与本机可执行探测通过。
 - **通过 HTTP 操控编排台**：
   - 访问 `GET http://127.0.0.1:4310/api/schema` 获取全部自描述 API 契约与参数说明；
+  - 本机画布见 `/api/boards`，用 `X-Workspace-Id` 或 `?board=` 选择。模板、需求、假设分别见 `/api/blueprints`、`/api/requirements`、`/api/assumptions`。
+  - 连线上下文见 `GET /api/edges/:id/context`。竞速择优走 `POST /api/arena/:arenaId/select`，普通合入走 `POST /api/runs/:runId/merge`。预算与污染须分别确认后才可传 `ignore_budget` 和 `ignore_taint`。
   - 一句话触发自动编排：`POST /api/launch`（`{ "goal": "...", "cwd": "...", "cli": "auto" }`）。
 - **修改代码后的验收标准**：
   - 必须运行 `npm test` 且全部测试绿色通过。

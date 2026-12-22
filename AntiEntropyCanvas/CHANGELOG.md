@@ -2,6 +2,20 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [语义化版本](https://semver.org/lang/zh-CN/) 规范。
 
+## [1.4.1] - 2026-12-22
+
+### Fixed
+- **修复 SSE 长连接导致优雅退出死锁**（`src/server.mjs`、`src/workspace-pool.mjs`）：`WorkspacePool.closeSseClients()` 在 `server.close()` 前主动断开所有活跃 SSE 连接，`app.close()` 支持防重入、空闲连接清理与 5s 强关兜底，CLI 信号处理防重复触发。
+- **打通假设污染人工放行闭环（`ignore_taint`）**（`src/autopilot.mjs`、`src/merge-queue.mjs`、`src/server.mjs`、`public/app.js`）：`POST /api/arena/:arenaId/select` 支持透传 `ignore_taint`；待处理收件箱针对受污染决策新增「确认风险并合入」按钮，竞速选择分别对预算超额与假设污染二次确认，合入成功后自动关闭对应污染决策。
+- **修复 HTTP API 响应上限、尾缓冲与空输出误判成功**（`src/executor.mjs`）：流式与非流式/错误响应统一按实际字节数限制 2MB，SSE 结束后刷新解析末尾残留行，拦截供应商 `error` 事件与空模型输出。
+- **检查器编辑草稿防 SSE 覆盖**（`public/app.js`、`public/index.html`）：按节点与字段维护 dirty 草稿态，后台刷新不覆盖正在编辑的输入并在远端字段变更时显示轻量提示。
+
+### Security
+- **请求体按字节硬限 `413` + 基础安全头 + 登录限流 + 同源校验**（`src/server.mjs`）：`readJsonBody()` 按 Buffer 字节数超 2MB 立即停止累积并返回 `413`；全响应统一附加 `X-Content-Type-Options`、`X-Frame-Options`、`Referrer-Policy` 与 `Content-Security-Policy`；`POST /api/auth/login` 增加每 IP 60s/10 次失败滑动窗口限流（`429`）；带 `Origin` 的写请求强制同源校验（`403`）。
+
+### Docs
+- 同步更新 [AGENTS.md](./AGENTS.md) 与 [docs/USAGE.md](./docs/USAGE.md)，补齐 Blueprints、写域雷达、多画布、需求守恒、MDL 预算、连线裁剪、平行宇宙竞速与假设证伪指引。
+
 ## [1.4.0] - 2026-12-22
 
 ### Added

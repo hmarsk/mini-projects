@@ -1285,10 +1285,10 @@ export class StrategyBusG extends EventEmitter {
     return { decision: updated, pinned_rule: pinnedRule };
   }
 
-  supersedePendingDecisions({ runId, kind, reason }) {
+  supersedePendingDecisions({ runId, kind, reason, detailIncludes = '' }) {
     const rows = this.db.prepare(
-      "UPDATE decisions SET status = 'superseded', reason = ?, resolved_at = ? WHERE run_id = ? AND kind = ? AND status = 'pending' RETURNING *"
-    ).all(reason, nowIso(), runId, kind);
+      "UPDATE decisions SET status = 'superseded', reason = ?, resolved_at = ? WHERE run_id = ? AND kind = ? AND status = 'pending' AND (? = '' OR instr(detail, ?) > 0) RETURNING *"
+    ).all(reason, nowIso(), runId, kind, detailIncludes, detailIncludes);
     for (const decision of rows) this._emitChange('decision.resolved', { decision, pinned_rule: null });
     return rows.length;
   }

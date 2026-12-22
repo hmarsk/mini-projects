@@ -64,7 +64,7 @@ const API_ENDPOINTS = [
     excluded_fields: '(summary|changed_files|assertions|open_risks)[]?', pinned_note: 'string <=600?', max_summary_chars: 'positive integer?' } } },
   { method: 'POST', path: '/api/arena', body: { goal: 'string', cwd: 'Git workspace?', clis: 'string[] (min 2)', command: 'string (required for shell only)', verify_cmd: 'string?' } },
   { method: 'GET', path: '/api/arena/:arenaId' },
-  { method: 'POST', path: '/api/arena/:arenaId/select', body: { winner_node_id: 'string', ignore_budget: 'boolean?' } },
+  { method: 'POST', path: '/api/arena/:arenaId/select', body: { winner_node_id: 'string', ignore_budget: 'boolean?', ignore_taint: 'boolean?' } },
   { method: 'GET', path: '/api/health' },
   { method: 'POST', path: '/api/auth/login', body: { token: 'string' } },
   { method: 'GET', path: '/api/schema' },
@@ -122,15 +122,23 @@ const MIME_TYPES = {
 
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
-    let raw = '';
-    req.setEncoding('utf8');
+    const chunks = [];
+    let bytes = 0;
+    let oversized = false;
     req.on('data', (chunk) => {
-      raw += chunk;
-      if (raw.length > 2 * 1024 * 1024) {
-        reject(new Error('Request body too large'));
+      if (oversized) return;
+      bytes += chunk.byteLength;
+      if (bytes > 2 * 1024 * 1024) {
+        oversized = true;
+        chunks.length = 0;
+        req.resume();
+        return reject(Object.assign(new Error('Request body too large'), { statusCode: 413 }));
       }
+      chunks.push(chunk);
     });
     req.on('end', () => {
+      if (oversized) return;
+      const raw = Buffer.concat(chunks).toString('utf8');
       if (!raw.trim()) return resolve({});
       try {
         resolve(JSON.parse(raw));
@@ -141,6 +149,13 @@ function readJsonBody(req) {
     req.on('error', reject);
   });
 }
+
+const SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Content-Security-Policy': "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'",
+};
 
 function sendJson(res, status, data) {
   const body = JSON.stringify(data);
@@ -237,12 +252,31 @@ export function createApp({
     return false;
   };
 
+  const failures = new Map();
+  function recentFailures(ip) {
+    const recent = (failures.get(ip) || []).filter((time) => time > Date.now() - 60_000);
+    if (recent.length) failures.set(ip, recent);
+    else failures.delete(ip);
+    return recent;
+  }
+  const sweep = setInterval(() => {
+    for (const ip of failures.keys()) recentFailures(ip);
+  }, 60_000).unref();
+
   const server = http.createServer(async (req, res) => {
+    for (const [name, value] of Object.entries(SECURITY_HEADERS)) res.setHeader(name, value);
     const url = new URL(req.url || '/', 'http://127.0.0.1');
     const pathname = url.pathname;
     const method = req.method || 'GET';
 
     try {
+      const origin = req.headers.origin;
+      if (origin !== undefined && pathname.startsWith('/api/') && ['POST', 'PATCH', 'DELETE'].includes(method)) {
+        if (!URL.canParse(origin) || new URL(origin).host !== req.headers.host) {
+          return sendJson(res, 403, { error: 'Invalid Origin' });
+        }
+      }
+
       // Unauthenticated health probe (for Docker / K8s / Cloud load balancers)
       if (method === 'GET' && pathname === '/api/health') {
         return sendJson(res, 200, {
@@ -257,9 +291,14 @@ export function createApp({
       if (method === 'POST' && pathname === '/api/auth/login') {
         const body = await readJsonBody(req);
         if (!resolvedAuthToken) return sendJson(res, 200, { ok: true, auth_required: false });
+        const ip = req.socket.remoteAddress;
+        const recent = recentFailures(ip);
+        if (recent.length >= 10) return sendJson(res, 429, { error: 'Too many login attempts' });
         if (!timingSafeTokenEqual(String(body.token || ''), resolvedAuthToken)) {
+          failures.set(ip, [...recent, Date.now()]);
           return sendJson(res, 401, { error: 'Invalid access token' });
         }
+        failures.delete(ip);
         const isHttps =
           Boolean(req.socket?.encrypted) ||
           String(req.headers['x-forwarded-proto'] || '').toLowerCase() === 'https';
@@ -424,7 +463,7 @@ export function createApp({
       if (arena?.[2] && method === 'POST') {
         const body = await readJsonBody(req);
         const out = await autopilot.selectArenaWinner({ arenaId: arena[1], winnerNodeId: body.winner_node_id,
-          ignoreBudget: body.ignore_budget === true });
+          ignoreBudget: body.ignore_budget === true, ignoreTaint: body.ignore_taint === true });
         return sendJson(res, out.ok ? 200 : 409, out);
       }
 
@@ -731,13 +770,20 @@ export function createApp({
     }
   });
 
-  const close = () =>
-    new Promise((resolve) => {
-      server.close(() => {
+  let closing;
+  const close = () => closing ??= new Promise((resolve, reject) => {
+    clearInterval(sweep);
+    pool.closeSseClients();
+    server.closeIdleConnections?.();
+    const timer = setTimeout(() => server.closeAllConnections?.(), 5000);
+    server.close(() => {
+      clearTimeout(timer);
+      try {
         pool.closeAll();
         resolve();
-      });
+      } catch (err) { reject(err); }
     });
+  });
 
   return {
     server,
@@ -763,7 +809,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     console.log(`[AntiEntropyCanvas] Bus G Daemon running at http://${host}:${port}`);
   });
 
+  let shuttingDown = false;
   const onSignal = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     console.log('\n[AntiEntropyCanvas] Shutting down cleanly...');
     await app.close();
     process.exit(0);

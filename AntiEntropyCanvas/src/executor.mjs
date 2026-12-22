@@ -955,59 +955,52 @@ export class RunExecutor extends EventEmitter {
         signal: ac.signal,
       });
 
-      if (!res.ok) {
-        const errBody = await res.text().catch(() => '');
-        throw new Error(`HTTP ${res.status}: ${errBody.slice(0, 300)}`);
-      }
+      const streaming = res.ok && res.headers.get('content-type')?.includes('text/event-stream');
+      const reader = res.body?.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let bytes = 0;
+      let hasText = false;
+      const append = (data) => {
+        if (data?.error) throw new Error('Provider error: ' + String(data.error.message || data.error).slice(0, 300));
+        const choice = data?.choices?.[0];
+        const text = choice?.delta?.content ?? choice?.message?.content ?? data?.output_text;
+        if (typeof text !== 'string') return;
+        if (text.trim()) hasText = true;
+        this._appendLog(entry, text);
+      };
+      const parseLine = (line) => {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) return;
+        const payload = trimmed.slice(5).trim();
+        if (!payload || payload === '[DONE]') return;
+        let data;
+        try { data = JSON.parse(payload); } catch { return; }
+        append(data);
+      };
 
-      const contentType = res.headers.get('content-type') || '';
-      if (contentType.includes('text/event-stream') && res.body) {
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-        let totalBytes = 0;
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          totalBytes += value.byteLength;
-          if (totalBytes > MAX_HTTP_BYTES) {
-            await reader.cancel().catch(() => {});
-            throw new Error(`HTTP API stream exceeded ${MAX_HTTP_BYTES} bytes limit`);
-          }
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split(/\r?\n/);
-          buffer = lines.pop() || '';
-          for (const line of lines) {
-            const trimmed = line.trim();
-            if (!trimmed.startsWith('data:')) continue;
-            const payload = trimmed.slice(5).trim();
-            if (!payload || payload === '[DONE]') continue;
-            try {
-              const json = JSON.parse(payload);
-              const delta =
-                json?.choices?.[0]?.delta?.content ??
-                json?.choices?.[0]?.message?.content ??
-                '';
-              if (delta) this._appendLog(entry, delta);
-            } catch {}
-          }
+      while (reader) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        bytes += value.byteLength;
+        if (bytes > MAX_HTTP_BYTES) throw new Error(`HTTP API response exceeded ${MAX_HTTP_BYTES} bytes limit`);
+        buffer += decoder.decode(value, { stream: true });
+        if (streaming) {
+          const lines = buffer.split('\n');
+          buffer = lines.pop();
+          for (const line of lines) parseLine(line);
         }
-        this._appendLog(entry, '\n');
-      } else {
-        const rawText = await res.text();
-        if (rawText.length > MAX_HTTP_BYTES) {
-          throw new Error(`HTTP API response exceeded ${MAX_HTTP_BYTES} bytes limit`);
-        }
-        const data = JSON.parse(rawText);
-        const text =
-          data?.choices?.[0]?.message?.content ??
-          data?.output_text ??
-          JSON.stringify(data);
-        this._appendLog(entry, `${text}\n`);
       }
+      buffer += decoder.decode();
+      if (!res.ok) throw new Error(`HTTP ${res.status}: ${buffer.slice(0, 300)}`);
+      if (streaming) parseLine(buffer);
+      else if (buffer.trim()) append(JSON.parse(buffer));
+      if (!hasText) throw new Error('HTTP API returned empty model output');
+      this._appendLog(entry, '\n');
 
       this._finalizeRun(entry, node, 0, execCwd, '');
     } catch (err) {
+      ac.abort();
       if (entry.cancelling) {
         this._finalizeRun(entry, node, 130, execCwd, '');
         return;

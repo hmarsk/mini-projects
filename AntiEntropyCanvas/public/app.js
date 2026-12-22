@@ -29,6 +29,7 @@ const canvasState = (boardId = '') => ({
 
   selectedIds: new Set(),
   focusedNodeId: null,
+  draft: null,
   activeDrawer: null,
   connectMode: false,
   connectSourceId: null,
@@ -811,33 +812,32 @@ function renderNodes() {
 function renderInspector() {
   const form = $('#inspector-form');
   const node = state.nodes.find((n) => n.id === state.focusedNodeId);
+  if (state.draft?.id !== node?.id) state.draft = null;
   if (!node || node.type === 'capsule') return;
 
-  form.elements.title.value = node.title || '';
-  form.elements.cli_type.value = node.cli_type || 'shell';
-  form.elements.isolate_worktree.checked = Boolean(node.isolate_worktree);
-  form.elements.cwd.value = node.cwd || '';
-  const paths = form.elements.owned_paths;
-  const budget = node.meta?.budget || {};
-  const details = $('#node-budget');
-  const savedBudget = JSON.stringify([node.id, budget]);
-  if (details.dataset.saved !== savedBudget) {
-    for (const key of [...budgetLimits, 'forbid_new_deps']) form.elements[key].value = budget[key] ?? '';
-    details.dataset.saved = savedBudget;
+  const fields = {
+    title: node.title || '', cli_type: node.cli_type || 'shell',
+    isolate_worktree: Boolean(node.isolate_worktree), cwd: node.cwd || '',
+    owned_paths: (node.meta?.owned_paths || []).join(', '),
+    prompt: node.prompt || '', command: node.command || '', verify_cmd: node.verify_cmd || '',
+  };
+  for (const key of [...budgetLimits, 'forbid_new_deps']) fields[key] = node.meta?.budget?.[key] ?? '';
+  const draft = state.draft ??= { id: node.id, dirty: new Set(), baseline: {}, revision: 0 };
+  let conflict = false;
+  for (const [name, value] of Object.entries(fields)) {
+    if (draft.dirty.has(name)) {
+      if (draft.baseline[name] !== value) conflict = true;
+      continue;
+    }
+    draft.baseline[name] = value;
+    const input = form.elements[name];
+    if (input.type === 'checkbox') input.checked = value;
+    else input.value = value;
   }
-  const savedPaths = (node.meta?.owned_paths || []).join(', ');
-  if (paths.dataset.node !== node.id || paths.dataset.saved !== savedPaths) {
-    paths.value = savedPaths;
-    paths.dataset.node = node.id;
-    paths.dataset.saved = savedPaths;
-  }
+  $('#draft-warning').classList.toggle('hidden', !conflict);
   const collision = state.conflicts.get(node.id);
   $('#ownership-detail').innerHTML = escapeHtml(collision);
   $('#ownership-detail').classList.toggle('hidden', !collision);
-  form.elements.prompt.value = node.prompt || '';
-  form.elements.command.value = node.command || '';
-  form.elements.verify_cmd.value = node.verify_cmd || '';
-
   const art = node.latest_artifact_id ? getArtifactById(node.latest_artifact_id) : null;
   $('#inspector-artifact').textContent = art
     ? `${art.summary}\n\n变更文件: ${art.changed_files.length ? art.changed_files.join(', ') : '(无)'}`
@@ -1057,14 +1057,16 @@ function renderInbox() {
     if (dec.node_id) {
       actions.appendChild(makeBtn('定位', 'btn sm', () => focusOnNode(dec.node_id)));
     }
-    if (dec.kind === 'budget' && dec.run_id) {
+    const tainted = dec.kind === 'interrupt' && [dec.title, dec.detail].some((s) => s?.includes('受证伪假设污染'));
+    if (dec.run_id && (tainted || dec.kind === 'budget')) {
       const arena = state.nodeMap.get(dec.node_id)?.meta?.arena_id;
-      actions.append(makeBtn(arena ? '允许超额并择优合入' : '允许超额合入', 'btn sm primary', async () => {
+      const label = tainted ? '确认风险并合入' : arena ? '允许超额并择优合入' : '允许超额合入';
+      actions.append(makeBtn(label, 'btn sm primary', async () => {
         try {
-          if (arena) return await selectWinner(arena, dec.node_id, true);
-          await api('/api/runs/' + encodeURIComponent(dec.run_id) + '/merge', { method: 'POST', body: { ignore_budget: true } });
-          await refreshSnapshot();
-          showToast('已允许超额并合入');
+          if (tainted && !confirm('此方案受证伪假设污染，确认承担风险并合入吗？')) return;
+          const opts = tainted ? { ignoreTaint: true } : { ignoreBudget: true };
+          if (arena) return await selectWinner(arena, dec.node_id, opts);
+          await mergeWithConfirmation('/api/runs/' + encodeURIComponent(dec.run_id) + '/merge', {}, opts);
         } catch (err) { reportError(err); }
       }));
     } else actions.appendChild(
@@ -1640,18 +1642,32 @@ async function renderArena(id) {
   }
 }
 
-async function selectWinner(id, winner_node_id, override = false) {
-  const path = '/api/arena/' + encodeURIComponent(id) + '/select';
-  const select = (ignore_budget) => api(path, { method: 'POST', body: { winner_node_id, ignore_budget } });
-  try {
-    await select(override);
-  } catch (err) {
-    if (override || err.status !== 409 || !err.message.startsWith('复杂度超额')) throw err;
-    if (!confirm(err.message + '\n仍要允许超额合入此方案并淘汰其他方案吗？')) return;
-    await select(true);
+function selectWinner(id, winner_node_id, opts = {}) {
+  return mergeWithConfirmation('/api/arena/' + encodeURIComponent(id) + '/select', { winner_node_id }, opts);
+}
+
+async function mergeWithConfirmation(path, body, { ignoreBudget, ignoreTaint }) {
+  if (ignoreBudget) body.ignore_budget = true;
+  if (ignoreTaint) body.ignore_taint = true;
+  while (true) {
+    try {
+      await api(path, { method: 'POST', body });
+      break;
+    } catch (err) {
+      if (err.status !== 409) throw err;
+      const budget = err.message.startsWith('复杂度超额');
+      const tainted = err.message.includes('受证伪假设污染');
+      if (budget && !body.ignore_budget) {
+        if (!confirm(err.message + '\n仍要允许超额合入吗？')) return;
+        body.ignore_budget = true;
+      } else if (tainted && !body.ignore_taint) {
+        if (!confirm(err.message + '\n确认风险并合入吗？')) return;
+        body.ignore_taint = true;
+      } else throw err;
+    }
   }
   await refreshSnapshot();
-  showToast('已择优合入');
+  showToast(body.winner_node_id ? '已择优合入' : '已合入');
 }
 
 function diffLabel(stats) {
@@ -1855,6 +1871,7 @@ function bindEvents() {
         if (state.activeDrawer === 'inspector') closeDrawer();
         if (state.focusedNodeId) {
           state.focusedNodeId = null;
+          state.draft = null;
           state.selectedIds.clear();
           renderNodes();
           renderEdges();
@@ -2079,10 +2096,20 @@ function bindEvents() {
   });
 
   // Inspector form
-  $('#inspector-form').addEventListener('submit', async (ev) => {
+  const inspector = $('#inspector-form');
+  for (const event of ['input', 'change']) {
+    inspector.addEventListener(event, ({ target }) => {
+      if (!target.name || !state.draft) return;
+      state.draft.dirty.add(target.name);
+      state.draft.revision++;
+    });
+  }
+  inspector.addEventListener('submit', async (ev) => {
     ev.preventDefault();
-    if (!state.focusedNodeId) return;
+    if (!state.focusedNodeId || !state.draft) return;
     const f = ev.target.elements;
+    const draft = state.draft;
+    const revision = draft.revision;
     const saved = await api(`/api/nodes/${state.focusedNodeId}`, {
       method: 'PATCH',
       body: {
@@ -2096,7 +2123,11 @@ function bindEvents() {
         verify_cmd: f.verify_cmd.value,
       },
     }).catch(reportError);
-    if (saved) showToast('节点配置已保存', 'ok');
+    if (saved && state.draft === draft && draft.revision === revision) {
+      draft.dirty.clear();
+      $('#draft-warning').classList.add('hidden');
+      showToast('节点配置已保存', 'ok');
+    }
   });
 
   $('#btn-delete-node').addEventListener('click', async () => {
@@ -2183,8 +2214,6 @@ async function switchBoard(id) {
     state = canvasState(id);
     for (const form of document.querySelectorAll('#drawer form')) form.reset();
     $('#node-budget').open = false;
-    delete $('#node-budget').dataset.saved;
-    delete $('#inspector-form').elements.owned_paths.dataset.node;
     for (const el of document.querySelectorAll('#requirements, #assumptions, #ledger-progress, #edge-preview, #edge-input, #edge-warning, #edge-title, #edge-stats, #arena-history, #arena-scores, #arena-clis')) el.replaceChildren();
     delete $('#arena-history').dataset.options;
     state.arenaSig = null;

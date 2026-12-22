@@ -37,7 +37,14 @@ export class SerialMergeQueue {
     this.localPendingCount++;
 
     const prev = this.chainsByRepo.get(repoKey) || Promise.resolve();
-    const task = prev.then(() => this._processMerge(runId, verifyCmd, ignoreBudget, arenaId, ignoreTaint));
+    const task = prev.then(async () => {
+      const result = await this._processMerge(runId, verifyCmd, ignoreBudget, arenaId, ignoreTaint);
+      if (ignoreTaint === true && result.status === RUN_STATUS.SETTLED) {
+        this.bus.supersedePendingDecisions({ runId, kind: 'interrupt',
+          detailIncludes: '· 受证伪假设污染', reason: '人工确认风险并合入' });
+      }
+      return result;
+    });
     const release = () => {
       this.localPendingCount--;
       if (this.chainsByRepo.get(repoKey) === chain) this.chainsByRepo.delete(repoKey);

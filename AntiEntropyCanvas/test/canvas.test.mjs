@@ -1499,7 +1499,7 @@ test('Batch 3: schema matches local and demo routes', async (t) => {
   for (const demoMode of [false, true]) {
     const url = await listenApi(batch2App(t, { demoMode }).server);
     const { version, schema_version, endpoints } = await (await fetch(url + 'schema')).json();
-    assert.equal(version, '1.4.0');
+    assert.equal(version, '1.4.1');
     assert.equal(schema_version, '1.4');
     const routes = endpoints.map((e) => e.method + ' ' + e.path.slice(5));
     assert.deepEqual(routes.sort(), [
@@ -2138,4 +2138,112 @@ test('1.4 Batch 3: arena selects only its members and batches latest run evidenc
 test('1.4 Batch 3: original module exports retain function identity', async () => {
   assert.equal((await import('../src/executor.mjs')).computeGitComplexity, (await import('../src/complexity.mjs')).computeGitComplexity);
   assert.equal((await import('../src/autopilot.mjs')).getArenaScorecard, (await import('../src/arena.mjs')).getArenaScorecard);
+});
+
+test('1.4.1: shutdown drains active SSE on default and named boards once', async (t) => {
+  const app = batch2App(t);
+  app.pool.createBoard({ id: 'second', name: '第二画布' });
+  const url = await listenApi(app.server);
+  const streams = await Promise.all(['events', 'events?board=second'].map((path) => fetch(url + path)));
+  for (const res of streams) assert.match(res.headers.get('content-type'), /event-stream/);
+  const start = Date.now();
+  const closing = app.close();
+  assert.equal(app.close(), closing);
+  const timeout = setTimeout(() => app.server.closeAllConnections(), 2000);
+  try {
+    await closing;
+    assert.ok(Date.now() - start < 2000);
+    for (const res of streams) assert.match(await res.text(), /hello/);
+  } finally { clearTimeout(timeout); }
+});
+
+test('1.4.1: arena requires explicit taint override and resolves only matching interrupts', async (t) => {
+  const repo = initTempGitRepo();
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const { bus, server } = batch2App(t, { defaultCwd: repo });
+  const api = await batch1Api(server);
+  const { arena_id, initial_runs } = await api('arena', 'POST', {
+    goal: '风险确认', clis: ['shell', 'shell'], command: 'echo ok > winner.txt',
+  });
+  const [winner] = await Promise.all(initial_runs.map((r) => waitForRunTerminalStatus(bus, r.run_id)));
+  const { node_id, run_id } = winner;
+  bus.createAssumption({ statement: '待复核', dependent_node_ids: [node_id], status: 'refuted' });
+  const other = bus.createDecision({ node_id, run_id, kind: 'interrupt', detail: '其他问题' });
+  const path = 'arena/' + arena_id + '/select';
+  const select = (ignore_taint, code) => api(path, 'POST', { winner_node_id: node_id, ignore_taint }, code);
+  assert.match((await select('true', 409)).error, /受证伪假设污染/);
+  const blocked = bus.listDecisions('pending').find((d) => d.run_id === run_id && d.detail.includes('· 受证伪假设污染'));
+  assert.ok(blocked);
+  await select(true, 200);
+  assert.equal(bus.getRun(run_id).status, 'Settled');
+  assert.ok(bus.listDecisions('pending').some((d) => d.id === other.id));
+  assert.equal(bus.listDecisions('superseded').find((d) => d.id === blocked.id)?.reason, '人工确认风险并合入');
+});
+
+test('1.4.1: HTTP model output enforces bytes, handles provider errors and flushes SSE tail', async (t) => {
+  const { executor, bus } = batch2App(t);
+  let response;
+  const mock = http.createServer((req, res) => {
+    req.resume();
+    res.writeHead(response.status, { 'Content-Type': response.type });
+    res.end(response.body);
+  });
+  const api_url = await listenApi(mock);
+  t.after(() => mock.close());
+  process.env.AEC_TEST_141 = 'local';
+  t.after(() => { delete process.env.AEC_TEST_141; });
+  fs.writeFileSync(path.join(executor.providerDir, 'cli-providers.json'), JSON.stringify({ providers: [
+    { id: 'fixture', label: 'Fixture', type: 'http_api', model: 'fixture', api_url, api_key_env: 'AEC_TEST_141' },
+  ] }), 'utf8');
+  const run = async (body, type = 'application/json', status = 200) => {
+    response = { body, type, status };
+    const node = bus.createNode({ cli_type: 'fixture', prompt: 'test', isolate_worktree: false });
+    return waitForRunTerminalStatus(bus, executor.startNodeRun(node.id).run_id);
+  };
+  const sse = 'text/event-stream';
+  const tail = 'data: {"choices":[{"delta":{"content":"中文"}}]}';
+  const large = JSON.stringify({ output_text: '汉'.repeat(700000) });
+  for (const [args, error] of [
+    [['{"output_text":"   "}'], /empty model output/],
+    [['data: [DONE]', sse], /empty model output/],
+    [[tail + '\ndata: {"error":{"message":"quota"}}', sse], /quota/],
+    [[large], /2097152 bytes/], [[large, sse], /2097152 bytes/], [[large, 'text/plain', 500], /2097152 bytes/],
+  ]) {
+    const result = await run(...args);
+    assert.equal(result.status, 'Failed');
+    assert.equal(result.exit_code, 1);
+    assert.match(result.error_message, error);
+  }
+  const success = await run(tail, sse);
+  assert.equal(success.exit_code, 0);
+  assert.match(bus.getArtifactByRunId(success.run_id).summary, /中文/);
+});
+
+test('1.4.1: JSON byte limit, security headers and write origins', async (t) => {
+  const url = await listenApi(batch2App(t).server);
+  for (const path of ['health', '../', '../app.js', '../styles.css']) {
+    const res = await fetch(url + path);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(res.headers.get('x-frame-options'), 'DENY');
+    assert.equal(res.headers.get('referrer-policy'), 'no-referrer');
+    assert.match(res.headers.get('content-security-policy'), /script-src 'self'/);
+    await res.text();
+  }
+  for (const method of ['POST', 'PATCH', 'DELETE']) {
+    const res = await fetch(url + 'nodes', { method, headers: { Origin: 'https://foreign.example' } });
+    assert.equal(res.status, 403);
+  }
+  const res = await fetch(url + 'nodes', { method: 'POST', headers: { Origin: new URL(url).origin },
+    body: JSON.stringify({ prompt: '中'.repeat(700000) }) });
+  assert.equal(res.status, 413);
+});
+
+test('1.4.1: login resets failures on success then throttles after ten failures', async (t) => {
+  const url = await listenApi(batch2App(t, { authToken: 'valid' }).server);
+  const login = async (token) => (await fetch(url + 'auth/login', { method: 'POST', body: JSON.stringify({ token }) })).status;
+  assert.equal(await login('bad'), 401);
+  assert.equal(await login('valid'), 200);
+  for (let i = 0; i < 10; i++) assert.equal(await login('bad'), 401);
+  assert.equal(await login('bad'), 429);
 });

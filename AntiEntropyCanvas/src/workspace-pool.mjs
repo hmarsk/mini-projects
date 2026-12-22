@@ -81,14 +81,18 @@ export function createWorkspaceContext({
   bus.on('bus:event', (evt) => broadcastSse('bus', evt));
   executor.on('terminal:chunk', (chunk) => broadcastSse('terminal', chunk));
 
-  const close = () => {
-    autopilot.close();
+  const closeSseClients = () => {
     for (const client of sseClients) {
       try {
         client.end();
       } catch {}
     }
     sseClients.clear();
+  };
+
+  const close = () => {
+    autopilot.close();
+    closeSseClients();
     executor.shutdownAll({ permanent: true });
     bus.close();
   };
@@ -105,6 +109,7 @@ export function createWorkspaceContext({
     autopilot,
     recoveredOrphans,
     sseClients,
+    closeSseClients,
     lastAccess: Date.now(),
     close,
   };
@@ -239,6 +244,11 @@ export class WorkspacePool {
         this._destroySession(id);
       }
     }
+  }
+
+  closeSseClients() {
+    this.defaultCtx.closeSseClients();
+    for (const ctx of this.sessions.values()) ctx.closeSseClients();
   }
 
   closeAll() {

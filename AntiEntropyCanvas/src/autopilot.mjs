@@ -147,7 +147,7 @@ export class Autopilot {
     return { arena_id, workflow_id, nodes, initial_runs };
   }
 
-  async selectArenaWinner({ arenaId, winnerNodeId, ignoreBudget = false }) {
+  async selectArenaWinner({ arenaId, winnerNodeId, ignoreBudget = false, ignoreTaint = false }) {
     const scores = getArenaScorecard(this.bus, arenaId);
     const winner = scores.find((s) => s.node_id === winnerNodeId);
     if (!winner) throw new Error('Winner does not belong to this arena');
@@ -158,7 +158,7 @@ export class Autopilot {
     this._selectingArenas.add(arenaId);
     try {
       if (winner.status === RUN_STATUS.READY_TO_MERGE) {
-        const merged = await this.mergeQueue.enqueue(winner.latest_run_id, { ignoreBudget, arenaId });
+        const merged = await this.mergeQueue.enqueue(winner.latest_run_id, { ignoreBudget, ignoreTaint, arenaId });
         if (!merged.ok) return { ...merged, arena_id: arenaId, scorecard: getArenaScorecard(this.bus, arenaId) };
       }
       for (const s of scores) {
