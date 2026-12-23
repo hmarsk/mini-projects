@@ -19,6 +19,7 @@ import { SerialMergeQueue } from '../src/merge-queue.mjs';
 import { isSafeWebhookUrl } from '../src/notifier.mjs';
 import { createApp } from '../src/server.mjs';
 import { buildCompactContext, buildSpawnSpec, loadCliProviders, validateProvidersFile } from '../src/adapters.mjs';
+import { planGoalTopology } from '../src/planner.mjs';
 
 const IS_WIN = process.platform === 'win32';
 
@@ -2246,4 +2247,109 @@ test('1.4.1: login resets failures on success then throttles after ten failures'
   assert.equal(await login('valid'), 200);
   for (let i = 0; i < 10; i++) assert.equal(await login('bad'), 401);
   assert.equal(await login('bad'), 429);
+});
+
+test('Verify gate skips host default npm test and unchanged analysis nodes', async (t) => {
+  const repo = initTempGitRepo();
+  fs.writeFileSync(path.join(repo, 'package.json'), JSON.stringify({ scripts: { test: 'node --test' } }), 'utf8');
+  const availableClis = { codex: { id: 'codex', available: true, priority: 90 } };
+
+  const docPlan = planGoalTopology({ goal: '梳理需求文档并分析架构方案', cwd: repo, availableClis });
+  assert.equal(docPlan.verify_cmd, '');
+  assert.equal(docPlan.verify_skipped_reason, 'non_code_goal');
+
+  for (const goal of ['整理接口文档', '仅分析登录接口，不要修复', '分析 bug 原因']) {
+    const p = planGoalTopology({ goal, cwd: repo, availableClis });
+    assert.equal(p.verify_cmd, '', goal);
+    assert.equal(p.verify_skipped_reason, 'non_code_goal', goal);
+  }
+
+  const explicitDocPlan = planGoalTopology({ goal: '梳理需求文档', cwd: repo, availableClis, verifyCmd: 'echo semantic-ok' });
+  assert.equal(explicitDocPlan.verify_cmd, 'echo semantic-ok');
+  assert.equal(explicitDocPlan.nodes[0].meta.verify_inferred, undefined);
+
+  const codePlan = planGoalTopology({ goal: '修复登录接口 bug', cwd: repo, availableClis });
+  assert.equal(codePlan.verify_cmd, 'npm test');
+  assert.equal(codePlan.nodes[0].meta.verify_inferred, true);
+
+  for (const goal of ['新增 Dockerfile', '调整 planner.mjs 的路径判断', '实现只读模式', '分析并删除冗余代码']) {
+    const p = planGoalTopology({ goal, cwd: repo, availableClis });
+    assert.equal(p.verify_cmd, 'npm test', goal);
+  }
+
+  const hostRoot = path.resolve(process.cwd());
+  const hostPlan = planGoalTopology({ goal: '修复登录接口 bug', cwd: hostRoot, availableClis });
+  assert.equal(hostPlan.verify_cmd, '');
+  assert.equal(hostPlan.verify_skipped_reason, 'host_repo_default');
+
+  const { executor, bus } = batch2App(t);
+  // Inferred verify_cmd on isolated read-only node with provable zero changes -> skipped
+  const analysisNode = bus.createNode({
+    title: 'Pure Analysis',
+    cli_type: 'shell',
+    cwd: repo,
+    command: IS_WIN ? 'Write-Output "analysis done"' : 'echo "analysis done"',
+    verify_cmd: 'exit 1',
+    isolate_worktree: true,
+    meta: { role: 'analysis', verify_inferred: true },
+  });
+  const doneRun = await waitForRunTerminalStatus(bus, executor.startNodeRun(analysisNode.id).run_id);
+  assert.equal(doneRun.status, RUN_STATUS.SETTLED);
+  const art = bus.getArtifactByRunId(doneRun.run_id);
+  assert.equal(art.assertions.verify_gate, 'skipped: no code changes');
+  assert.equal(art.verified, false);
+
+  // Explicit verify_cmd on analysis node MUST still run even with zero code changes
+  const explicitNode = bus.createNode({
+    title: 'Explicit Semantic Check',
+    cli_type: 'shell',
+    cwd: repo,
+    command: IS_WIN ? 'Write-Output "analysis done"' : 'echo "analysis done"',
+    verify_cmd: 'exit 1',
+    isolate_worktree: true,
+    meta: { role: 'analysis' },
+  });
+  const explicitRun = await waitForRunTerminalStatus(bus, executor.startNodeRun(explicitNode.id).run_id);
+  assert.equal(explicitRun.status, RUN_STATUS.FAILED);
+
+  // Non-isolated analysis node cannot prove zero changes -> MUST NOT skip verify_cmd
+  const nonIsoNode = bus.createNode({
+    title: 'Non-Isolated Analysis',
+    cli_type: 'shell',
+    cwd: repo,
+    command: IS_WIN ? 'Write-Output "analysis done"' : 'echo "analysis done"',
+    verify_cmd: 'exit 1',
+    isolate_worktree: false,
+    meta: { role: 'analysis', verify_inferred: true },
+  });
+  const nonIsoRun = await waitForRunTerminalStatus(bus, executor.startNodeRun(nonIsoNode.id).run_id);
+  assert.equal(nonIsoRun.status, RUN_STATUS.FAILED);
+
+  // Self-committed analysis node has HEAD !== baseSha -> MUST run verify_cmd
+  const selfCommitNode = bus.createNode({
+    title: 'Self-Commit Analysis',
+    cli_type: 'shell',
+    cwd: repo,
+    command: IS_WIN
+      ? 'Set-Content -Path note.txt -Value "changed"; git add note.txt; git -c user.name=t -c user.email=t@t commit -m "c"'
+      : 'echo changed > note.txt && git add note.txt && git -c user.name=t -c user.email=t@t commit -m c',
+    verify_cmd: 'exit 1',
+    isolate_worktree: true,
+    meta: { role: 'analysis', verify_inferred: true },
+  });
+  const selfCommitRun = await waitForRunTerminalStatus(bus, executor.startNodeRun(selfCommitNode.id).run_id);
+  assert.equal(selfCommitRun.status, RUN_STATUS.FAILED);
+
+  const workerNode = bus.createNode({
+    title: 'Regular Worker',
+    cli_type: 'shell',
+    cwd: repo,
+    command: IS_WIN ? 'Write-Output "worker done"' : 'echo "worker done"',
+    verify_cmd: 'exit 1',
+    isolate_worktree: false,
+    meta: { role: 'worker' },
+  });
+  const workerRun = await waitForRunTerminalStatus(bus, executor.startNodeRun(workerNode.id).run_id);
+  assert.equal(workerRun.status, RUN_STATUS.FAILED);
+  fs.rmSync(repo, { recursive: true, force: true });
 });

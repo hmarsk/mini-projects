@@ -730,7 +730,25 @@ export class RunExecutor extends EventEmitter {
     let verifyPassed = true;
     let verifyNote = 'skipped';
     if (node.verify_cmd && node.verify_cmd.trim()) {
-      if (this.disableShell) {
+      let skipVerifyNoChanges = false;
+      if (
+        node.meta?.verify_inferred === true &&
+        entry.worktreePath &&
+        fs.existsSync(entry.worktreePath) &&
+        entry.baseSha
+      ) {
+        try {
+          const porcelain = await runGitAsync(entry.worktreePath, ['status', '--porcelain', '-uall']);
+          const curHead = await runGitAsync(entry.worktreePath, ['rev-parse', 'HEAD']);
+          if (!porcelain && curHead === entry.baseSha) {
+            skipVerifyNoChanges = true;
+          }
+        } catch {}
+      }
+      if (skipVerifyNoChanges) {
+        verifyNote = 'skipped: no code changes';
+        this._appendLog(entry, `\n[bus-G] Verify gate skipped (inferred verify_cmd with no code changes).\n`);
+      } else if (this.disableShell) {
         verifyPassed = false;
         verifyNote = 'blocked: AEC_DISABLE_SHELL prevents running verify_cmd';
         this._appendLog(entry, `\n[bus-G] ${verifyNote}\n`);

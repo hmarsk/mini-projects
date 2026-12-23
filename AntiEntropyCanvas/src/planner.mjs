@@ -1,5 +1,33 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const HOST_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const STRICT_READ_ONLY_REGEX = /(纯分析|仅分析|只做分析|不改代码|不要修改|不要修复|\banalyze only\b|\bno code changes\b)/i;
+const CODE_INTENT_REGEX = /(实现|开发|新增|添加|修改|调整|修复|删除|移除|清理|重写|改动|重构|改造|补全|迁移|集成|编写代码|写代码|单测|单元测试|回归测试|压测|\b(?:fix|implement|refactor|build|patch|add|edit|update|create|delete|remove|migrate|unit test|integration test|e2e)\b)/i;
+const ANALYSIS_DOC_REGEX = /(只读|分析|调研|评估|评审|审查|梳理|整理|总结|复盘|规划|方案|策略|设计稿|架构图|文档|指南|说明|\b(?:read[- ]?only|readme|doc|docs|audit|review|analyze|analysis|report|strategy|plan|spec)\b)/i;
+
+function normalizeRealPath(targetPath) {
+  const resolved = path.resolve(String(targetPath || ''));
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function isSamePath(a, b) {
+  const pa = normalizeRealPath(a);
+  const pb = normalizeRealPath(b);
+  return process.platform === 'win32' ? pa.toLowerCase() === pb.toLowerCase() : pa === pb;
+}
+
+export function isNonCodeAnalysisGoal(goal) {
+  const text = String(goal || '').trim();
+  if (!text) return false;
+  if (STRICT_READ_ONLY_REGEX.test(text)) return true;
+  return ANALYSIS_DOC_REGEX.test(text) && !CODE_INTENT_REGEX.test(text);
+}
 
 export function pickRankedAiClis(availableClis) {
   const ai = Object.values(availableClis || {})
@@ -55,7 +83,20 @@ export function planGoalTopology({
   }
   const secondaryCli = ranked.find((id) => id !== primaryCli) || primaryCli;
   const repoHints = detectRepoHints(cwd);
-  const resolvedVerify = disableShell ? '' : String(verifyCmd || '').trim() || repoHints.verifyCmd;
+  const explicitVerify = String(verifyCmd || '').trim();
+  let resolvedVerify = disableShell ? '' : explicitVerify;
+  let verifySkippedReason = '';
+  let verifyInferred = false;
+  if (!disableShell && !explicitVerify && repoHints.verifyCmd) {
+    if (isSamePath(cwd, HOST_ROOT)) {
+      verifySkippedReason = 'host_repo_default';
+    } else if (isNonCodeAnalysisGoal(cleanGoal)) {
+      verifySkippedReason = 'non_code_goal';
+    } else {
+      resolvedVerify = repoHints.verifyCmd;
+      verifyInferred = true;
+    }
+  }
 
   const lower = cleanGoal.toLowerCase();
   const wantsBackend = /(后端|接口|api|鉴权|限流|数据库|存储|并发|服务|auth|backend|server|db|sql|cache)/.test(lower);
@@ -119,7 +160,7 @@ export function planGoalTopology({
         isolate_worktree: availableClis?.[track.cli]?.type !== 'http_api',
         x: 460,
         y: baseY + idx * 210,
-        meta: { autopilot: true, role: 'worker', track: track.key, goal: cleanGoal },
+        meta: { autopilot: true, role: 'worker', track: track.key, goal: cleanGoal, ...(verifyInferred ? { verify_inferred: true } : {}) },
       });
       edges.push(['plan', wKey]);
     });
@@ -171,6 +212,7 @@ export function planGoalTopology({
       primary_cli: primaryCli,
       secondary_cli: secondaryCli,
       verify_cmd: resolvedVerify,
+      ...(verifySkippedReason ? { verify_skipped_reason: verifySkippedReason } : {}),
       nodes,
       edges,
     };
@@ -187,7 +229,7 @@ export function planGoalTopology({
     isolate_worktree: !isHttpApi,
     x: 110,
     y: baseY,
-    meta: { autopilot: true, role: 'worker', goal: cleanGoal },
+    meta: { autopilot: true, role: 'worker', goal: cleanGoal, ...(verifyInferred ? { verify_inferred: true } : {}) },
   });
 
   let prevKey = 'worker';
@@ -236,6 +278,7 @@ export function planGoalTopology({
     primary_cli: primaryCli,
     secondary_cli: secondaryCli,
     verify_cmd: resolvedVerify,
+    ...(verifySkippedReason ? { verify_skipped_reason: verifySkippedReason } : {}),
     nodes,
     edges,
   };
